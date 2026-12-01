@@ -4461,8 +4461,9 @@ bool loopunroll(ref GlobalOptimizer go, ref BlockOpt bo, ref Loop l)
 }
 
 /******************************
- * Whether tree e stores 8 or 16 bit integers through a pointer or into an array,
- * and calls no function
+ * Whether tree e stores 8 or 16 bit integers through a pointer or into an array, and
+ * does nothing that keeps them from being done in lanes of their size: calls, shifts
+ * by a variable, divisions, floating point, and loads of wider integers
  */
 @trusted
 private bool narrowStoreLoop(const(elem)* e)
@@ -4472,8 +4473,20 @@ private bool narrowStoreLoop(const(elem)* e)
     {
         while (1)
         {
-            if (e.Eoper == OPcall || e.Eoper == OPucall || e.Eoper == OPcallns || e.Eoper == OPucallns ||
-                e.Eoper == OPasm || e.Eoper == OPctor || e.Eoper == OPdtor)
+            switch (e.Eoper)
+            {
+                case OPcall, OPucall, OPcallns, OPucallns, OPasm, OPctor, OPdtor:
+                case OProl, OPror, OPdiv, OPmod, OPdivass, OPmodass:
+                    return false;
+                case OPshl, OPshr, OPashr, OPshlass, OPshrass, OPashrass:
+                    // by a constant, as an index is scaled
+                    if (e.E2.Eoper != OPconst)
+                        return false;
+                    break;
+                default:
+                    break;
+            }
+            if (tyfloating(e.Ety) || e.Eoper == OPind && tyintegral(e.Ety) && tysize(e.Ety) > 2)
                 return false;
             if (OTleaf(e.Eoper))
                 return true;
