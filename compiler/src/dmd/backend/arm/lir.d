@@ -11442,6 +11442,7 @@ private enum Neon : uint
     addv = 0x4EB1B800, smaxv = 0x4EB0A800, sminv = 0x4EB1A800, umaxv = 0x6EB0A800, uminv = 0x6EB1A800,
     // vqg, from a general register
     dup4sW = 0x4E040C00,        // DUP Vd.4S,Wn
+    dup8hW = 0x4E020C00, dup16bW = 0x4E010C00, dup8hLane0 = 0x4E020400, dup16bLane0 = 0x4E010400,
     fmovSW = 0x1E270000,        // FMOV Sd,Wn: the other lanes zero
     // vgq, to a general register
     fmovWS = 0x1E260000, fmovXD = 0x9E660000,
@@ -11484,6 +11485,28 @@ private uint lanes64(uint templ)
     }
 }
 
+/* The form on 16 lanes of 8 bits (nb 1) or 8 lanes of 16 bits (nb 2) of the
+ * instruction on 4 lanes of 32 bits templ, or 0 if there is none
+ */
+private uint narrowLanes(uint templ, uint nb)
+{
+    switch (templ)
+    {
+        case Neon.and16b, Neon.orr16b, Neon.eor16b, Neon.not16b, Neon.movi0:
+            return templ;
+        case Neon.dup4sW:
+            return nb == 1 ? Neon.dup16bW : Neon.dup8hW;
+        case Neon.dup4sLane0:
+            return nb == 1 ? Neon.dup16bLane0 : Neon.dup8hLane0;
+        case Neon.add4s, Neon.sub4s, Neon.mul4s, Neon.neg4s:
+        case Neon.smax4s, Neon.smin4s, Neon.umax4s, Neon.umin4s:
+        case Neon.cmeq4s, Neon.cmgt4s, Neon.cmge4s, Neon.cmhi4s, Neon.cmhs4s:
+            return templ & ~0x00C0_0000 | (nb == 2 ? 0x0040_0000 : 0);     // the size 1 or 0
+        default:
+            return 0;
+    }
+}
+
 /// A value of the loop being vectorized, as the vector loop has it
 private struct LvVal
 {
@@ -11510,7 +11533,12 @@ private struct LvVal
     long imm;
     Reg wlo, whi;       // lanes of 4 lanes of 32 bits: the 64 bit values of lanes 0 and 1, and 2 and 3, once made
     int carryOf = -1;   // lanes: the reduction whose value at the start of an iteration this is
+    ubyte ext;          // in narrow lanes, uni or lanes: the value is the Ext.sext or Ext.zext of its lane's bits
+    ubyte extBits;      // Ext.sext: at least this many of its low bits are
 }
+
+/// How a value in narrow lanes is made of its lane's bits
+private enum Ext : ubyte { none, sext, zext }
 
 /// A part of affine values the same in every iteration: the register r, a + b, a * m,
 /// or a + m computed in 32 bits, zero or sign extended
@@ -11598,6 +11626,7 @@ private struct LoopVec
     bool boundIsImm;
     bool hasStore;
     bool d64;                   // the lanes are 2 of 64 bits, not 4 of 32
+    ubyte nb;                   // or of nb bytes, 1 or 2: 16 or 8 lanes, each of the low bits of the values
     bool looked;                // the loop's instructions were looked at
 
     void dtor()
@@ -11630,11 +11659,17 @@ private struct LoopVec
     }
 
     // the number of iterations the vector loop does at once
-    uint lanes() const { return d64 ? 2 : 4; }
+    uint lanes() const { return d64 ? 2 : nb ? 16 / nb : 4; }
 
     // the form of the 4 lane instruction templ on the lanes there are
     uint t(uint templ) const
     {
+        if (nb)
+        {
+            const r = narrowLanes(templ, nb);
+            assert(r);
+            return r;
+        }
         if (!d64)
             return templ;
         const r = lanes64(templ);
@@ -11756,6 +11791,17 @@ private struct LoopVec
                 x.isConst = true;
                 x.cval = d.sz == 4 ? cast(uint)d.imm : d.imm;
             }
+            else if (nb && rcOf(r) == RC.gp)
+            {
+                // in narrow lanes, an extension of nb bytes, or a load of at most nb bytes
+                if ((d.op == LOp.sext || d.op == LOp.zext) && d.imm == nb * 8 ||
+                    d.op == LOp.ld && d.sz <= nb)
+                {
+                    const signed = d.op == LOp.sext || d.op == LOp.ld && d.flags & F.signed;
+                    x.ext = signed ? Ext.sext : Ext.zext;
+                    x.extBits = cast(ubyte)(d.op == LOp.ld ? (d.flags & F.toX ? 64 : 32) : d.sz * 8);
+                }
+            }
         }
         const n = newVal(x);
         setVal(r, n);
@@ -11847,7 +11893,87 @@ private struct LoopVec
      */
     @trusted bool lanesFit(int v)
     {
-        return v < 0 || !d64 || vals[v].kind != LvVal.Kind.aff || vals[v].w == 8;
+        // nor in narrow lanes, which have no room for the iterations' differences
+        return v < 0 || vals[v].kind != LvVal.Kind.aff || !nb && (!d64 || vals[v].w == 8);
+    }
+
+    /* In narrow lanes, whether the constant c, read as `bits` bits, is the extension
+     * kind of its low nb * 8 bits
+     */
+    bool constIs(long c, ubyte kind, uint bits) const
+    {
+        const N = nb * 8;
+        if (bits < 64)
+            c = kind == Ext.sext ? (c << (64 - bits)) >> (64 - bits) : c & ((1L << bits) - 1);
+        return kind == Ext.sext ? c >= -(1L << (N - 1)) && c < 1L << (N - 1)
+                                : c >= 0 && c < 1L << N;
+    }
+
+    /* In narrow lanes, whether value v, read as `bits` bits, is the extension kind of
+     * the low bits its lanes hold, so that comparing them compares it
+     */
+    @trusted bool extIs(int v, ubyte kind, uint bits)
+    {
+        const x = &vals[v];
+        if (x.kind == LvVal.Kind.uni && x.isConst)
+            return constIs(x.cval, kind, bits);
+        if (x.kind == LvVal.Kind.aff || x.ext != kind)
+            return false;
+        // zero extended to 32 bits is to 64 as well, as a 32 bit register's upper half is zero
+        return kind == Ext.zext || x.extBits >= bits;
+    }
+
+    /* In narrow lanes, the extension of the bits of its lanes value x is, made by the
+     * extension i of value va from i.imm bits
+     */
+    @trusted void extOfExtension(ref const LIns i, int va, ref LvVal x)
+    {
+        const N = nb * 8;
+        const bits = cast(uint)i.imm;
+        if (bits < N)
+            return;
+        if (i.op == LOp.zext ? bits == N || extIs(va, Ext.zext, bits)
+                             : bits > N && extIs(va, Ext.zext, bits))
+            x.ext = Ext.zext;
+        else if (i.op == LOp.sext && (bits == N || extIs(va, Ext.sext, bits)))
+        {
+            x.ext = Ext.sext;
+            x.extBits = cast(ubyte)(i.sz * 8);
+        }
+    }
+
+    /* In narrow lanes, the comparison of flags f as cond cnd reads it, as one of the
+     * lanes: eq, ne, gt, ge, lt or le, and whether of the lanes unsigned
+     */
+    @trusted bool laneCond(int f, uint cnd, out uint bc, out bool unsigned)
+    {
+        const x = &flags[f];
+        if (x.op != LOp.cmp && x.op != LOp.cmpi)
+            return no("narrow compare");
+        const bits = x.sz * 8;
+        bool bIs(ubyte kind) { return x.op == LOp.cmpi ? constIs(x.imm, kind, bits) : extIs(x.b, kind, bits); }
+        // of two sign extensions, signed or unsigned alike; of two zero extensions, unsigned
+        const sx = extIs(x.a, Ext.sext, bits) && bIs(Ext.sext);
+        const zx = !sx && extIs(x.a, Ext.zext, bits) && bIs(Ext.zext);
+        if (!sx && !zx)
+            return no("narrow compare operands");
+        switch (cnd)
+        {
+            case COND.eq, COND.ne:
+                bc = cnd;
+                break;
+            case COND.gt, COND.ge, COND.lt, COND.le:
+                bc = cnd;
+                unsigned = zx;
+                break;
+            case COND.hi: bc = COND.gt; unsigned = true; break;
+            case COND.cs: bc = COND.ge; unsigned = true; break;
+            case COND.cc: bc = COND.lt; unsigned = true; break;
+            case COND.ls: bc = COND.le; unsigned = true; break;
+            default:
+                return no("narrow condition");
+        }
+        return true;
     }
 
     /* The vector of value v in the vector loop
@@ -12288,6 +12414,25 @@ private struct LoopVec
         }
         else if (!lanesFit(x.a) || !lanesFit(x.b))
             return no("narrow affine");
+        else if (nb)
+        {
+            uint bc;
+            bool u;
+            if (!laneCond(f, cnd, bc, u))
+                return false;
+            Reg a = lanesOf(x.a);
+            Reg b = x.op == LOp.cmp ? lanesOf(x.b) : splatConst(x.imm);
+            switch (bc)
+            {
+                case COND.eq: m = vop(Neon.cmeq4s, a, b); break;
+                case COND.ne: m = vop(Neon.cmeq4s, a, b); inverted = true; break;
+                case COND.gt: m = vop(u ? Neon.cmhi4s : Neon.cmgt4s, a, b); break;
+                case COND.ge: m = vop(u ? Neon.cmhs4s : Neon.cmge4s, a, b); break;
+                case COND.lt: m = vop(u ? Neon.cmhi4s : Neon.cmgt4s, b, a); break;
+                case COND.le: m = vop(u ? Neon.cmhs4s : Neon.cmge4s, b, a); break;
+                default: assert(0);
+            }
+        }
         else if (x.op == LOp.fcmp || x.op == LOp.fcmpz)
         {
             Reg a = lanesOf(x.a);
@@ -12524,6 +12669,15 @@ private struct LoopVec
                     return no("copy operand");
                 if (rcOf(i.d) == RC.gp && rcOf(i.a) == RC.gp || vals[v].kind == LvVal.Kind.lanes)
                 {
+                    if (nb && vals[v].ext == Ext.sext && vals[v].extBits > i.sz * 8)
+                    {
+                        // the same bits in each narrow lane, sign extended only as far as the copy's size
+                        LvVal y = vals[v];
+                        y.extBits = cast(ubyte)(i.sz * 8);
+                        y.uses = 0;
+                        setVal(i.d, newVal(y));
+                        return true;
+                    }
                     // the same value, or bits, in each lane
                     setVal(i.d, v);
                     return true;
@@ -12539,6 +12693,8 @@ private struct LoopVec
                     setVal(i.d, n);
                     return true;
                 }
+                if (!lanesFit(v))
+                    return no("narrow affine");
                 ++vals[v].uses;
                 setVal(i.d, lanesVal(lanesOf(v), LOp.copy, i.sz, v, -1));
                 return true;
@@ -12619,12 +12775,20 @@ private struct LoopVec
                     l.d = newVreg(rcOf(i.d), vi(i.d).sz);
                     pre.push(l);
                     vals[n].pre = vals[n].body = l.d;
+                    if (nb && i.sz <= nb && rcOf(i.d) == RC.gp)
+                    {
+                        // an extension of nb bytes as well
+                        vals[n].ext = i.flags & F.signed ? Ext.sext : Ext.zext;
+                        vals[n].extBits = i.flags & F.toX ? 64 : 32;
+                    }
                     setVal(i.d, n);
                     mems.push(LvMem(false, true, i.sz, t, 0, k, pa));
                     return true;
                 }
                 if (c != i.sz || (d64 ? i.sz != 8 : i.sz > 4))
                     return no("load stride");
+                if (nb && (i.sz != nb || rcOf(i.d) != RC.gp))
+                    return no("narrow load size");
                 if (rcOf(i.d) == RC.fp && i.sz != (d64 ? 8 : 4))
                     return no("load size");
                 // the lanes of a load of the same since the last store
@@ -12652,12 +12816,18 @@ private struct LoopVec
                 l.imm = off;
                 body.push(l);
                 const signed = (i.flags & F.signed) != 0;
-                if (i.sz == 1)
+                if (i.sz == 1 && !nb)
                     r = vop(signed ? Neon.sxtl8h : Neon.uxtl8h, r);
-                if (i.sz <= 2)
+                if (i.sz <= 2 && !nb)
                     r = vop(signed ? Neon.sxtl4s : Neon.uxtl4s, r);
                 const n = lanesVal(r, LOp.ld, i.sz, -1, -1);
                 vals[n].iflags = i.flags;
+                if (nb)
+                {
+                    // the lanes as loaded, of values extended from them
+                    vals[n].ext = signed ? Ext.sext : Ext.zext;
+                    vals[n].extBits = i.flags & F.toX ? 64 : 32;
+                }
                 setVal(i.d, n);
                 return true;
             }
@@ -12675,6 +12845,8 @@ private struct LoopVec
                     return false;
                 if (c != i.sz || (d64 ? i.sz != 8 : i.sz > 4))
                     return no("store stride");
+                if (nb && (i.sz != nb || rcOf(i.a) != RC.gp))
+                    return no("narrow store size");
                 if (rcOf(i.a) == RC.fp && i.sz != (d64 ? 8 : 4))
                     return no("store size");
                 mems.push(LvMem(true, false, i.sz, t, c, k, pa));
@@ -12683,9 +12855,9 @@ private struct LoopVec
                 if (!lanesFit(v))
                     return no("narrow affine");
                 Reg r = lanesOf(v);
-                if (i.sz <= 2)
+                if (i.sz <= 2 && !nb)
                     r = vop(Neon.xtn4h, r);
-                if (i.sz == 1)
+                if (i.sz == 1 && !nb)
                     r = vop(Neon.xtn8b, r);
                 long off;
                 const vsz = i.sz * lanes;
@@ -12730,6 +12902,8 @@ private struct LoopVec
         {
             LvVal x;
             x.kind = LvVal.Kind.uni;
+            if (nb && (i.op == LOp.sext || i.op == LOp.zext))
+                extOfExtension(i, va, x);
             const n = newVal(x);
             clone(i, n, false);
             setVal(i.d, n);
@@ -12859,10 +13033,49 @@ private struct LoopVec
         Reg A() { return lanesOf(va); }
         Reg B() { return lanesOf(vb); }
         const fp = rcOf(i.d) == RC.fp;
-        if (d64 ? i.sz != 8 : fp ? i.sz != 4 : i.sz != 4 && i.sz != 8)
+        if (nb)
+        {
+            // of the integer operations whose low bits are made of those of their operands
+            switch (i.op)
+            {
+                case LOp.add, LOp.sub, LOp.and_, LOp.orr, LOp.eor:
+                    if (i.flags & F.shifted && i.imm)
+                        return no("narrow shifted operand");
+                    break;
+                case LOp.mul, LOp.madd, LOp.msub, LOp.neg, LOp.mvn:
+                case LOp.addi, LOp.subi, LOp.andi, LOp.orri, LOp.eori:
+                    break;
+                case LOp.csel:
+                    if (i.imm)
+                        return no("narrow select operation");
+                    break;
+                case LOp.sext, LOp.zext:
+                {
+                    if (i.imm < nb * 8)
+                        return no("narrow extension");
+                    // the lanes stay as they are
+                    LvVal y;
+                    extOfExtension(i, va, y);
+                    const x = &vals[va];
+                    if (x.kind == LvVal.Kind.lanes && y.ext == x.ext && (y.ext != Ext.sext || y.extBits == x.extBits))
+                    {
+                        // the same as its operand
+                        --vals[va].uses;
+                        setVal(i.d, va);
+                        return true;
+                    }
+                    break;
+                }
+                default:
+                    return no("narrow operation");
+            }
+            if (fp || i.sz != 4 && i.sz != 8)
+                return no("lane size");
+        }
+        else if (d64 ? i.sz != 8 : fp ? i.sz != 4 : i.sz != 4 && i.sz != 8)
             return no("lane size");
-        const wide = !d64 && !fp && i.sz == 8;      // only the low 32 bits of the result are known
-        const bits = d64 ? 64 : 32;                 // of a lane
+        const wide = !d64 && !nb && !fp && i.sz == 8;   // only the low 32 bits of the result are known
+        const bits = d64 ? 64 : nb ? nb * 8 : 32;       // of a lane
         switch (i.op)
         {
             case LOp.add, LOp.sub, LOp.and_, LOp.orr, LOp.eor:
@@ -12931,7 +13144,7 @@ private struct LoopVec
                 break;
             case LOp.sext, LOp.zext:
                 if (i.imm >= bits)
-                    r = A();
+                    r = A();     // in narrow lanes, the extension is made after
                 else if (i.imm == 8 || i.imm == 16 || i.imm == 32)
                 {
                     const s = cast(uint)(bits - i.imm);
@@ -12943,23 +13156,41 @@ private struct LoopVec
                 break;
             case LOp.csel, LOp.fcsel:
             {
-                Reg m;
-                bool inv;
-                if (!mask(curFlags, i.cond, m, inv))
-                    return false;
-                Reg a = A(), b = B();
-                r = newVreg(RC.fp, 16);
-                LIns s;
-                s.op = LOp.vbsl;
-                s.sz = 16;
-                s.d = r;
-                s.a = m;
-                s.b = inv ? b : a;
-                s.c = inv ? a : b;
-                body.push(s);
+                Reg mm;
+                if (nb && minMax(i, va, vb, mm))
+                    r = mm;
+                else
+                {
+                    Reg m;
+                    bool inv;
+                    if (!mask(curFlags, i.cond, m, inv))
+                        return false;
+                    Reg a = A(), b = B();
+                    r = newVreg(RC.fp, 16);
+                    LIns s;
+                    s.op = LOp.vbsl;
+                    s.sz = 16;
+                    s.d = r;
+                    s.a = m;
+                    s.b = inv ? b : a;
+                    s.c = inv ? a : b;
+                    body.push(s);
+                }
                 const n = lanesVal(r, i.op, i.sz, va, vb);
                 vals[n].fl = curFlags;
                 vals[n].cond = i.cond;
+                if (nb)
+                {
+                    // of two extensions alike, that extension
+                    const eb = i.sz * 8;
+                    if (extIs(va, Ext.sext, eb) && extIs(vb, Ext.sext, eb))
+                    {
+                        vals[n].ext = Ext.sext;
+                        vals[n].extBits = cast(ubyte)eb;
+                    }
+                    else if (extIs(va, Ext.zext, eb) && extIs(vb, Ext.zext, eb))
+                        vals[n].ext = Ext.zext;
+                }
                 setVal(i.d, n);
                 return true;
             }
@@ -12998,7 +13229,75 @@ private struct LoopVec
         vals[n].iflags = i.flags;
         vals[n].cond = i.cond;
         vals[n].imm = i.imm;
+        if (nb && (i.op == LOp.sext || i.op == LOp.zext))
+            extOfExtension(i, va, vals[n]);
         setVal(i.d, n);
+        return true;
+    }
+
+    /* In narrow lanes, the select i of va and vb as the minimum or maximum of the two
+     * it is, when the comparison it reads is of them: SMAX, SMIN, UMAX or UMIN
+     */
+    @trusted bool minMax(ref const LIns i, int va, int vb, out Reg r)
+    {
+        if (i.op != LOp.csel || curFlags < 0 || flags[curFlags].uni)
+            return false;
+        const f = &flags[curFlags];
+        // the register a value the same in every iteration extends from nb bytes or more, as narrow lanes hold the same of both
+        @trusted Reg root(int v)
+        {
+            const x = &vals[v];
+            if (x.kind != LvVal.Kind.uni || x.isConst)
+                return noReg;
+            Reg r = x.pre;
+            while (r && !isPhys(r) && r - firstVreg < nregs && ndefs[r - firstVreg] == 1)
+            {
+                const d = &ins[defIns[r - firstVreg]];
+                if (d.op != LOp.sext && d.op != LOp.zext || d.imm < nb * 8 || !d.a || rcOf(d.a) != RC.gp)
+                    break;
+                r = d.a;
+            }
+            return r;
+        }
+        // the same lanes: of one value, of one vector, or of one register extended
+        @trusted bool same(int v, int w)
+        {
+            if (v == w)
+                return true;
+            if (v < 0 || w < 0)
+                return false;
+            const x = &vals[v], y = &vals[w];
+            if (x.kind == LvVal.Kind.lanes && y.kind == LvVal.Kind.lanes)
+                return x.body && x.body == y.body;
+            if (x.kind == LvVal.Kind.uni && x.isConst && y.kind == LvVal.Kind.uni && y.isConst)
+                return ((x.cval ^ y.cval) & ((1L << (nb * 8)) - 1)) == 0;
+            return root(v) && root(v) == root(w);
+        }
+        bool isB(int v, int fb)
+        {
+            if (f.op == LOp.cmp)
+                return same(v, fb);
+            // a constant: the same at the compare's size
+            const x = &vals[v];
+            const mask = f.sz == 4 ? 0xFFFF_FFFFL : -1L;
+            return f.op == LOp.cmpi && x.kind == LvVal.Kind.uni && x.isConst && ((x.cval ^ f.imm) & mask) == 0;
+        }
+        const aFirst = same(f.a, va) && isB(vb, f.b);     // cond ? a : b, of a <=> b
+        const bFirst = same(f.a, vb) && isB(va, f.b);     // of b <=> a
+        if (!aFirst && !bFirst)
+            return false;
+        uint bc;
+        bool u;
+        const why0 = why;
+        if (!laneCond(curFlags, i.cond, bc, u) || bc == COND.eq || bc == COND.ne)
+        {
+            why = why0;
+            return false;
+        }
+        bool max = bc == COND.gt || bc == COND.ge;
+        if (bFirst)
+            max = !max;
+        r = vop(u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s), lanesOf(va), lanesOf(vb));
         return true;
     }
 
@@ -13307,6 +13606,9 @@ private bool vectorizeLoops()
             lv.ivTerm = lv.term(LvT.reg, -1, -1, 0, lv.iv);
 
             // the values at the start of an iteration
+            foreach (ref c; lv.carry[])
+                if (lv.nb && !c.induction)
+                    return fails("narrow reduction");
             foreach (ref c; lv.carry[])
             {
                 LvVal x;
@@ -13796,8 +14098,33 @@ private bool vectorizeLoops()
                 fprintf(stderr, "newcg-loopvec: vectorized %s\n", funcsym_p.Sident.ptr);
             return true;
         }
+        /* first in lanes of the size of the integers the loop stores, when 1 or 2
+         * bytes: 16 or 8 at a time, if it does nothing their bits do not say
+         */
+        ubyte narrow;
+        foreach (v; lp.body)
+            foreach (n; segStart[v] .. segEnd(v))
+            {
+                const i = &ins[n];
+                if (i.op == LOp.st && (i.sz == 1 || i.sz == 2) && i.a && rcOf(i.a) == RC.gp)
+                    narrow = narrow && narrow != i.sz ? 0xFF : i.sz;
+            }
+        bool done, looked = true;
         lv.d64 = false;
-        bool done = tryLoop();
+        if (narrow == 1 || narrow == 2)
+        {
+            lv.nb = narrow;
+            done = tryLoop();
+            looked = lv.looked;
+            lv.nb = 0;
+            if (!done && looked)
+            {
+                lv.reset();
+                lv.noWrap.setLength(0);
+            }
+        }
+        if (!done && looked)
+            done = tryLoop();
         if (!done && lv.looked)
         {
             // again with 2 lanes of 64 bits

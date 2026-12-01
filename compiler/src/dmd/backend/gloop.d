@@ -4403,6 +4403,20 @@ bool loopunroll(ref GlobalOptimizer go, ref BlockOpt bo, ref Loop l)
     /* number of times the loop is unrolled
      */
     targ_ullong numIterations = (final_ - initial) / increment;
+
+    /* AArch64: the new code generator's loop vectorizer does a loop storing 8 or 16 bit
+     * integers 8 or 16 iterations at a time, which it can only while the loop goes up
+     * by one each iteration
+     */
+    if (config.target_cpu == TARGET_AArch64 && numIterations >= 8 && narrowStoreLoop(ehead))
+    {
+        import dmd.backend.arm.lir : newCodegenEnabled;
+        if (newCodegenEnabled())
+        {
+            if (log) printf("	left to the vectorizer\n");
+            return false;
+        }
+    }
     const int unrolls = (numIterations < 1000 / cost)
         ? cast(int)numIterations
         : 2;
@@ -4444,6 +4458,49 @@ bool loopunroll(ref GlobalOptimizer go, ref BlockOpt bo, ref Loop l)
 
     //WRfunc("loopunroll done", funcsym_p, startblock);
     return true;
+}
+
+/******************************
+ * Whether tree e stores 8 or 16 bit integers through a pointer or into an array, and
+ * does nothing that keeps them from being done in lanes of their size: calls, shifts
+ * by a variable, divisions, floating point, and loads of wider integers
+ */
+@trusted
+private bool narrowStoreLoop(const(elem)* e)
+{
+    bool narrow;
+    bool walk(const(elem)* e)
+    {
+        while (1)
+        {
+            switch (e.Eoper)
+            {
+                case OPcall, OPucall, OPcallns, OPucallns, OPasm, OPctor, OPdtor:
+                case OProl, OPror, OPdiv, OPmod, OPdivass, OPmodass:
+                    return false;
+                case OPshl, OPshr, OPashr, OPshlass, OPshrass, OPashrass:
+                    // by a constant, as an index is scaled
+                    if (e.E2.Eoper != OPconst)
+                        return false;
+                    break;
+                default:
+                    break;
+            }
+            if (tyfloating(e.Ety) || e.Eoper == OPind && tyintegral(e.Ety) && tysize(e.Ety) > 2)
+                return false;
+            if (OTleaf(e.Eoper))
+                return true;
+            if (OTassign(e.Eoper) && e.E1.Eoper == OPind && tyintegral(e.E1.Ety) && tysize(e.E1.Ety) <= 2)
+                narrow = true;
+            if (OTbinary(e.Eoper))
+            {
+                if (!walk(e.E2))
+                    return false;
+            }
+            e = e.E1;
+        }
+    }
+    return walk(e) && narrow;
 }
 
 /******************************
