@@ -1402,8 +1402,13 @@ assert(rel.r_symbolnum);
                                         rel.r_type = X86_64_RELOC_TLV;
                                     else if (s.Sfl == FL.func && s.Sclass == SC.static_ && r.rtype == REL.address)
                                         rel.r_type = X86_64_RELOC_SIGNED;
+                                    /* el_picvar_OSX reaches every extern symbol through the GOT,
+                                     * including the data of a symbol defined in an object file
+                                     * of its own under -lib, whose Sfl stays FL.data
+                                     */
                                     else if ((s.Sfl == FL.func || s.Sfl == FL.extern_ || s.Sclass == SC.global ||
-                                              s.Sclass == SC.comdat || s.Sclass == SC.comdef) && r.rtype == REL.address)
+                                              s.Sclass == SC.comdat || s.Sclass == SC.comdef ||
+                                              s.Sclass == SC.extern_) && r.rtype == REL.address)
                                         rel.r_type = X86_64_RELOC_GOT;
 
                                     rel.r_address = cast(int)r.offset;
@@ -1711,7 +1716,7 @@ assert(rel.r_symbolnum);
              * can be hidden by the linker (weak_def_can_be_hidden), so calls to
              * it within the linked image branch directly instead of through a stub
              */
-            if (config.target_cpu == TARGET_AArch64 && tyfunc(s.ty()) && !(s.ty() & mTYexport) &&
+            if (tyfunc(s.ty()) && !(s.ty() & mTYexport) &&
                 !config.sharedLibrary)
                 sym.n_desc |= N_WEAK_REF;
         }

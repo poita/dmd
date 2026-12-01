@@ -155,7 +155,11 @@ void main() { f%d(1); }
 
 int main()
 {
-    version (OSX) {} else return DISABLED;
+    // Only AArch64 Mach-O object files with debug information are split: on x86-64 the
+    // parts would be merged by `ld -r`, which replaces their debug information with a
+    // debug map (see `debugMap` in dmd/main.d)
+    version (OSX) version (AArch64) enum splitsDebugInfo = true;
+    static if (!is(typeof(splitsDebugInfo))) return DISABLED;
 
     if (auto r = check("", "debug"))
         return r;
