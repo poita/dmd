@@ -11477,7 +11477,11 @@ private bool versionLoops()
     buildSegments();
     const ns = segStart.length - 1;
     if (ns < 3 || ehRanges)
+    {
+        if (ehRanges && env!"DMD_NEWCG_VERSION")
+            fprintf(stderr, "newcg-version: not eh %s\n", funcsym_p.Sident.ptr);
         return false;
+    }
     Barray!uint predStart, preds;
     Barray!Loop loops;
     Dominators dom;

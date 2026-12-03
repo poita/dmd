@@ -117,9 +117,8 @@ void main()
             foreach (i; 0 .. n)
             {
                 check(true);
-                const x = ref_[ao + i], y = ref_[ao + n / 2 + i];
-                ref_[oo + i * 2] = x;
-                ref_[oo + i * 2 + 1] = cast(ubyte)(y + 1);
+                ref_[oo + i * 2] = ref_[ao + i];
+                ref_[oo + i * 2 + 1] = cast(ubyte)(ref_[ao + n / 2 + i] + 1);
             }
             check(buf == ref_);
         }

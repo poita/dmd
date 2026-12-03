@@ -81,13 +81,15 @@ void main(string[] args)
         foreach (i; 0 .. n) { r[i] = cast(short) rnd(); g[i] = cast(ubyte) rnd(); }
         auto dst = new ubyte[](2 * n);
         Tile t = Tile(r, g), t0 = Tile(r, null);
+        // through a pointer, so that the function measured is not a copy inlined here
+        auto pack = &verPackDetail;
         foreach (which, tp; [&t, &t0])
         {
             long best = long.max;
             foreach (rep; 0 .. 1000)
             {
                 const a = MonoTime.currTime;
-                verPackDetail(tp, dst);
+                pack(tp, dst);
                 const ns = (MonoTime.currTime - a).total!"nsecs";
                 if (ns < best)
                     best = ns;

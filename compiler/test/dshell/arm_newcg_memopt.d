@@ -29,8 +29,9 @@ int main()
         const log = OUTPUT_BASE ~ "_" ~ name ~ ".mem";
         {
             auto f = File(log, "w");
+            // loop versioning hoists loads before memopt logs them
             run("$DMD -m$MODEL -O -inline -of" ~ exe ~ " " ~ src, stdout, f,
-                ["DMD_NEWCG": "1", "DMD_NEWCG_MEMOPT": "1"]);
+                ["DMD_NEWCG": "1", "DMD_NEWCG_MEMOPT": "1", "DMD_NEWCG_NOVERSION": "1"]);
         }
         const text = readText(src);
         const memLog = readText(log);
