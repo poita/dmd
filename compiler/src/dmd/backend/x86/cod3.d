@@ -3530,7 +3530,11 @@ void movregconst(ref CGstate cg,ref CodeBuilder cdb,reg_t reg,targ_size_t value,
                 regv = 0;
             }
             else
+            {
                 genregs(cdb,0x30,reg,reg);      // XOR regL,regL
+                if (I64 && reg >= 4 && !(flags & 16))
+                    code_orrex(cdb.last(), REX);    // SPL..DIL, not AH..BH
+            }
             flags &= ~mPSW;                     // flags already set by XOR
         }
         else
@@ -3543,7 +3547,11 @@ void movregconst(ref CGstate cg,ref CodeBuilder cdb,reg_t reg,targ_size_t value,
         }
     L2:
         if (flags & mPSW)
+        {
             genregs(cdb,0x84,reg,reg);            // TEST regL,regL
+            if (I64 && reg >= 4 && !(flags & 16))
+                code_orrex(cdb.last(), REX);
+        }
 
         if (regm)
             // Set just the 'L' part of the register value
