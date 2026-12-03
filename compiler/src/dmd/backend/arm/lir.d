@@ -9349,7 +9349,7 @@ private bool ifConvertBranches()
                     i.d = i.a = noReg;
                 }
                 else if (uncond)
-                    i.flags &= ~F.condDef;
+                    i.flags &= cast(typeof(i.flags))~cast(uint)F.condDef;
             }
             foreach (v; w.a .. w.b)
                 used[v] = true;
@@ -11334,7 +11334,7 @@ private struct Slp
                 i = ins[v.rev ? v.m1 : v.m0];
                 i.d = V;
                 i.sz = 8;
-                i.flags &= ~F.signed;
+                i.flags &= cast(typeof(i.flags))~cast(uint)F.signed;
                 break;
             }
             case VK.pack:
@@ -12773,7 +12773,7 @@ private struct LoopVec
                     l.b = noReg;
                     l.imm = 0;
                     l.sym = null;
-                    l.flags &= ~F.scaled;
+                    l.flags &= cast(typeof(l.flags))~cast(uint)F.scaled;
                     l.d = newVreg(rcOf(i.d), vi(i.d).sz);
                     pre.push(l);
                     vals[n].pre = vals[n].body = l.d;
@@ -18887,7 +18887,7 @@ private void shrinkWrap()
     foreach (bi, b; blocks[])
     {
         if (reached(cast(uint)bi) && dominates(s, cast(uint)bi))
-            b.Bflags &= ~BFL.outsideprolog;
+            b.Bflags &= cast(typeof(b.Bflags))~cast(uint)BFL.outsideprolog;
         else
             b.Bflags |= BFL.outsideprolog;
     }
