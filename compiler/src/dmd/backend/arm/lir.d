@@ -372,6 +372,13 @@ bool lirCodegen(ref CGstate cg)
     {
         insertHoisted();
         fuseFloorConverts();
+        if (!env!"DMD_NEWCG_NOVERSION")
+        {
+            versionedBlocks.setLength(0);
+            foreach (_; 0 .. 4)
+                if (failed || !versionLoops())
+                    break;
+        }
         if (!env!"DMD_NEWCG_NOLICM")
         {
             if (hoistInvariants() && !env!"DMD_NEWCG_LICM1")
@@ -11416,6 +11423,1318 @@ private struct Slp
     }
 }
 
+/******************************* Loop versioning ******************************/
+
+/* An affine function c * v + k (+ the register r) of the value v of a loop's induction
+ * at the start of an iteration. It is exact: each 32 bit value computed on the way to
+ * it, (cs[j], ks[j]) of v, lies in [0, 2^31) for every v the loop goes through, which the
+ * code before the loop checks, so that its bits are those of the integer whatever
+ * extends them. A 64 bit value is exact if what it is computed from is, its terms being
+ * small (r, an address, is taken not to wrap around)
+ */
+private struct VAff
+{
+    bool ok;
+    ubyte w;            // 4 or 8: the size it is computed in
+    long c, k;
+    Reg r;              // added, if not noReg: a register the loop does not change, 64 bits
+    ubyte n;            // the number of 32 bit values in cs, ks
+    long[6] cs, ks;
+}
+
+/// A value the code before the loop computes: a constant, or a 64 bit register
+private struct PV { bool isConst; long k; Reg r; }
+
+/// A bounds check the versioned loop leaves out: cmp X, L then the branch to its failure
+private struct VCheck
+{
+    uint cmpAt, brAt;   // the instructions
+    bool inLoopFail;    // b.lo over the failure, made in the loop, else b.hs to it, out of it
+    uint okSeg;         // inLoopFail: the segment the b.lo goes to
+    VAff x;
+    Reg l;              // the length, which the loop does not change or which is hoisted
+    bool removable;
+}
+
+/// A load of what the loop does not change, made once before it
+private struct VLoad { uint at; Reg h; bool hoisted; }
+
+/// A test of what the loop does not change, on which copies of the loop are specialized
+private struct VTest { uint flagsAt = uint.max; uint brAt; }
+
+/* Copies of loops, each entered by a test made once before it of what keeps it from
+ * doing the same as the loop: loads of memory the loop does not change, through
+ * registers it does not change, are made once, before it, if the loop's stores reach
+ * none of it; the bounds checks of indexes going up with the loop's induction are left
+ * out when they hold at its first and last iterations; and up to two tests of what the
+ * loop does not change are made once, a copy for each way they go. The copies are the
+ * loop's code, done as the loop does it; if the test fails, the loop runs as it was.
+ * Returns whether a loop was copied.
+ */
+@trusted
+private bool versionLoops()
+{
+    buildSegments();
+    const ns = segStart.length - 1;
+    if (ns < 3 || ehRanges)
+    {
+        if (ehRanges && env!"DMD_NEWCG_VERSION")
+            fprintf(stderr, "newcg-version: not eh %s\n", funcsym_p.Sident.ptr);
+        return false;
+    }
+    Barray!uint predStart, preds;
+    Barray!Loop loops;
+    Dominators dom;
+    scope (exit)
+    {
+        foreach (ref lp; loops[])
+            mem_free(lp.body.ptr);
+        loops.dtor(); preds.dtor(); predStart.dtor(); dom.dtor();
+    }
+    findLoops(predStart, preds, loops, &dom);
+    if (!loops.length)
+        return false;
+    analyzeMemory();
+    const log = env!"DMD_NEWCG_VERSION";
+    if (log && *log == '2')
+        dump();
+
+    Barray!uint ndefs, ndefsIn, defAt;
+    Barray!uint segOf;
+    Barray!VAff aff;
+    Barray!int loadOf;          // by register: the index in loads of the load defining it, or -1
+    Barray!Reg rename;
+    Barray!VCheck checks;
+    Barray!VLoad loads;
+    Barray!VTest tests;
+    Barray!LIns code;
+    Barray!Witness wits;
+    Barray!bool reach, targeted;
+    Barray!uint labelOf;
+    Barray!uint work;
+    scope (exit)
+    {
+        ndefs.dtor(); ndefsIn.dtor(); defAt.dtor(); segOf.dtor(); aff.dtor(); loadOf.dtor(); rename.dtor();
+        checks.dtor(); loads.dtor(); tests.dtor(); code.dtor(); wits.dtor(); reach.dtor(); targeted.dtor();
+        labelOf.dtor(); work.dtor();
+    }
+    const nregs = cast(uint)vinfo.length;
+    ndefs.setLength(nregs);
+    ndefs[][] = 0;
+    foreach (ref i; ins[])
+        if (i.d && !isPhys(i.d))
+            ++ndefs[i.d - firstVreg];
+    ndefsIn.setLength(nregs);
+    ndefsIn[][] = 0;
+    defAt.setLength(nregs);
+    defAt[][] = uint.max;
+    aff.setLength(nregs);
+    loadOf.setLength(nregs);
+    loadOf[][] = -1;
+    Barray!bool usedOut, usedOutAny;
+    scope (exit) { usedOut.dtor(); usedOutAny.dtor(); }
+    usedOut.setLength(nregs);
+    usedOutAny.setLength(nregs);
+    segOf.setLength(ins.length);
+    foreach (si; 0 .. ns)
+        foreach (n; segStart[si] .. segEnd(si))
+            segOf[n] = cast(uint)si;
+
+    foreach (ref lp; loops[])
+    {
+        const h = lp.header;
+        uint l = h;
+        foreach (v; lp.body)
+            l = v > l ? v : l;
+        bool fails(const(char)* why)
+        {
+            if (log)
+                fprintf(stderr, "newcg-version: not %s %s\n", why, funcsym_p.Sident.ptr);
+            return false;
+        }
+        bool tryLoop()
+        {
+            if (l - h + 1 != lp.size || h == 0 || l + 1 >= ns)
+                return fails("shape");
+            foreach (v; lp.body)
+                if (v < h)
+                    return fails("shape");
+            // the header and the exit start blocks, entered from the segment before the header
+            const hb = segBlock[h], e = l + 1;
+            if (segStart[h] != blockStart[hb] || blockSeg[hb] != h)
+                return fails("header");
+            if (segStart[e] != blockStart[segBlock[e]] || blockSeg[segBlock[e]] != e)
+                return fails("exit");
+            foreach (v; versionedBlocks[])
+                if (v == hb || v == segBlock[h - 1])
+                    return fails("done");
+            const p = h - 1;
+            foreach (q; preds[predStart[h] .. predStart[h + 1]])
+                if (q != p && (q < h || q > l))
+                    return fails("preheader");
+            if (segEnd(p) > segStart[p] && ins[segEnd(p) - 1].op == LOp.br)
+                return fails("preheader");
+            const start = segStart[h], lend = segEnd(l);
+            if (lend - start > 400)
+                return fails("size");
+            foreach (v; h .. l + 1)
+                if (blocks[segBlock[v]].Btry)
+                    return fails("try");
+
+            // the latch: cmp V, B or cmpi V, #B, then the branch back while V cond B
+            uint cmpAt = lend - 2;
+            while (cmpAt > start && ins[cmpAt].op == LOp.nop)
+                --cmpAt;
+            const LIns* br = &ins[lend - 1];
+            const LIns* cmp = &ins[cmpAt];
+            if (br.op != LOp.bcond || br.flags & F.toLabel || br.target != hb ||
+                br.cond != COND.cc && br.cond != COND.lt)
+                return fails("latch");
+            if (cmp.op != LOp.cmp && cmp.op != LOp.cmpi || cmp.sz != 4 && cmp.sz != 8 || isPhys(cmp.a))
+                return fails("latch compare");
+            const w = cmp.sz;
+
+            // the registers defined in the loop
+            foreach (n; start .. lend)
+            {
+                const i = &ins[n];
+                if (i.d && !isPhys(i.d))
+                    ndefsIn[i.d - firstVreg] = 0;
+            }
+            foreach (n; start .. lend)
+            {
+                const i = &ins[n];
+                if (i.d && !isPhys(i.d))
+                {
+                    ++ndefsIn[i.d - firstVreg];
+                    defAt[i.d - firstVreg] = cast(uint)n;
+                }
+            }
+            bool definedIn(Reg r) { return r && !isPhys(r) && r - firstVreg < nregs && defAt[r - firstVreg] >= start &&
+                                           defAt[r - firstVreg] < lend && ndefsIn[r - firstVreg]; }
+            // (after versioning, ins has new instructions, of new registers, here: it no longer matters)
+            scope (exit)
+                foreach (n; start .. lend)
+                    if (ins[n].d && !isPhys(ins[n].d) && ins[n].d - firstVreg < nregs)
+                    {
+                        ndefsIn[ins[n].d - firstVreg] = 0;
+                        defAt[ins[n].d - firstVreg] = uint.max;
+                    }
+
+            // the induction: V, updated once by V = V + s, or t = V + s; V = t
+            Reg V = cmp.a;
+            uint updAt = uint.max;
+            long step;
+            // the comparison may be of a copy of V made after its update
+            if (definedIn(V) && ndefsIn[V - firstVreg] == 1 && ins[defAt[V - firstVreg]].op == LOp.copy &&
+                segOf[defAt[V - firstVreg]] == l && definedIn(ins[defAt[V - firstVreg]].a) &&
+                ins[defAt[ins[defAt[V - firstVreg]].a - firstVreg]].op == LOp.copy)
+                V = ins[defAt[V - firstVreg]].a;
+            {
+                if (!definedIn(V))
+                    return fails("induction");
+                const d = &ins[defAt[V - firstVreg]];
+                if (ndefsIn[V - firstVreg] != 1)
+                    return fails("induction");
+                if (d.op == LOp.copy && definedIn(d.a) && ndefsIn[d.a - firstVreg] == 1)
+                {
+                    const t = &ins[defAt[d.a - firstVreg]];
+                    if (t.op != LOp.addi || t.a != V || t.sz != w || t.flags & F.condDef)
+                        return fails("induction");
+                    step = t.imm;
+                    updAt = defAt[d.a - firstVreg];
+                }
+                else if (d.op == LOp.addi && d.a == V && d.sz == w)
+                {
+                    step = d.imm;
+                    updAt = defAt[V - firstVreg];
+                }
+                else
+                    return fails("induction");
+                if (d.flags & F.condDef || step <= 0 || step > 64)
+                    return fails("induction step");
+                // from the update to the comparison, straight on, using V only in the comparison
+                foreach (n; updAt + 1 .. cmpAt)
+                {
+                    const i = &ins[n];
+                    if (i.op == LOp.br || i.op == LOp.bcond || i.op == LOp.cbz || i.op == LOp.call)
+                        return fails("induction update");
+                    if (i.op == LOp.label)
+                        foreach (q; preds[predStart[segOf[n]] .. predStart[segOf[n] + 1]])
+                            if (q != segOf[n] - 1)
+                                return fails("induction update");
+                }
+                foreach (s; segOf[updAt] .. l)
+                    if (segSuccStart[s + 1] - segSuccStart[s] != 1 || segSucc[segSuccStart[s]] != s + 1)
+                        return fails("induction update");
+            }
+            // the bound, the same in every iteration
+            PV B;
+            Reg bReg = cmp.op == LOp.cmpi ? noReg : cmp.b;
+            if (cmp.op == LOp.cmpi)
+                B = PV(true, cmp.imm);
+            else if (isPhys(bReg))
+                return fails("bound");
+            else if (definedIn(bReg))
+            {
+                const d = &ins[defAt[bReg - firstVreg]];
+                if (ndefsIn[bReg - firstVreg] != 1 || d.op != LOp.movi)
+                    return fails("bound");
+                B = PV(true, d.imm);
+            }
+            else
+            {
+                long k;
+                B = constOf(bReg, k) ? PV(true, k) : PV(false, 0, bReg);
+            }
+            if (B.isConst && w == 4)
+                B.k = br.cond == COND.lt ? cast(int)B.k : cast(uint)B.k;
+            // the induction's value on entry
+            PV V0;
+            {
+                bool any, ok = true;
+                long c0;
+                foreach (n, ref i; ins[])
+                {
+                    if (n >= start && n < lend || i.d != V)
+                        continue;
+                    long k;
+                    const(LIns)* d = &i;
+                    bool isK = d.op == LOp.movi;
+                    k = d.imm;
+                    if (!isK && d.op == LOp.copy)
+                        isK = constOf(d.a, k);
+                    if (!isK || any && k != c0)
+                        ok = false;
+                    c0 = k;
+                    any = true;
+                }
+                V0 = ok && any ? PV(true, w == 4 ? (br.cond == COND.lt ? cast(int)c0 : cast(uint)c0) : c0) : PV(false, 0, V);
+            }
+
+            // what the loop does: no calls but to fail, nothing that stops memory being reordered
+            bool failSeg(uint s)
+            {
+                const end = segEnd(s);
+                if (end == segStart[s] || ins[end - 1].op != LOp.call || !(ins[end - 1].flags & F.noreturn) ||
+                    ins[end - 1].target)
+                    return false;
+                foreach (n; segStart[s] .. end - 1)
+                {
+                    const op = ins[n].op;
+                    if (op != LOp.movi && op != LOp.lea && op != LOp.copy && op != LOp.nop && op != LOp.label)
+                        return false;
+                }
+                return true;
+            }
+            checks.setLength(0);
+            loads.setLength(0);
+            tests.setLength(0);
+            foreach (n; start .. lend)
+                if (ins[n].d && !isPhys(ins[n].d))
+                    loadOf[ins[n].d - firstVreg] = -1;
+            foreach (v; h .. l + 1)
+            {
+                const fseg = failSeg(v);
+                foreach (n; segStart[v] .. segEnd(v))
+                {
+                    const i = &ins[n];
+                    switch (i.op)
+                    {
+                        case LOp.call:
+                            if (!fseg)
+                                return fails("call");
+                            break;
+                        case LOp.atomic, LOp.spsub, LOp.spadd, LOp.tlv, LOp.ldp, LOp.stp, LOp.vst, LOp.frameptr:
+                            return fails("instruction");
+                        case LOp.st:
+                        {
+                            if (i.sym)
+                            {
+                                const f = footprint(*i);
+                                if (f.kind != Footprint.Kind.frame || localEscapes(f.sym))
+                                    return fails("store");
+                            }
+                            break;
+                        }
+                        case LOp.ld:
+                            if (!(i.flags & (F.volatile_ | F.condDef)) && !i.b && !i.sym && i.a && !isPhys(i.a) &&
+                                !isPhys(i.d) && ndefsIn[i.d - firstVreg] == 1 &&
+                                (!definedIn(i.a) || loadOf[i.a - firstVreg] >= 0 && loads[loadOf[i.a - firstVreg]].at < n))
+                            {
+                                loadOf[i.d - firstVreg] = cast(int)loads.length;
+                                loads.push(VLoad(cast(uint)n));
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    if (!fseg && (isPhys(i.d) || isPhys(i.a) || isPhys(i.b) || isPhys(i.c)))
+                        return fails("physical register");
+                }
+            }
+            // the affine values of the loop, in terms of V at the start of an iteration
+            VAff none;
+            VAff valueAt(Reg r, uint n)
+            {
+                VAff a;
+                if (!r || isPhys(r))
+                    return none;
+                if (r == V)
+                {
+                    a.ok = true;
+                    a.w = w;
+                    a.c = 1;
+                    a.k = n > updAt ? step : 0;
+                    return a;
+                }
+                if (!definedIn(r))
+                {
+                    long k;
+                    if (constOf(r, k))
+                    {
+                        a.ok = true;
+                        a.w = vinfo[r - firstVreg].sz == 8 ? 8 : 4;
+                        a.k = a.w == 4 ? cast(int)k : k;
+                        return a;
+                    }
+                    if (vinfo[r - firstVreg].sz != 8 || rcOf(r) != RC.gp)
+                        return none;
+                    a.ok = true;
+                    a.w = 8;
+                    a.r = r;
+                    return a;
+                }
+                if (loadOf[r - firstVreg] >= 0 && vinfo[r - firstVreg].sz == 8 && rcOf(r) == RC.gp)
+                {
+                    // perhaps made once before the loop: known once that is decided
+                    a.ok = true;
+                    a.w = 8;
+                    a.r = r;
+                    return a;
+                }
+                const d = defAt[r - firstVreg];
+                if (ndefsIn[r - firstVreg] != 1 || d >= n || !dom.dominates(segOf[d], segOf[n]))
+                    return none;
+                return aff[r - firstVreg];
+            }
+            static bool small(long x) { return x > -(1L << 40) && x < (1L << 40); }
+            VAff finish(VAff x, ubyte sz)
+            {
+                x.w = sz;
+                if (sz == 4)
+                {
+                    if (x.r)
+                        return none;
+                    if (x.c)
+                    {
+                        if (x.n == x.cs.length)
+                            return none;
+                        x.cs[x.n] = x.c;
+                        x.ks[x.n] = x.k;
+                        ++x.n;
+                    }
+                    else if (x.k < 0 || x.k > int.max)
+                        return none;
+                }
+                return x;
+            }
+            VAff combine(VAff a, VAff b, long mb, ubyte sz)
+            {
+                // a + b * mb in sz bytes
+                if (!a.ok || !b.ok || b.r && (mb != 1 || a.r) || !small(a.c + b.c * mb) || !small(a.k + b.k * mb) ||
+                    a.n + b.n > a.cs.length || b.c > (1L << 20) || mb > (1L << 20) || mb < -(1L << 20))
+                    return none;
+                VAff x = a;
+                x.c = a.c + b.c * mb;
+                x.k = a.k + b.k * mb;
+                if (b.r)
+                    x.r = b.r;
+                x.cs[a.n .. a.n + b.n] = b.cs[0 .. b.n];
+                x.ks[a.n .. a.n + b.n] = b.ks[0 .. b.n];
+                x.n = cast(ubyte)(a.n + b.n);
+                return finish(x, sz);
+            }
+            bool affInsn(ref const LIns i, uint n, out VAff res)
+            {
+                switch (i.op)
+                {
+                    case LOp.movi:
+                        res.ok = true;
+                        res.w = i.sz;
+                        res.k = i.sz == 4 ? cast(int)i.imm : i.imm;
+                        res = finish(res, i.sz);
+                        return true;
+                    case LOp.copy:
+                        if (rcOf(i.d) != RC.gp)
+                            return false;
+                        res = valueAt(i.a, n);
+                        return true;
+                    case LOp.addi, LOp.subi:
+                    {
+                        VAff k;
+                        k.ok = true;
+                        k.w = i.sz;
+                        k.k = i.op == LOp.addi ? i.imm : -i.imm;
+                        res = combine(valueAt(i.a, n), k, 1, i.sz);
+                        return true;
+                    }
+                    case LOp.add, LOp.sub:
+                    {
+                        long m = 1;
+                        if (i.flags & F.shifted)
+                        {
+                            if (i.cond != 0 || i.imm < 0 || i.imm > 20)
+                                return false;
+                            m = 1L << i.imm;
+                        }
+                        if (i.op == LOp.sub)
+                            m = -m;
+                        res = combine(valueAt(i.a, n), valueAt(i.b, n), m, i.sz);
+                        return true;
+                    }
+                    case LOp.lsli:
+                    {
+                        if (i.imm < 0 || i.imm > 20)
+                            return false;
+                        VAff z;
+                        z.ok = true;
+                        z.w = i.sz;
+                        const a = valueAt(i.a, n);
+                        if (a.r)
+                            return false;
+                        res = combine(z, a, 1L << i.imm, i.sz);
+                        return true;
+                    }
+                    case LOp.mul:
+                    {
+                        VAff z;
+                        z.ok = true;
+                        z.w = i.sz;
+                        auto a = valueAt(i.a, n), b = valueAt(i.b, n);
+                        if (a.ok && !a.c && !a.r && !a.n)
+                        {
+                            auto t = a; a = b; b = t;
+                        }
+                        if (!b.ok || b.c || b.r || b.n || a.r)
+                            return false;
+                        res = combine(z, a, b.k, i.sz);
+                        return true;
+                    }
+                    case LOp.sext, LOp.zext:
+                    {
+                        if (i.imm != 32 || i.sz != 8)
+                            return false;
+                        res = valueAt(i.a, n);
+                        if (res.ok && res.w != 4)
+                            return false;     // only of what is exact in 32 bits
+                        res.w = 8;
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            foreach (n; start .. lend)
+            {
+                const i = &ins[n];
+                if (!i.d || isPhys(i.d))
+                    continue;
+                VAff a;
+                if (ndefsIn[i.d - firstVreg] != 1 || i.flags & F.condDef || !affInsn(*i, n, a))
+                    a = none;
+                aff[i.d - firstVreg] = a;
+            }
+
+            bool unchanged(Reg r) { return r && !isPhys(r) && (!definedIn(r) || loadOf[r - firstVreg] >= 0); }
+            // the bounds checks, and the tests of what the loop does not change
+            foreach (v; h .. l + 1)
+            {
+                const end = segEnd(v);
+                if (end < segStart[v] + 2)
+                    continue;
+                const bn = end - 1;
+                const b = &ins[bn];
+                if (bn == lend - 1)
+                    continue;
+                if (b.op == LOp.cbz && unchanged(b.a))
+                {
+                    tests.push(VTest(uint.max, bn));
+                    continue;
+                }
+                if (b.op != LOp.bcond)
+                    continue;
+                const c = &ins[bn - 1];
+                const after = bn + 1 < ins.length ? ins[bn + 1].op : LOp.nop;
+                if (after == LOp.csel || after == LOp.cset || after == LOp.fcsel || after == LOp.bcond || after == LOp.ccmp ||
+                    after == LOp.ccmpi)
+                    continue;
+                const isTest = c.op == LOp.cmp && unchanged(c.a) && unchanged(c.b) || c.op == LOp.cmpi && unchanged(c.a);
+                if (c.op != LOp.cmp || c.sz != 8)
+                {
+                    if (isTest)
+                        tests.push(VTest(bn - 1, bn));
+                    continue;
+                }
+                const tseg = b.flags & F.toLabel ? labelSeg[b.target] : blockSeg[b.target];
+                VCheck k;
+                k.cmpAt = bn - 1;
+                k.brAt = bn;
+                if (b.cond == COND.cs && (tseg < h || tseg > l) && failSeg(tseg))
+                    k.inLoopFail = false;
+                else if (b.cond == COND.cc && v + 2 <= l && failSeg(v + 1) && tseg == v + 2 &&
+                         predStart[v + 2] - predStart[v + 1] >= 1)
+                {
+                    k.inLoopFail = true;
+                    k.okSeg = tseg;
+                }
+                else
+                {
+                    if (isTest)
+                        tests.push(VTest(bn - 1, bn));
+                    continue;
+                }
+                k.x = valueAt(c.a, bn - 1);
+                k.l = c.b;
+                if (!k.x.ok || k.x.w != 8 || k.x.r || k.x.c < 0 || !unchanged(k.l) || rcOf(k.l) != RC.gp)
+                    continue;
+                foreach (j; 0 .. k.x.n)
+                    if (k.x.cs[j] < 0)
+                        goto Lnext;
+                k.removable = true;
+                checks.push(k);
+            Lnext:
+            }
+            if (tests.length > 2)
+                tests.setLength(2);
+
+            /* The loads that can be made before the loop: those of memory the first
+             * iteration goes through on the way every iteration takes, before any exit
+             * other than of a check found to hold, and their neighbours
+             */
+            bool isCheckBranch(uint n)
+            {
+                foreach (ref k; checks[])
+                    if (k.brAt == n && k.removable)
+                        return true;
+                return false;
+            }
+            bool isTestBranch(uint n)
+            {
+                foreach (ref t; tests[])
+                    if (t.brAt == n)
+                        return true;
+                return false;
+            }
+            foreach (round; 0 .. 3)
+            {
+                wits.setLength(0);
+                bool stop;
+                foreach (v; h .. l + 1)
+                {
+                    if (stop || !dom.dominates(v, l))
+                        continue;
+                    foreach (n; segStart[v] .. segEnd(v))
+                    {
+                        const i = &ins[n];
+                        const wt = witnessOf(*i);
+                        if (wt.base)
+                            wits.push(wt);
+                        if (i.op == LOp.bcond && !isCheckBranch(cast(uint)n) && n + 1 == segEnd(v) && v + 1 <= l &&
+                            failSeg(v + 1))
+                        {
+                            stop = true;    // a check that may fail
+                            break;
+                        }
+                        if ((i.op == LOp.bcond || i.op == LOp.cbz || i.op == LOp.br) && n != lend - 1 &&
+                            !isCheckBranch(cast(uint)n) && !isTestBranch(cast(uint)n))
+                        {
+                            const t = i.flags & F.toLabel ? labelSeg[i.target] : blockSeg[i.target];
+                            if (t < h || t > l)
+                            {
+                                stop = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                foreach (ref ld; loads[])
+                {
+                    const i = &ins[ld.at];
+                    ld.hoisted = witnessCovers(wits[], i.a, i.imm, i.sz) &&
+                                 (!definedIn(i.a) || loads[loadOf[i.a - firstVreg]].hoisted);
+                }
+                bool changed;
+                foreach (ref k; checks[])
+                    if (k.removable && definedIn(k.l) && !loads[loadOf[k.l - firstVreg]].hoisted)
+                    {
+                        k.removable = false;
+                        changed = true;
+                    }
+                if (!changed)
+                    break;
+                if (round == 2)
+                    return fails("hoisting");
+            }
+            foreach (ref t; tests[])
+            {
+                bool hoisted(Reg r) { return !definedIn(r) || loads[loadOf[r - firstVreg]].hoisted; }
+                const i = &ins[t.flagsAt == uint.max ? t.brAt : t.flagsAt];
+                if (!hoisted(i.a) || i.op == LOp.cmp && !hoisted(i.b))
+                    t.brAt = uint.max;
+            }
+            {
+                size_t k = 0;
+                foreach (t; tests[])
+                    if (t.brAt != uint.max)
+                        tests[k++] = t;
+                tests.setLength(k);
+            }
+            uint nhoisted, nremoved;
+            foreach (ref ld; loads[])
+                nhoisted += ld.hoisted;
+            foreach (ref k; checks[])
+                nremoved += k.removable;
+            if (!nhoisted && !nremoved && !tests.length)
+                return fails("nothing to gain");
+            // hoisting loads alone does not pay for the copy of a loop with branches in
+            // it, which if-conversion (after this) takes in the loop, but not in the copy
+            if (!nremoved && !tests.length)
+                foreach (n; start .. lend - 1)
+                {
+                    if (ins[n].op != LOp.bcond && ins[n].op != LOp.cbz)
+                        continue;
+                    bool isCheck;
+                    foreach (ref k; checks[])
+                        isCheck |= k.brAt == n;
+                    if (!isCheck)
+                        return fails("branches, loads only");
+                }
+
+            /* The stores: each to an affine address, or to a local whose address is not taken
+             */
+            struct VStore { uint at; VAff a; long lo, hi; }    // [a + lo, a + hi) at each iteration
+            Barray!VStore stores;
+            scope (exit) stores.dtor();
+            foreach (n; start .. lend)
+            {
+                const i = &ins[n];
+                if (i.op != LOp.st || i.sym)
+                    continue;
+                VAff a = valueAt(i.b, cast(uint)n);
+                if (i.c)
+                {
+                    VAff x = valueAt(i.c, cast(uint)n);
+                    const ext = i.cond;
+                    if (ext == Extend.UXTW || ext == Extend.SXTW)
+                    {
+                        if (!x.ok || x.w != 4)
+                            return fails("store index");
+                        x.w = 8;
+                    }
+                    else if (ext != Extend.LSL)
+                        return fails("store index");
+                    const shift = i.flags & F.scaled ? (i.sz == 1 ? 0 : i.sz == 2 ? 1 : i.sz == 4 ? 2 : 3) : 0;
+                    a = combine(a, x, 1L << shift, 8);
+                }
+                if (!a.ok || !a.r || a.c < 0 || definedIn(a.r) && !loads[loadOf[a.r - firstVreg]].hoisted)
+                    return fails("store address");
+                foreach (j; 0 .. a.n)
+                    if (a.cs[j] < 0)
+                        return fails("store address");
+                stores.push(VStore(cast(uint)n, a, i.imm, i.imm + i.sz));
+            }
+
+            /* The code before the copies */
+            code.setLength(0);
+            const slowBlock = hb;
+            bool impossible;
+            void put(LOp op, uint sz, Reg d, Reg a, Reg b = noReg, long imm = 0)
+            {
+                LIns i;
+                i.op = op;
+                i.sz = cast(ubyte)sz;
+                i.d = d;
+                i.a = a;
+                i.b = b;
+                i.imm = imm;
+                code.push(i);
+            }
+            void branchTo(uint cnd, uint target, bool toLabel)
+            {
+                LIns b;
+                b.op = cnd == COND.al ? LOp.br : LOp.bcond;
+                b.cond = cast(ubyte)cnd;
+                b.target = target;
+                b.flags = toLabel ? F.toLabel : 0;
+                code.push(b);
+            }
+            Reg regOf(PV x)
+            {
+                if (!x.isConst)
+                    return x.r;
+                Reg r = newVreg(RC.gp, 8);
+                put(LOp.movi, 8, r, noReg, noReg, x.k);
+                return r;
+            }
+            PV addK(PV x, long k)
+            {
+                if (x.isConst)
+                    return PV(true, x.k + k);
+                if (!k)
+                    return x;
+                Reg r = newVreg(RC.gp, 8);
+                if (k > -4096 && k < 4096)
+                    put(k > 0 ? LOp.addi : LOp.subi, 8, r, x.r, noReg, k > 0 ? k : -k);
+                else
+                    put(LOp.add, 8, r, x.r, regOf(PV(true, k)));
+                return PV(false, 0, r);
+            }
+            PV mulK(PV x, long c)
+            {
+                if (x.isConst)
+                    return PV(true, x.k * c);
+                if (c == 1)
+                    return x;
+                if (c == 0)
+                    return PV(true, 0);
+                Reg r = newVreg(RC.gp, 8);
+                if ((c & (c - 1)) == 0)
+                {
+                    long sh;
+                    while ((1L << sh) != c)
+                        ++sh;
+                    put(LOp.lsli, 8, r, x.r, noReg, sh);
+                }
+                else
+                    put(LOp.mul, 8, r, x.r, regOf(PV(true, c)));
+                return PV(false, 0, r);
+            }
+            PV addR(PV x, Reg r)
+            {
+                if (!r)
+                    return x;
+                Reg d = newVreg(RC.gp, 8);
+                if (x.isConst)
+                    return addK(PV(false, 0, r), x.k);
+                put(LOp.add, 8, d, x.r, r);
+                return PV(false, 0, d);
+            }
+            // go to the loop as it was unless a < b, signed or not
+            void need(PV a, PV b, bool signed)
+            {
+                if (a.isConst && b.isConst)
+                {
+                    if (!(signed ? a.k < b.k : cast(ulong)a.k < cast(ulong)b.k))
+                        impossible = true;
+                    return;
+                }
+                if (b.isConst && b.k > 0 && b.k < 4096)
+                    put(LOp.cmpi, 8, noReg, a.r, noReg, b.k);
+                else if (a.isConst && a.k >= 0 && a.k < 4096)
+                {
+                    // b > a: not b <= a
+                    put(LOp.cmpi, 8, noReg, b.r, noReg, a.k);
+                    branchTo(signed ? COND.le : COND.ls, slowBlock, false);
+                    return;
+                }
+                else
+                    put(LOp.cmp, 8, noReg, regOf(a), regOf(b));
+                branchTo(signed ? COND.ge : COND.cs, slowBlock, false);
+            }
+            PV v0 = V0, vlast;
+            // the induction from V0 to B - 1, V0 <= B - 1, 0 <= V0 and B - 1 + step fitting
+            {
+                PV b = B;
+                if (!V0.isConst && w == 4)
+                {
+                    Reg r = newVreg(RC.gp, 8);
+                    put(LOp.sext, 8, r, V0.r, noReg, 32);
+                    v0 = PV(false, 0, r);
+                }
+                if (!B.isConst && w == 4)
+                {
+                    Reg r = newVreg(RC.gp, 8);
+                    put(br.cond == COND.lt ? LOp.sext : LOp.zext, 8, r, B.r, noReg, 32);
+                    b = PV(false, 0, r);
+                }
+                const long maxB = w == 4 ? int.max - step + 1 : (1L << 40);
+                need(PV(true, -1), v0, true);
+                need(v0, b, true);
+                need(b, PV(true, maxB + 1), true);
+                vlast = addK(b, -1);
+            }
+            // the 32 bit values in [0, 2^31), and the 64 bit ones not negative
+            void exact(ref const VAff a)
+            {
+                foreach (j; 0 .. a.n)
+                {
+                    need(PV(true, -1), addK(mulK(v0, a.cs[j]), a.ks[j]), true);
+                    need(addK(mulK(vlast, a.cs[j]), a.ks[j]), PV(true, 1L << 31), true);
+                }
+            }
+            if (impossible)
+                return fails("induction range");
+
+            // the loads, as the first iteration makes them, with the checks found to hold before them
+            Barray!LIns delayed;
+            scope (exit) delayed.dtor();
+            void hoistLoad(ref VLoad ld)
+            {
+                const i = &ins[ld.at];
+                ld.h = newVreg(rcOf(i.d), vinfo[i.d - firstVreg].sz);
+                vinfo[ld.h - firstVreg].extBits = vinfo[i.d - firstVreg].extBits;
+                vinfo[ld.h - firstVreg].extTo = vinfo[i.d - firstVreg].extTo;
+                vinfo[ld.h - firstVreg].extSigned = vinfo[i.d - firstVreg].extSigned;
+                LIns c = ins[ld.at];
+                c.d = ld.h;
+                c.a = definedIn(i.a) ? loads[loadOf[i.a - firstVreg]].h : i.a;
+                code.push(c);
+            }
+            Reg mapped(Reg r) { return definedIn(r) && loadOf[r - firstVreg] >= 0 ? loads[loadOf[r - firstVreg]].h : r; }
+            void checkHolds(ref VCheck k)
+            {
+                exact(k.x);
+                need(PV(true, -1), addK(mulK(v0, k.x.c), k.x.k), true);
+                need(addK(mulK(vlast, k.x.c), k.x.k), PV(false, 0, mapped(k.l)), false);
+            }
+            foreach (v; h .. l + 1)
+                foreach (n; segStart[v] .. segEnd(v))
+                {
+                    if (ins[n].op == LOp.ld && ins[n].d && !isPhys(ins[n].d) && loadOf[ins[n].d - firstVreg] >= 0 &&
+                        loads[loadOf[ins[n].d - firstVreg]].at == n && loads[loadOf[ins[n].d - firstVreg]].hoisted &&
+                        dom.dominates(v, l))
+                        hoistLoad(loads[loadOf[ins[n].d - firstVreg]]);
+                    if (dom.dominates(v, l))
+                        foreach (ref k; checks[])
+                            if (k.removable && k.brAt == n)
+                                checkHolds(k);
+                }
+            foreach (ref ld; loads[])
+                if (ld.hoisted && !ld.h)
+                    hoistLoad(ld);
+            if (impossible)
+                return fails("checks fail");
+
+            /* The copies, one for each way the tests go
+             */
+            reach.setLength(ns);
+            targeted.setLength(ns);
+            labelOf.setLength(ns);
+            rename.setLength(vinfo.length + 1024);
+            const exitBlock = segBlock[e];
+            bool emitVariant(uint bits)
+            {
+                // the way each test goes
+                int way(uint n)
+                {
+                    foreach (j, ref t; tests[])
+                        if (t.brAt == n)
+                            return (bits >> j) & 1;
+                    return -1;
+                }
+                bool skip(uint n)
+                {
+                    foreach (ref t; tests[])
+                        if (t.flagsAt == n)
+                            return true;
+                    foreach (ref k; checks[])
+                        if (k.removable && (k.cmpAt == n))
+                            return true;
+                    return false;
+                }
+                const(VCheck)* checkAt(uint n)
+                {
+                    foreach (ref k; checks[])
+                        if (k.removable && k.brAt == n)
+                            return &k;
+                    return null;
+                }
+                uint segOfTarget(ref const LIns i)
+                {
+                    return i.flags & F.toLabel ? labelSeg[i.target] : blockSeg[i.target];
+                }
+                // the segments the copy reaches, and those it branches to
+                reach[][] = false;
+                targeted[][] = false;
+                work.setLength(0);
+                work.push(h);
+                reach[h] = true;
+                targeted[h] = true;
+                while (work.length)
+                {
+                    const s = work[work.length - 1];
+                    work.setLength(work.length - 1);
+                    void go(uint t, bool jump)
+                    {
+                        if (t < h || t > l)
+                            return;
+                        if (jump)
+                            targeted[t] = true;
+                        if (!reach[t])
+                        {
+                            reach[t] = true;
+                            work.push(t);
+                        }
+                    }
+                    const end = segEnd(s);
+                    bool falls = true;
+                    if (end > segStart[s])
+                    {
+                        const bn = end - 1;
+                        const i = &ins[bn];
+                        if (const k = checkAt(bn))
+                        {
+                            if (k.inLoopFail)
+                            {
+                                go(k.okSeg, true);
+                                falls = false;
+                            }
+                        }
+                        else if (i.op == LOp.br || i.op == LOp.bcond || i.op == LOp.cbz)
+                        {
+                            const wy = way(bn);
+                            if (wy != 0)
+                                go(segOfTarget(*i), true);
+                            if (i.op == LOp.br || wy == 1)
+                                falls = false;
+                        }
+                        else if (i.op == LOp.call && i.flags & F.noreturn)
+                            falls = false;
+                    }
+                    if (falls && s < l)
+                        go(s + 1, false);
+                }
+                // the registers the copy defines, renamed
+                foreach (r; 0 .. nregs)
+                    rename[r] = noReg;
+                foreach (n; start .. lend)
+                {
+                    const i = &ins[n];
+                    if (i.d && !isPhys(i.d) && definedIn(i.d))
+                    {
+                        const r = i.d - firstVreg;
+                        if (r < rename.length && !rename[r])
+                        {
+                            auto vi0 = vinfo[r];
+                            Reg x = newVreg(vi0.rc, vi0.sz);
+                            vinfo[x - firstVreg].extBits = vi0.extBits;
+                            vinfo[x - firstVreg].extTo = vi0.extTo;
+                            vinfo[x - firstVreg].extSigned = vi0.extSigned;
+                            rename[r] = x;
+                        }
+                    }
+                }
+                Reg rn(Reg r) { return r && !isPhys(r) && r - firstVreg < nregs && rename[r - firstVreg] ? rename[r - firstVreg] : r; }
+                // the registers used after the loop, and those defined before it
+                bool usedOutside(Reg r) { return usedOut[r - firstVreg]; }
+                bool usedOutsideAny(Reg r) { return usedOutAny[r - firstVreg]; }
+                bool definedOutside(Reg r) { return ndefs[r - firstVreg] > ndefsIn[r - firstVreg]; }
+
+                // the checks of this way's own segments and its stores
+                foreach (v; h .. l + 1)
+                    if (reach[v] && !dom.dominates(v, l))
+                        foreach (ref k; checks[])
+                            if (k.removable && segOf[k.brAt] == v)
+                                checkHolds(k);
+                {
+                    // each group of loads through one base against each store
+                    Barray!Reg bases;
+                    scope (exit) bases.dtor();
+                    foreach (ref ld; loads[])
+                        if (ld.hoisted)
+                        {
+                            const i = &ins[ld.at];
+                            const b = mapped(i.a);
+                            bool seen;
+                            foreach (x; bases[])
+                                seen |= x == b;
+                            if (!seen)
+                                bases.push(b);
+                        }
+                    foreach (ref st; stores[])
+                    {
+                        if (!reach[segOf[st.at]])
+                            continue;
+                        exact(st.a);
+                        // the bytes stored: [r + c * v0 + k + lo, r + c * vlast + k + hi)
+                        PV slo = addR(addK(mulK(v0, st.a.c), st.a.k + st.lo), mapped(st.a.r));
+                        PV shi = addR(addK(mulK(vlast, st.a.c), st.a.k + st.hi), mapped(st.a.r));
+                        foreach (b; bases[])
+                        {
+                            long lo = long.max, hi = long.min;
+                            foreach (ref ld; loads[])
+                                if (ld.hoisted && mapped(ins[ld.at].a) == b)
+                                {
+                                    const i = &ins[ld.at];
+                                    lo = i.imm < lo ? i.imm : lo;
+                                    hi = i.imm + i.sz > hi ? i.imm + i.sz : hi;
+                                }
+                            Reg llo = regOf(addK(PV(false, 0, b), lo)), lhi = regOf(addK(PV(false, 0, b), hi));
+                            // they overlap if llo < shi and slo < lhi
+                            put(LOp.cmp, 8, noReg, llo, regOf(shi));
+                            LIns cc;
+                            cc.op = LOp.ccmp;
+                            cc.sz = 8;
+                            cc.cond = COND.cc;
+                            cc.a = regOf(slo);
+                            cc.b = lhi;
+                            cc.imm = 2;         // C set, so not LO
+                            code.push(cc);
+                            branchTo(COND.cc, slowBlock, false);
+                        }
+                    }
+                }
+                if (impossible)
+                    return false;
+                // the registers the loop changes, as they are on entry
+                foreach (r; 0 .. nregs)
+                    if (rename[r] && definedOutside(cast(Reg)(r + firstVreg)))
+                        put(LOp.copy, vinfo[r].rc == RC.gp ? 8 : vinfo[r].sz, rename[r], cast(Reg)(r + firstVreg));
+                // the copy of the loop
+                foreach (v; h .. l + 1)
+                    labelOf[v] = targeted[v] ? newLabel() : uint.max;
+                const copyStart = code.length;
+                foreach (v; h .. l + 1)
+                {
+                    if (!reach[v])
+                        continue;
+                    if (labelOf[v] != uint.max)
+                    {
+                        LIns lab;
+                        lab.op = LOp.label;
+                        lab.target = labelOf[v];
+                        code.push(lab);
+                    }
+                    foreach (n; segStart[v] .. segEnd(v))
+                    {
+                        LIns i = ins[n];
+                        if (i.op == LOp.nop || i.op == LOp.label || skip(cast(uint)n))
+                            continue;
+                        if (const k = checkAt(cast(uint)n))
+                        {
+                            if (k.inLoopFail)
+                                branchTo(COND.al, labelOf[k.okSeg], true);
+                            continue;
+                        }
+                        if (i.op == LOp.br || i.op == LOp.bcond || i.op == LOp.cbz)
+                        {
+                            const wy = way(cast(uint)n);
+                            if (wy == 0)
+                                continue;
+                            const t = segOfTarget(i);
+                            if (t < h || t > l)
+                            {
+                                if (i.flags & F.toLabel)
+                                    return false;   // a label of another block
+                                // out of the loop: through the copies back of what is used there
+                                const stub = newLabel();
+                                LIns s;
+                                s.op = LOp.label;
+                                s.target = stub;
+                                delayed.push(s);
+                                foreach (r; 0 .. nregs)
+                                    if (rename[r] && usedOutsideAny(cast(Reg)(r + firstVreg)))
+                                    {
+                                        LIns c;
+                                        c.op = LOp.copy;
+                                        c.sz = cast(ubyte)(vinfo[r].rc == RC.gp ? 8 : vinfo[r].sz);
+                                        c.d = cast(Reg)(r + firstVreg);
+                                        c.a = rename[r];
+                                        delayed.push(c);
+                                    }
+                                LIns j;
+                                j.op = LOp.br;
+                                j.cond = COND.al;
+                                j.target = i.target;
+                                delayed.push(j);
+                                i.target = stub;
+                            }
+                            else
+                                i.target = labelOf[t];
+                            i.flags |= F.toLabel;
+                            if (wy == 1)
+                            {
+                                i.op = LOp.br;
+                                i.cond = COND.al;
+                                i.a = noReg;
+                            }
+                        }
+                        if (i.op == LOp.ld && i.d && !isPhys(i.d) && loadOf[i.d - firstVreg] >= 0 &&
+                            loads[loadOf[i.d - firstVreg]].hoisted)
+                        {
+                            const ld = &loads[loadOf[i.d - firstVreg]];
+                            LIns c;
+                            c.op = LOp.copy;
+                            c.sz = cast(ubyte)(rcOf(i.d) == RC.gp ? 8 : i.sz);
+                            c.d = rn(i.d);
+                            c.a = ld.h;
+                            c.loc = i.loc;
+                            code.push(c);
+                            continue;
+                        }
+                        i.d = rn(i.d);
+                        i.a = rn(i.a);
+                        i.b = rn(i.b);
+                        i.c = rn(i.c);
+                        code.push(i);
+                    }
+                }
+                /* with no branches left but back to its start, the copy defines each of
+                 * its registers on the one way through it
+                 */
+                {
+                    uint nbr;
+                    foreach (ref i; code[copyStart .. code.length])
+                        if ((i.op == LOp.br || i.op == LOp.bcond || i.op == LOp.cbz) &&
+                            !(i.op == LOp.bcond && i.target == labelOf[h]) &&
+                            !(i.op == LOp.br && &i + 1 < code[].ptr + code.length && (&i)[1].op == LOp.label &&
+                              (&i)[1].target == i.target))
+                            ++nbr;
+                    if (!nbr)
+                        foreach (ref i; code[copyStart .. code.length])
+                            i.flags &= ~F.condDef;
+                }
+                // out of the loop, with what is used after it
+                const lexit = newLabel();
+                {
+                    LIns lab;
+                    lab.op = LOp.label;
+                    lab.target = lexit;
+                    code.push(lab);
+                }
+                foreach (r; 0 .. nregs)
+                    if (rename[r] && usedOutside(cast(Reg)(r + firstVreg)))
+                        put(LOp.copy, vinfo[r].rc == RC.gp ? 8 : vinfo[r].sz, cast(Reg)(r + firstVreg), rename[r]);
+                branchTo(COND.al, exitBlock, false);
+                foreach (ref i; delayed[])
+                    code.push(i);
+                delayed.setLength(0);
+                return true;
+            }
+            usedOut[][] = false;
+            usedOutAny[][] = false;
+            // the segments reached from the exit, whose uses the copies' values reach
+            reach.setLength(ns);
+            reach[][] = false;
+            work.setLength(0);
+            work.push(e);
+            reach[e] = true;
+            while (work.length)
+            {
+                const s = work[work.length - 1];
+                work.setLength(work.length - 1);
+                foreach (x; segSucc[segSuccStart[s] .. segSuccStart[s + 1]])
+                    if (!reach[x])
+                    {
+                        reach[x] = true;
+                        work.push(x);
+                    }
+            }
+            foreach (n, ref i; ins[])
+                if (n < start || n >= lend)
+                {
+                    const Reg[3] used = [i.a, i.b, i.c];
+                    foreach (r; used)
+                        if (r && !isPhys(r) && r - firstVreg < nregs)
+                        {
+                            usedOutAny[r - firstVreg] = true;
+                            usedOut[r - firstVreg] |= reach[segOf[n]];
+                        }
+                }
+            bool emitWays(uint level, uint bits)
+            {
+                if (level == tests.length)
+                    return emitVariant(bits);
+                const t = &tests[level];
+                const lab = newLabel();
+                if (t.flagsAt != uint.max)
+                {
+                    LIns c = ins[t.flagsAt];
+                    c.a = mapped(c.a);
+                    c.b = mapped(c.b);
+                    code.push(c);
+                }
+                LIns b = ins[t.brAt];
+                b.a = mapped(b.a);
+                b.target = lab;
+                b.flags |= F.toLabel;
+                code.push(b);
+                if (!emitWays(level + 1, bits))
+                    return false;
+                LIns lb;
+                lb.op = LOp.label;
+                lb.target = lab;
+                code.push(lb);
+                return emitWays(level + 1, bits | 1 << level);
+            }
+            if (!emitWays(0, 0))
+                return fails("copy");
+
+            // a branch to the label just after it goes on anyway
+            {
+                size_t k = 0;
+                foreach (n, ref i; code[])
+                {
+                    if (i.op == LOp.br && i.flags & F.toLabel && n + 1 < code.length && code[n + 1].op == LOp.label &&
+                        code[n + 1].target == i.target)
+                        continue;
+                    code[k++] = i;
+                }
+                code.setLength(k);
+            }
+            Barray!Insert inserts;
+            scope (exit) inserts.dtor();
+            foreach (ref i; code[])
+            {
+                if (!i.loc)
+                    i.loc = ins[start].loc;
+                inserts.push(Insert(start, i, false));
+            }
+            versionedBlocks.push(hb);
+            versionedBlocks.push(segBlock[p]);
+            applyInserts(inserts);
+            if (log)
+                fprintf(stderr, "newcg-version: versioned %s: %d loads hoisted, %d checks removed, %d tests\n",
+                    funcsym_p.Sident.ptr, nhoisted, nremoved, cast(int)tests.length);
+            return true;
+        }
+        if (tryLoop())
+            return true;
+    }
+    return false;
+}
+
+/// The blocks of the loops versioned, and of the copies, which are not versioned again
+private __gshared Barray!uint versionedBlocks;
+
+/* Whether r holds the constant k wherever it is read: defined once, by a constant or a
+ * copy of one
+ */
+@trusted
+private bool constOf(Reg r, out long k)
+{
+    foreach (depth; 0 .. 4)
+    {
+        if (!r || isPhys(r) || r - firstVreg >= memDef.length)
+            return false;
+        const n = memDef[r - firstVreg];
+        if (n == uint.max)
+            return false;
+        const i = &ins[n];
+        if (i.op == LOp.movi)
+        {
+            k = i.imm;
+            return true;
+        }
+        if (i.op != LOp.copy || rcOf(i.a) != RC.gp)
+            return false;
+        r = i.a;
+    }
+    return false;
+}
+
+
 /******************************* Loop vectorization ******************************/
 
 /* The 128 bit NEON instructions the loop vectorizer makes, with their registers 0
@@ -11457,6 +12776,8 @@ private enum Neon : uint
     // between 4 lanes of 32 bits and two vectors of 2 lanes of 64 bits
     sxtl2d = 0x0F20A400, sxtl2_2d = 0x4F20A400, uxtl2d = 0x2F20A400, uxtl2_2d = 0x6F20A400,
     uzp1_4s = 0x4E801800,       // the low 32 bits of the 64 bit lanes of Vn, then of Vm
+    // the lanes of the low halves of Vn and Vm in turn: bytes, of 8 bytes, halves, words, and of the high halves
+    zip1_8b = 0x0E003800, zip1_8h = 0x4E403800, zip2_4s = 0x4E807800,
 }
 
 /* The form on 2 lanes of 64 bits of the instruction on 4 lanes of 32 bits templ,
@@ -11628,6 +12949,12 @@ private struct LoopVec
     bool d64;                   // the lanes are 2 of 64 bits, not 4 of 32
     ubyte nb;                   // or of nb bytes, 1 or 2: 16 or 8 lanes, each of the low bits of the values
     bool looked;                // the loop's instructions were looked at
+    // a store every other element, waiting for the one between, done with it as one store
+    bool pendSt;
+    int pendT;
+    long pendK;
+    ubyte pendSz;
+    Reg pendR;
 
     void dtor()
     {
@@ -11656,6 +12983,7 @@ private struct LoopVec
         ivTerm = -1;
         hasStore = false;
         looked = false;
+        pendSt = false;
     }
 
     // the number of iterations the vector loop does at once
@@ -11867,6 +13195,16 @@ private struct LoopVec
             (cond == (signed ? COND.lt : COND.cc) || signed && smallBound))
         {
             t = term(signed ? LvT.sext : LvT.zext, ivTerm, -1, 0, noReg);
+            k = x.k;
+            return true;
+        }
+        /* c times an induction going up from 0 or more below a constant bound, plus k,
+         * not wrapping around in any iteration: the extension of c times its extension
+         */
+        if (ivSize == 4 && cond == COND.cc && boundIsImm && x.k >= 0 && x.term == scaleTerm(ivTerm, c) &&
+            c * (cast(uint)boundImm - 1L) + x.k < 0x8000_0000L)
+        {
+            t = scaleTerm(term(signed ? LvT.sext : LvT.zext, ivTerm, -1, 0, noReg), c);
             k = x.k;
             return true;
         }
@@ -12755,11 +14093,15 @@ private struct LoopVec
             {
                 if (i.flags & F.volatile_)
                     return no("volatile load");
+                bool loadPending = pendSt;
                 int t;
                 long c, k;
                 Reg pa, ba, bx;
                 if (!address(i, i.a, i.b, t, c, k, pa, ba, bx))
                     return false;
+                // a store waiting for its other half may be of what this reads
+                if (loadPending && t == pendT)
+                    return no("load between interleaved stores");
                 if (c == 0)
                 {
                     // the same in every iteration, as stores to other memory leave it
@@ -12843,6 +14185,77 @@ private struct LoopVec
                 Reg pa, ba, bx;
                 if (!address(i, i.b, i.c, t, c, k, pa, ba, bx))
                     return false;
+                if (c == 2 * i.sz && !d64 && !nb && (rcOf(i.a) == RC.gp ? i.sz <= 4 : i.sz == 4))
+                {
+                    /* every other element: with the store of the elements between, the
+                     * lanes of the two in turn
+                     */
+                    mems.push(LvMem(true, false, i.sz, t, c, k, pa));
+                    hasStore = true;
+                    loaded.setLength(0);
+                    if (!lanesFit(v))
+                        return no("narrow affine");
+                    Reg r = lanesOf(v);
+                    if (i.sz <= 2)
+                        r = vop(Neon.xtn4h, r);
+                    if (i.sz == 1)
+                        r = vop(Neon.xtn8b, r);
+                    if (!pendSt)
+                    {
+                        pendSt = true;
+                        pendT = t;
+                        pendK = k;
+                        pendSz = i.sz;
+                        pendR = r;
+                        return true;
+                    }
+                    if (pendT != t || pendSz != i.sz || k - pendK != i.sz && pendK - k != i.sz)
+                        return no("interleaved store");
+                    pendSt = false;
+                    const lower = pendK > k;
+                    Reg lo = lower ? r : pendR, hi = lower ? pendR : r;
+                    Reg base = ba;
+                    long imm = lower ? i.imm : i.imm - i.sz;
+                    if (bx)
+                    {
+                        base = newVreg(RC.gp, 8);
+                        emitTo(body, LOp.add, 8, base, ba, bx);
+                    }
+                    long off;
+                    const vsz = 2 * i.sz * lanes;
+                    Reg at = reach(base, imm, vsz == 8 ? 8 : 16, off);
+                    if (vsz == 32 && !(off >= 0 && off % 16 == 0 && off / 16 < 4095 || off >= -256 && off + 16 < 256))
+                    {
+                        at = reach(at, off, 16, off);
+                        if (off)
+                        {
+                            Reg d = newVreg(RC.gp, 8);
+                            addImm(body, 8, d, at, off);
+                            at = d;
+                            off = 0;
+                        }
+                    }
+                    void storeAt(Reg x, long o, uint size)
+                    {
+                        LIns s;
+                        s.op = LOp.vst;
+                        s.sz = cast(ubyte)size;
+                        s.a = x;
+                        s.b = at;
+                        s.imm = o;
+                        body.push(s);
+                    }
+                    if (i.sz == 4)
+                    {
+                        storeAt(vop(Neon.zip1_4s, lo, hi), off, 16);
+                        storeAt(vop(Neon.zip2_4s, lo, hi), off + 16, 16);
+                    }
+                    else
+                        storeAt(vop(i.sz == 1 ? Neon.zip1_8b : Neon.zip1_8h, lo, hi), off, vsz);
+                    return true;
+                }
+                if (pendSt)
+                    return no("interleaved store");
                 if (c != i.sz || (d64 ? i.sz != 8 : i.sz > 4))
                     return no("store stride");
                 if (nb && (i.sz != nb || rcOf(i.a) != RC.gp))
@@ -13157,7 +14570,7 @@ private struct LoopVec
             case LOp.csel, LOp.fcsel:
             {
                 Reg mm;
-                if (nb && minMax(i, va, vb, mm))
+                if (minMax(i, va, vb, mm))
                     r = mm;
                 else
                 {
@@ -13235,14 +14648,20 @@ private struct LoopVec
         return true;
     }
 
-    /* In narrow lanes, the select i of va and vb as the minimum or maximum of the two
-     * it is, when the comparison it reads is of them: SMAX, SMIN, UMAX or UMIN
+    /* The select i of va and vb as the minimum or maximum of the two it is, when the
+     * comparison it reads is of them, in narrow lanes or 32 bit ones: SMAX, SMIN, UMAX
+     * or UMIN. Also the second select of a clamp, q > C ? C : x of x = max(q, D) with
+     * D <= C, which is min(x, C) (and q < C ? C : x of x = min(q, D), D >= C, max(x, C))
      */
     @trusted bool minMax(ref const LIns i, int va, int vb, out Reg r)
     {
         if (i.op != LOp.csel || curFlags < 0 || flags[curFlags].uni)
             return false;
         const f = &flags[curFlags];
+        // in 32 bit lanes, of 32 bit compares and selects only
+        if (!nb && (i.sz != 4 || f.sz != 4 || f.op != LOp.cmp && f.op != LOp.cmpi))
+            return false;
+        const lb = nb ? nb * 8 : 32;    // the bits of a lane
         // the register a value the same in every iteration extends from nb bytes or more, as narrow lanes hold the same of both
         @trusted Reg root(int v)
         {
@@ -13253,7 +14672,7 @@ private struct LoopVec
             while (r && !isPhys(r) && r - firstVreg < nregs && ndefs[r - firstVreg] == 1)
             {
                 const d = &ins[defIns[r - firstVreg]];
-                if (d.op != LOp.sext && d.op != LOp.zext || d.imm < nb * 8 || !d.a || rcOf(d.a) != RC.gp)
+                if (d.op != LOp.sext && d.op != LOp.zext || d.imm < lb || !d.a || rcOf(d.a) != RC.gp)
                     break;
                 r = d.a;
             }
@@ -13270,7 +14689,7 @@ private struct LoopVec
             if (x.kind == LvVal.Kind.lanes && y.kind == LvVal.Kind.lanes)
                 return x.body && x.body == y.body;
             if (x.kind == LvVal.Kind.uni && x.isConst && y.kind == LvVal.Kind.uni && y.isConst)
-                return ((x.cval ^ y.cval) & ((1L << (nb * 8)) - 1)) == 0;
+                return ((x.cval ^ y.cval) & ((1L << lb) - 1)) == 0;
             return root(v) && root(v) == root(w);
         }
         bool isB(int v, int fb)
@@ -13284,20 +14703,111 @@ private struct LoopVec
         }
         const aFirst = same(f.a, va) && isB(vb, f.b);     // cond ? a : b, of a <=> b
         const bFirst = same(f.a, vb) && isB(va, f.b);     // of b <=> a
-        if (!aFirst && !bFirst)
-            return false;
         uint bc;
         bool u;
         const why0 = why;
-        if (!laneCond(curFlags, i.cond, bc, u) || bc == COND.eq || bc == COND.ne)
+        if (nb)
         {
-            why = why0;
-            return false;
+            if (!laneCond(curFlags, i.cond, bc, u) || bc == COND.eq || bc == COND.ne)
+            {
+                why = why0;
+                return false;
+            }
         }
-        bool max = bc == COND.gt || bc == COND.ge;
-        if (bFirst)
-            max = !max;
-        r = vop(u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s), lanesOf(va), lanesOf(vb));
+        else
+        {
+            switch (i.cond)
+            {
+                case COND.gt, COND.ge, COND.lt, COND.le: bc = i.cond; break;
+                case COND.hi: bc = COND.gt; u = true; break;
+                case COND.cs: bc = COND.ge; u = true; break;
+                case COND.cc: bc = COND.lt; u = true; break;
+                case COND.ls: bc = COND.le; u = true; break;
+                default: return false;
+            }
+        }
+        Neon op(bool max) { return u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s); }
+        if (aFirst || bFirst)
+        {
+            bool max = bc == COND.gt || bc == COND.ge;
+            if (bFirst)
+                max = !max;
+            r = vop(op(max), lanesOf(va), lanesOf(vb));
+            return true;
+        }
+        // q > C ? C : x, x the select of q and D by q <=> D; C and D constants
+        if (nb)
+            return false;
+        long C;
+        if (f.op == LOp.cmpi)
+            C = f.imm;
+        else if (f.b >= 0 && vals[f.b].kind == LvVal.Kind.uni && vals[f.b].isConst)
+            C = vals[f.b].cval;
+        else
+            return false;
+        bool isC(int v)
+        {
+            const y = &vals[v];
+            return y.kind == LvVal.Kind.uni && y.isConst && cast(int)y.cval == cast(int)C;
+        }
+        bool above = bc == COND.gt || bc == COND.ge;
+        int xi = vb, ci = va;
+        if (!isC(va))
+        {
+            // q <= C ? x : C, the same as q > C ? C : x
+            if (!isC(vb))
+                return false;
+            xi = va;
+            ci = vb;
+            above = !above;
+        }
+        const xv = &vals[xi];
+        if (xv.kind != LvVal.Kind.lanes || xv.op != LOp.csel || xv.sz != 4 || xv.fl < 0)
+            return false;
+        const g = &flags[xv.fl];
+        if (g.op != LOp.cmp && g.op != LOp.cmpi || g.sz != 4 || g.uni || !same(g.a, f.a))
+            return false;
+        // x's select: which operand is q and which the constant D, and D
+        long D;
+        bool dConst(int v)
+        {
+            const y = &vals[v];
+            if (y.kind != LvVal.Kind.uni || !y.isConst)
+                return false;
+            D = cast(int)y.cval;
+            return true;
+        }
+        bool qFirst;
+        if (same(xv.oa, f.a) && dConst(xv.ob))
+            qFirst = true;
+        else if (same(xv.ob, f.a) && dConst(xv.oa))
+            qFirst = false;
+        else
+            return false;
+        if (g.op == LOp.cmpi ? cast(int)g.imm != D : !dConst(g.b) || !same(g.b, qFirst ? xv.ob : xv.oa))
+            return false;
+        // x = (q gcond D) ? first : second: whether it is max(q, D)
+        bool xmax, xu;
+        switch (xv.cond)
+        {
+            case COND.gt, COND.ge: xmax = true; break;
+            case COND.lt, COND.le: xmax = false; break;
+            case COND.hi, COND.cs: xmax = true; xu = true; break;
+            case COND.cc, COND.ls: xmax = false; xu = true; break;
+            default: return false;
+        }
+        if (!qFirst)
+            xmax = !xmax;
+        if (xu != u)
+            return false;
+        const lessEq = u ? cast(uint)D <= cast(uint)C : cast(int)D <= cast(int)C;
+        const moreEq = u ? cast(uint)D >= cast(uint)C : cast(int)D >= cast(int)C;
+        if (above && xmax && lessEq)
+            r = vop(op(false), lanesOf(xi), lanesOf(ci));       // min(x, C)
+        else if (!above && !xmax && moreEq)
+            r = vop(op(true), lanesOf(xi), lanesOf(ci));        // max(x, C)
+        else
+            return false;
         return true;
     }
 
@@ -13581,6 +15091,15 @@ private bool vectorizeLoops()
                 }
                 if (cnd != COND.cc && cnd != COND.lt && cnd != COND.ne)
                     return fails("latch condition");
+                long bimm = cmp.imm;
+                // a constant bound made again in each iteration
+                if (inLoopReg(b) && lv.ndefs[b - firstVreg] == 1 && ins[lv.defIns[b - firstVreg]].op == LOp.movi)
+                {
+                    bimm = ins[lv.defIns[b - firstVreg]].imm;
+                    if (cmp.sz == 4)
+                        bimm = cnd == COND.lt ? cast(int)bimm : cast(uint)bimm;
+                    b = noReg;
+                }
                 if (!inLoopReg(x) || b && (isPhys(b) || inLoopReg(b)))
                     return fails("latch operands");
                 // x is the induction, or its update
@@ -13601,7 +15120,7 @@ private bool vectorizeLoops()
                 lv.cond = cnd;
                 lv.bound = b;
                 lv.boundIsImm = !b;
-                lv.boundImm = cmp.imm;
+                lv.boundImm = bimm;
             }
             lv.ivTerm = lv.term(LvT.reg, -1, -1, 0, lv.iv);
 
@@ -13638,6 +15157,8 @@ private bool vectorizeLoops()
             foreach (n; start .. cmpAt)
                 if (!lv.look(ins[n]))
                     return fails(lv.why);
+            if (lv.pendSt)
+                return fails("store stride");
             foreach (n; cmpAt + 1 .. lend - 1)
                 if (ins[n].op != LOp.nop)
                     return fails("latch");
@@ -13805,9 +15326,17 @@ private bool vectorizeLoops()
              */
             const scalarLabel = br.target;
             const scalarToLabel = (br.flags & F.toLabel) != 0;
+            // a block, or a label in the block the code goes in, as of a versioned loop's copy
+            uint exitTarget = segBlock[e];
+            bool exitToLabel;
             if (segStart[e] != blockStart[segBlock[e]] || blockSeg[segBlock[e]] != e)
-                return fails("exit");
-            const exitTarget = segBlock[e];
+            {
+                if (ins[segStart[e]].op != LOp.label || segBlock[e] != segBlock[h] ||
+                    blockStart[segBlock[h]] == segStart[h])
+                    return fails("exit");
+                exitTarget = ins[segStart[e]].target;
+                exitToLabel = true;
+            }
 
             // the code before the vector loop: the bound, and enough iterations left
             Barray!LIns code;
@@ -13925,6 +15454,13 @@ private bool vectorizeLoops()
                     endOf[m] = newVreg(RC.gp, 8);
                     if (x.uniform)
                         LoopVec.addImm(code, 8, endOf[m], x.addr, x.size);
+                    else if (x.c > x.size)
+                    {
+                        // one past the last byte accessed: addr + c * (cnt - 1) + size
+                        Reg e = newVreg(RC.gp, 8);
+                        LoopVec.emitTo(code, LOp.add, 8, e, x.addr, times(x.c));
+                        LoopVec.emitTo(code, LOp.subi, 8, endOf[m], e, noReg, x.c - x.size);
+                    }
                     else
                         LoopVec.emitTo(code, LOp.add, 8, endOf[m], x.addr, times(x.size));
                 }
@@ -13938,7 +15474,15 @@ private bool vectorizeLoops()
                         continue;
                     if (A.uniform && !B.store || B.uniform && !A.store)
                         continue;
-                    if (!A.uniform && !B.uniform && A.size == B.size)
+                    if (!A.uniform && !B.uniform && A.size == B.size && A.c == B.c && A.term == B.term && A.c > A.size)
+                    {
+                        // every other element: those of A and B are apart, or the same
+                        const d = B.k - A.k, r = (d % A.c + A.c) % A.c;
+                        if (r >= A.size && r <= A.c - A.size)
+                            continue;
+                        return fails("overlap");
+                    }
+                    if (!A.uniform && !B.uniform && A.size == B.size && A.c == A.size && B.c == B.size)
                     {
                         // B - A (B after A in the iteration) not in 1 .. L sizes - 1
                         if (A.term == B.term)
@@ -14084,11 +15628,11 @@ private bool vectorizeLoops()
                 LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, Neon.fmovWS);
             }
             if (known >= 0 && known % L == 0)
-                branch(code, COND.al, exitTarget, false);      // no iterations left
+                branch(code, COND.al, exitTarget, exitToLabel);      // no iterations left
             else
             {
                 LoopVec.emitTo(code, LOp.cmp, w, noReg, lv.iv, nreg);
-                branch(code, notCond, exitTarget, false);
+                branch(code, notCond, exitTarget, exitToLabel);
             }
 
             // commit

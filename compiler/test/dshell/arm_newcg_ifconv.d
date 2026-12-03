@@ -31,8 +31,9 @@ int main()
         const asmLog = OUTPUT_BASE ~ "_" ~ name ~ ".asm";
         {
             auto f = File(asmLog, "w");
+            // loop versioning copies loops, and what is counted with them
             run("$DMD -m$MODEL -O -inline -release -vasm -of" ~ exe ~ " " ~ src, f, stderr,
-                ["DMD_NEWCG": "1", "DMD_NEWCG_NOLOOPVEC": "1"]);
+                ["DMD_NEWCG": "1", "DMD_NEWCG_NOLOOPVEC": "1", "DMD_NEWCG_NOVERSION": "1"]);
         }
         run(exe);
         run("$DMD -m$MODEL -O -inline -release -of" ~ exe ~ " " ~ src, stdout, stderr, ["DMD_NEWCG": "1"]);
