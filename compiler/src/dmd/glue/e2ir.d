@@ -97,6 +97,15 @@ alias Elems = Array!(elem *);
  *      true if actually implicitly passed by reference
  */
 package(dmd.glue)
+/* Returns: whether a struct of `size` bytes, no larger than a register, is passed
+ * by reference in the Microsoft x64 calling convention: only structs of 1, 2, 4 or 8
+ * bytes are passed as integers of that size
+ */
+bool win64OddSize(ulong size)
+{
+    return (size & (size - 1)) != 0;
+}
+
 bool ISX64REF(Declaration var)
 {
     if (var.isReference())
@@ -114,7 +123,8 @@ bool ISX64REF(Declaration var)
              */
             return var.type.size(Loc.initial) > registerSize
                 || (var.storage_class & STC.lazy_)
-                || (var.type.isTypeStruct() && var.type.isTypeStruct().sym.hasCopyConstruction());
+                || (var.type.isTypeStruct() && (var.type.isTypeStruct().sym.hasCopyConstruction() ||
+                                                win64OddSize(var.type.size(Loc.initial))));
         }
         else if (target.os & Target.OS.Windows)
         {
@@ -141,7 +151,8 @@ bool ISX64REF(ref IRState irs, Expression exp)
     if (irs.target.os == Target.OS.Windows && irs.target.isX86_64)
     {
         return exp.type.size(Loc.initial) > registerSize
-               || (exp.type.isTypeStruct() && exp.type.isTypeStruct().sym.hasCopyConstruction());
+               || (exp.type.isTypeStruct() && (exp.type.isTypeStruct().sym.hasCopyConstruction() ||
+                                               win64OddSize(exp.type.size(Loc.initial))));
     }
     else if (irs.target.os & Target.OS.Windows)
     {
