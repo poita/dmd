@@ -12097,6 +12097,19 @@ private bool versionLoops()
                 nremoved += k.removable;
             if (!nhoisted && !nremoved && !tests.length)
                 return fails("nothing to gain");
+            // hoisting loads alone does not pay for the copy of a loop with branches in
+            // it, which if-conversion (after this) takes in the loop, but not in the copy
+            if (!nremoved && !tests.length)
+                foreach (n; start .. lend - 1)
+                {
+                    if (ins[n].op != LOp.bcond && ins[n].op != LOp.cbz)
+                        continue;
+                    bool isCheck;
+                    foreach (ref k; checks[])
+                        isCheck |= k.brAt == n;
+                    if (!isCheck)
+                        return fails("branches, loads only");
+                }
 
             /* The stores: each to an affine address, or to a local whose address is not taken
              */
