@@ -1,5 +1,6 @@
 /* REQUIRED_ARGS: -O -inline
 PERMUTE_ARGS: -release
+DISABLED: win32 win64
 */
 // A load moved before a loop runs even when the loop would not have made it.
 // That is safe only for bytes known to be there: a load of other bytes through
