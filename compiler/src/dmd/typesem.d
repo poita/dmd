@@ -1142,10 +1142,9 @@ Type toBasetype(Type _this)
 {
     /* This function is used heavily.
      * De-virtualize it so it can be easily inlined.
+     * One expression, which the inliner of the dmd 2.079 bootstrap host inlines too.
      */
-    if (auto te = _this.isTypeEnum())
-        return te.toBasetype2();
-    return _this;
+    return _this.ty == Tenum ? (cast(TypeEnum)_this).toBasetype2() : _this;
 }
 
 Type toBasetype2(TypeEnum _this)
