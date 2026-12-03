@@ -324,11 +324,17 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
     {
         if (e.Eoper != OPstreq || e.Ecount || e.E1.Eoper != OPvar || e.E1.Voffset != 0)
             return null;
+        // the data is read through its address, which position independent code
+        // loads from the GOT, or as a variable
         const(elem)* e2 = e.E2;
-        if (e2.Eoper != OPind || e2.E1.Eoper != OPrelconst || e2.E1.Voffset != 0 ||
-            !(e2.E1.Vsym.Sflags & SFLreadonly) || !e.ET || type_size(e.ET) != type_size(s.Stype))
+        if (e2.Eoper == OPind)
+            e2 = e2.E1.Eoper == OPrelconst || e2.E1.Eoper == OPvar && typtr(e2.E1.Ety) ? e2.E1 : null;
+        else if (e2.Eoper != OPvar)
+            e2 = null;
+        if (!e2 || e2.Voffset != 0 ||
+            !(e2.Vsym.Sflags & SFLreadonly) || !e.ET || type_size(e.ET) != type_size(s.Stype))
             return null;
-        return cast(Symbol*)e2.E1.Vsym;
+        return cast(Symbol*)e2.Vsym;
     }
 
     // the address of a local in e, which is it or it plus an index, or null
@@ -432,6 +438,16 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
     if (!any)
         return;
 
+    // the address of data plus offset, through the GOT for position independent code
+    static elem* addressOf(Symbol* s, targ_size_t offset)
+    {
+        elem* a = el_ptr(s);
+        if (a.Eoper == OPrelconst)
+            a.Voffset = offset;
+        else if (offset)
+            a = el_bin(OPadd, a.Ety, a, el_long(TYsize_t, offset));
+        return a;
+    }
     bool forwarded(const Symbol* s)
     {
         return s.Ssymnum < globsym.length && globsym[s.Ssymnum] is s && source[s.Ssymnum] &&
@@ -452,8 +468,7 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
         if (e.Eoper == OPvar && forwarded(e.Vsym))
         {
             // a load through the data's address, which every code generator handles
-            elem* a = el_ptr(source[e.Vsym.Ssymnum]);
-            a.Voffset = e.Voffset;
+            elem* a = addressOf(source[e.Vsym.Ssymnum], e.Voffset);
             elem* load = el_una(OPind, e.Ety, a);
             load.ET = e.ET;
             load.Esrcpos = e.Esrcpos;
@@ -465,9 +480,17 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
             if (Symbol* s = localAddress(e.E1))
                 if (forwarded(s))
                 {
-                    addressPart(e.E1).Vsym = source[s.Ssymnum];
+                    elem* r = addressPart(e.E1);
+                    elem* a = addressOf(source[s.Ssymnum], r.Voffset);
+                    el_copy(r, a);          // r becomes the address
+                    if (!OTleaf(a.Eoper))
+                    {
+                        a.E1 = null;    // now r's
+                        a.E2 = null;
+                    }
+                    el_free(a);
                     if (e.E1.Eoper == OPadd)
-                        rewrite(e.E1.E1.Eoper == OPrelconst ? e.E1.E2 : e.E1.E1);
+                        rewrite(e.E1.E1 is r ? e.E1.E2 : e.E1.E1);
                     return;
                 }
         if (OTbinary(e.Eoper))
