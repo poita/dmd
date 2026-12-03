@@ -1902,7 +1902,7 @@ elem* toElem(Expression e, ref IRState irs)
              * There is no floating point remainder instruction, it's fmod().
              */
             Expression ev1 = be.e1;
-            while (auto ce = ev1.isCastExp())
+            for (auto ce = ev1.isCastExp(); ce; ce = ev1.isCastExp())
                 ev1 = ce.e1;
             const tym_t tyv = totym(ev1.type);
             const tym_t tyop = totym(be.e1.type);
