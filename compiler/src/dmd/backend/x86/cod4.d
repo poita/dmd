@@ -2323,7 +2323,11 @@ void cdshass(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
 
     tym_t tyml = tybasic(e1.Ety);              // type of lvalue
     uint sz = _tysize[tyml];
-    uint isbyte = tybyte(e.Ety) != 0;        // 1 for byte operations
+    /* The lvalue's width, not the result's: fixconvop() leaves a narrow
+     * lvalue under a shift of its promoted type, whose bits from the left
+     * are then those of the operator, as a byte or word shift brings in
+     */
+    uint isbyte = sz == 1;                     // 1 for byte operations
     tym_t tym = tybasic(e.Ety);                // type of result
     OPER oper = e.Eoper;
     assert(tysize(e2.Ety) <= REGSIZE);
@@ -2523,7 +2527,7 @@ void cdshass(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 // it's a left shift and we're not concerned about
                 // the flags. Remember that flags are not set if
                 // a shift of 0 occurs.
-                if (_tysize[tym] == SHORTSIZE &&
+                if (sz == SHORTSIZE &&
                     (oper == OPshrass || oper == OPashrass ||
                      (pretregs & mPSW && conste2)))
                      cdb.last().Iflags |= CF.opsize;            // 16 bit operand
