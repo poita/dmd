@@ -91,6 +91,42 @@ version (Posix)
     import core.sys.posix.unistd : dup2, fork, _exit, execvp, getpid;
 }
 
+/* A compiler that LDC instruments for profile-guided optimization writes its profile
+ * at exit to a file named for the process ID when the profiling runtime started:
+ * a forked worker would write the file its parent writes
+ */
+version (Posix) version (LDC)
+{
+    pragma(LDC_extern_weak) extern (C) const(char)* __llvm_profile_get_filename() nothrow @nogc;
+    pragma(LDC_extern_weak) extern (C) void __llvm_profile_set_filename(const(char)*) nothrow @nogc;
+}
+
+/* In an instrumented compiler, have this forked worker write its profile to a file of
+ * its own, the parent's name with the worker's process ID before the extension
+ */
+version (Posix)
+private void profileToOwnFile() nothrow @nogc
+{
+    version (LDC)
+    {
+        import core.stdc.stdio : snprintf;
+        import core.stdc.string : strlen, strcmp;
+        if (!&__llvm_profile_get_filename || !&__llvm_profile_set_filename)
+            return;
+        const(char)* name = __llvm_profile_get_filename();
+        if (!name || !*name)
+            return;
+        enum ext = ".profraw";
+        size_t len = strlen(name);
+        if (len >= ext.length && strcmp(name + len - ext.length, ext.ptr) == 0)
+            len -= ext.length;
+        char[4096] buf = void;
+        const n = snprintf(buf.ptr, buf.length, "%.*s-%d%s", cast(int)len, name, cast(int)getpid(), ext.ptr);
+        if (n > 0 && n < buf.length)
+            __llvm_profile_set_filename(buf.ptr);
+    }
+}
+
 /**************************************
  * Code generation can instantiate templates, adding the instances to the root
  * modules other workers generate; a worker adopts those it has added since the split
@@ -414,6 +450,7 @@ Workers split(ref Modules modules, uint n, uint[] assign)
                 break;
             if (pid == 0)
             {
+                profileToOwnFile();
                 dup2(fileno(output), 1);
                 dup2(fileno(output), 2);
                 resultFile = result;
