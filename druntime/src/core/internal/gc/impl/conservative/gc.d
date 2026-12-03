@@ -5770,6 +5770,8 @@ private void[] setupMetadata(void[] block, uint bits, size_t padding, size_t use
 }
 
 // the bytes of a scanned block past those asked for are zero, whatever was there
+// (with sentinels, the bytes past those asked for hold the post sentinel)
+debug (SENTINEL) {} else
 unittest
 {
     import core.memory : GC;

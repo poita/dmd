@@ -1,4 +1,4 @@
-void test()
+pragma(inline, false) void test()
 {
     int innerLocal = 20;
     throw new Exception("foo");
