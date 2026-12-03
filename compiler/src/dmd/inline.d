@@ -2618,7 +2618,7 @@ private void inlineScanModule(Module m, PASS pass, ErrorSink eSink)
  * the last of them being one.
  */
 /// Whether statements[i .. $] have no return statement in them
-bool restHasNoReturn(ref Statements statements, size_t i)
+public bool restHasNoReturn(ref Statements statements, size_t i)
 {
     import dmd.visitor.postorder : walkPostorder;
     extern (C++) final class Finder : StoppableVisitor
@@ -2639,7 +2639,7 @@ bool restHasNoReturn(ref Statements statements, size_t i)
     return true;
 }
 
-bool restEndsWithReturn(ref Statements statements, size_t i)
+public bool restEndsWithReturn(ref Statements statements, size_t i)
 {
     if (i >= statements.length)
         return false;

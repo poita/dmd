@@ -31,7 +31,7 @@
  *
  * $(UL
  * $(LI A name in the `NameTable` is written to arena space the worker reserves
- *      (`atomicFetchAdd` of `used`) before it publishes the entry by a `cas` of its
+ *      (an atomic add to `used`) before it publishes the entry by a `cas` of its
  *      slot, so a worker finding the entry through the slot reads the whole name.
  *      An entry reserved by a worker that lost the race for the slot stays in the
  *      arena with no worker needing it, which the scans of the arena skip.)
@@ -70,6 +70,10 @@ module dmd.parallel;
 
 import core.stdc.stdio;
 import core.stdc.stdlib;
+
+// qsort is only nothrow in newer versions of druntime (since 2.081.0)
+private alias QsortCmp = extern(C) int function(scope const void*, scope const void*) nothrow;
+private extern(C) void qsort(scope void* base, size_t nmemb, size_t size, QsortCmp compar) nothrow @nogc;
 import core.stdc.string;
 
 import dmd.arraytypes;
@@ -841,7 +845,7 @@ bool settleRound(size_t generated, out Dsymbol[] generate)
             needs ~= Need(fnv(name), name, e);
         }
         __gshared Need[] sorting;
-        extern (C) static int byName(const void* a, const void* b)
+        extern (C) static int byName(scope const void* a, scope const void* b) nothrow
         {
             auto x = cast(const Need*)a, y = cast(const Need*)b;
             if (x.hash != y.hash)
@@ -931,13 +935,13 @@ version (Posix)
      */
     private void meet()
     {
-        import core.atomic : atomicFetchAdd, atomicLoad, atomicStore;
+        import core.atomic : atomicLoad, atomicOp, atomicStore;
         import core.sys.posix.time : nanosleep, timespec;
         import core.sys.posix.unistd : getppid;
 
         stressPause(StressPoint.arrive);
         const meeting = atomicLoad(rendezvous.meetings);
-        if (atomicFetchAdd(rendezvous.arrived, 1) + 1 == workerCount)
+        if (atomicOp!"+="(rendezvous.arrived, 1) == workerCount)    // no atomicFetchAdd in older druntimes
         {
             atomicStore(rendezvous.arrived, 0u);
             atomicStore(rendezvous.meetings, meeting + 1);
@@ -1010,7 +1014,7 @@ version (Posix)
      */
     private Entry* find(const(char)[] name, bool add)
     {
-        import core.atomic : atomicFetchAdd, atomicLoad, cas;
+        import core.atomic : atomicLoad, atomicOp, cas;
 
         const h = fnv(name);
         uint mine;
@@ -1025,7 +1029,7 @@ version (Posix)
                 if (!mine)
                 {
                     const need = cast(uint)entrySize(name.length);
-                    const offset = atomicFetchAdd(names.used, need);
+                    const offset = atomicOp!"+="(names.used, need) - need;
                     if (offset + need > NameTable.arenaSize)
                         return null;
                     auto e = cast(Entry*)(names.arena.ptr + offset);
