@@ -6001,6 +6001,8 @@ void assignaddrc(ref CGstate cg, code* c)
                     c.Iflags = CF.off;
                     c.IFL1 = FL.const_;
                     c.IEV1.Vuns = -cg.EBPtoESP;
+                    if (I64)
+                        c.Irex |= REX_W;            // LEA RSP
                     if (cg.enforcealign)
                     {
                         // AND ESP, -STACKALIGN
@@ -6011,7 +6013,7 @@ void assignaddrc(ref CGstate cg, code* c)
                         cn.IFL2 = FL.const_;
                         cn.IEV2.Vsize_t = -STACKALIGN;
                         if (I64)
-                            c.Irex |= REX_W;
+                            cn.Irex |= REX_W;       // AND RSP
                         cn.next = c.next;
                         c.next = cn;
                     }
