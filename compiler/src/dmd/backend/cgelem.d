@@ -1218,6 +1218,17 @@ private elem* elmin(elem* e, Goal goal)
 {
     elem* e2 = e.E2;
 
+    /* x - c, with x real or imaginary and c complex, as -(c - x):
+     * the x86 code generator cannot subtract those mixed operands in this order
+     */
+    if (tycomplex(e.Ety) && !tycomplex(e.E1.Ety) && tycomplex(e2.Ety) &&
+        config.target_cpu != TARGET_AArch64)
+    {
+        e.E2 = e.E1;
+        e.E1 = e2;
+        return optelem(el_una(OPneg, e.Ety, e), goal);
+    }
+
     if (OPTIMIZER)
     {
         tym_t tym = e.Ety;
