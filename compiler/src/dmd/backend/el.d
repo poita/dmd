@@ -1413,6 +1413,36 @@ elem* el_convreal(ref GlobalOptimizer go, elem* e)
 }
 
 /************************************
+ * Convert an AArch64 vector constant to a read-only symbol, unless a few
+ * instructions make it.
+ */
+
+private @trusted
+elem* el_convneon(ref GlobalOptimizer go, elem* e)
+{
+    const sz = tysize(e.Ety);
+    if (sz != 16)
+        return e;
+    const ulong lo = e.EV.Vullong2[0];
+    const ulong hi = e.EV.Vullong2[1];
+    static int chunks(ulong v)
+    {
+        int n;
+        foreach (i; 0 .. 4)
+            n += ((v >> (i * 16)) & 0xFFFF) != 0;
+        return n;
+    }
+    if (lo == hi || chunks(lo) + chunks(hi) <= 3)
+        return e;               // see dmd.backend.arm.neon.loadVecConst()
+
+    tym_t ty = e.Ety;
+    Symbol* s = out_readonly_sym(ty, (cast(void*)&e.EV)[0 .. sz]);
+    el_free(e);
+    go.changes++;
+    return el_una(OPind, ty, el_ptr(s));
+}
+
+/************************************
  * Convert vector constant to a read-only symbol.
  * Needed iff vector code can't load immediate constants.
  */
@@ -1573,7 +1603,7 @@ elem* el_convert(ref GlobalOptimizer go, elem* e)
 
         case OPconst:
             if (tyvector(e.Ety))
-                e = el_convxmm(go, e);
+                e = go.AArch64 ? el_convneon(go, e) : el_convxmm(go, e);
             else if (tyfloating(e.Ety))
             {
                 if (config.inline8087)

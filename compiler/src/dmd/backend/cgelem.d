@@ -6257,7 +6257,7 @@ beg:
                     e2.E2.Eoper == OPconst &&
                     tysize(e2.E1.Ety) == tysize(e2.E2.Ety) &&
                     // Reordering floating point can change the semantics
-                    !tyfloating(e.Ety)
+                    !tyfloating(e.Ety) && !tyvector(e.Ety)
                    )
                 {
                   e.E1 = e2;
@@ -6356,6 +6356,8 @@ beg:
 
                       // Reordering floating point can change the semantics
                       && (!MARS || !tyfloating(e1.Ety))
+                      // evalu8() does not fold vector constants
+                      && !tyvector(e1.Ety)
                      )
                   {
                         // look for ((e op c1) op c2),

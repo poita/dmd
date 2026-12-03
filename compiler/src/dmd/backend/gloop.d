@@ -4623,6 +4623,9 @@ void loopConstants(ref BlockOpt bo)
         {
             while (!OTleaf(e.Eoper))
             {
+                // the opcodes of the SIMD intrinsics stay constants
+                if (e.Eoper == OPvector || e.Eoper == OPvecsto)
+                    return;
                 if (OTbinary(e.Eoper))
                 {
                     if (e.E2.Eoper == OPconst)

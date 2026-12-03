@@ -1604,6 +1604,15 @@ void tstresult(ref CGstate cg, ref CodeBuilder cdb, regm_t regm, tym_t tym, bool
 
 
 /******************************
+ * Returns: the registers of V8..V15 that a call destroys: AAPCS64 preserves only
+ * their low 64 bits, so those holding a live value of 128 bits do not survive it
+ */
+private regm_t vecClobber(ref CGstate cg)
+{
+    return cg.vecCallClobber & (cg.regcon.cse.mval | cg.msavereg);
+}
+
+/******************************
  * Given the result of an expression is in retregs,
  * generate necessary code to return result in outretregs.
  * Params:
@@ -1664,6 +1673,14 @@ void fixresult(ref CGstate cg, ref CodeBuilder cdb, elem* e, regm_t retregs, ref
                 cdb.gen1(INSTR.mov_register(sz == 8,msreg,msrreg));  // MOV msrreg,msreg
                 cdb.gen1(INSTR.mov_register(sz == 8,lsreg,lsrreg));  // MOV lsrreg,lsreg
             }
+        }
+        else if (sz == 16 && (tyvector(tym) || tym == TYreal))
+        {
+            // a 128 bit vector or float in a V register
+            assert(outretregs & INSTR.FLOATREGS);
+            reg_t Vn = findreg(retregs);
+            reg_t Vd = allocreg(cdb, outretregs, tym);
+            cdb.gen1(INSTR.mov_orr_advsimd_reg(1, Vn & 31, Vd & 31));  // MOV Vd.16B,Vn.16B
         }
         else if (tyfloating(tym))
         {
@@ -1895,7 +1912,7 @@ void callclib(ref CGstate cg, ref CodeBuilder cdb, elem* e, uint clib, ref regm_
     ClibInfo* cinfo;
     getClibInfo(clib, &s, &cinfo, config.objfmt, config.exe);
 
-    getregs(cdb,(~s.Sregsaved & (INSTR.ALLREGS | INSTR.FLOATREGS | mask(cg.BP)) & ~keepmask)); // mask of regs destroyed
+    getregs(cdb,((~s.Sregsaved | vecClobber(cg)) & (INSTR.ALLREGS | INSTR.FLOATREGS | mask(cg.BP)) & ~keepmask)); // mask of regs destroyed
     keepmask &= ~s.Sregsaved;
     int npushed = popcnt(keepmask);
     CodeBuilder cdbpop;
@@ -3091,9 +3108,9 @@ private void funccall(ref CGstate cg, ref CodeBuilder cdb, elem* e, uint numpara
         }
         else if (!tyfunc(s.ty()) || !(config.flags4 & CFG4optimized))
             // so we can replace func at runtime
-            getregs(cdbe,~cg.fregsaved & (INSTR.ALLREGS | INSTR.FLOATREGS));
+            getregs(cdbe,(~cg.fregsaved | vecClobber(cg)) & (INSTR.ALLREGS | INSTR.FLOATREGS));
         else
-            getregs(cdbe,~s.Sregsaved & (INSTR.ALLREGS | INSTR.FLOATREGS));
+            getregs(cdbe,(~s.Sregsaved | vecClobber(cg)) & (INSTR.ALLREGS | INSTR.FLOATREGS));
         if (sytab[s.Sclass] & SCSS)    // if function is on stack (!)
         {
             retregs = (INSTR.ALLREGS | INSTR.FLOATREGS) & ~keepmsk;
@@ -3148,7 +3165,7 @@ private void funccall(ref CGstate cg, ref CodeBuilder cdb, elem* e, uint numpara
 
         /* Mask of registers destroyed by the function call
          */
-        regm_t desmsk = (INSTR.ALLREGS | INSTR.FLOATREGS) & ~cg.fregsaved; // XMMREGS?
+        regm_t desmsk = (INSTR.ALLREGS | INSTR.FLOATREGS) & (~cg.fregsaved | vecClobber(cg));
         //printf("desmsk: %s\n", regm_str(desmsk));
 
         //if ((!OTleaf(e11.Eoper) || e11.Eoper == OPconst) &&
@@ -3453,7 +3470,7 @@ private void movParams(ref CGstate cg, ref CodeBuilder cdb, elem* e, uint funcar
         return;
     }
     bool isPair = isRegisterPair(true, tym, 0);
-    regm_t retregs = tyfloating(tym) ? INSTR.FLOATREGS : INSTR.ALLREGS;
+    regm_t retregs = (tyfloating(tym) || tyvector(tym)) ? INSTR.FLOATREGS : INSTR.ALLREGS;
     scodelem(cg,cdb, e, retregs, 0, true);
     if (holdsAggregate(tym, e.ET) && !tyfloating(tym))
     {
@@ -3538,9 +3555,16 @@ void loaddata(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t outretreg
         return;
     }
 
+    if (e.Eoper == OPconst && tyvector(tym))
+    {
+        import dmd.backend.arm.neon : cdneon;
+        cdneon(cg, cdb, e, outretregs);
+        return;
+    }
+
     if (outretregs == mPSW)
     {
-        regm_t retregs = tyfloating(tym) ? INSTR.FLOATREGS : INSTR.ALLREGS;
+        regm_t retregs = (tyfloating(tym) || tyvector(tym)) ? INSTR.FLOATREGS : INSTR.ALLREGS;
         // a register variable is tested in its own register
         if (e.Eoper == OPvar && e.Vsym.Sfl == FL.reg && e.Voffset == 0 && !tycomplex(tym) &&
             (_tysize[tym] == 4 || _tysize[tym] == 8) && _tysize[tym] == tysize(e.Vsym.Stype.Tty) &&
@@ -3738,7 +3762,7 @@ void loaddata(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t outretreg
             loadea(cg, cdb, e, cs, opmv, reg, 0, 0, 0, RM.load); // MOVSS/MOVSD reg,data
             checkSetVex(cdb.last(),tym);
         }
-        else if (sz == 16 && tym == TYreal) // TODO complex numbers?
+        else if (sz == 16 && (tym == TYreal || tyvector(tym))) // TODO complex numbers?
         {
             loadea(cg, cdb,e,cs,0,reg,0,0,0,RM.load);
             outretregs = mask(reg) | flags;

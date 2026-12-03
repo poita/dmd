@@ -118,6 +118,8 @@ void cgreg_init()
             (sz = cast(uint)type_size(s.Stype)) == 0 ||
             (tysize(s.ty()) == -1) ||
             (I16 && sz > REGSIZE) ||
+            // TODO AArch64: hold vectors in a single V register
+            (cgstate.AArch64 && tyvector(s.ty())) ||
             (tyfloating(s.ty()) && !(cgstate.AArch64 ? aarch64FloatRegCand(s.ty())
                                                       : config.fpxmmregs && tyxmmreg(s.ty())))
            )

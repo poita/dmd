@@ -73,11 +73,16 @@ nothrow:
 void REGSAVE_save(ref REGSAVE regsave, ref CodeBuilder cdb, reg_t reg, out uint idx)
 {
     //printf("REGSAVE_save() %s\n", regm_str(mask(reg)));
-    // TODO AArch64 do 128 bit registers
     if (!regsave.alignment)
         regsave.alignment = REGSIZE;
+    const bool q = (mask(reg) & INSTR.FLOATREGS) != 0;    // a V register is saved whole, it may hold a vector
+    if (q)
+    {
+        regsave.alignment = 16;
+        regsave.idx = (regsave.idx + 15) & ~15;
+    }
     idx = regsave.idx;
-    regsave.idx += REGSIZE;
+    regsave.idx += q ? 16 : REGSIZE;
 
     // STR reg, [BP, #idx]
     code cs;
@@ -88,7 +93,7 @@ void REGSAVE_save(ref REGSAVE regsave, ref CodeBuilder cdb, reg_t reg, out uint 
     if (mask(reg) & INSTR.FLOATREGS)
     {
         uint imm12 = idx;
-        uint sz = 8;
+        uint sz = 16;
         uint size, opc;
         INSTR.szToSizeOpcStr(sz, size, opc);
         imm12 /= sz;
@@ -120,7 +125,7 @@ void REGSAVE_restore(const ref REGSAVE regsave, ref CodeBuilder cdb, reg_t reg, 
     if (mask(reg) & INSTR.FLOATREGS)
     {
         uint imm12 = idx;
-        uint sz = 8;
+        uint sz = 16;
         uint size, opc;
         INSTR.szToSizeOpcLdr(sz, size, opc);
         imm12 /= sz;
@@ -367,14 +372,6 @@ void gen_storecse(ref CodeBuilder cdb, tym_t tym, reg_t reg, size_t slot)
 {
     //printf("gen_storecse() tym: %s reg: %d slot: %d\n", tym_str(tym), reg, cast(int)slot);
     // MOV slot[BP],reg
-    if (tyvector(tym)) // TODO AArch64
-    {
-        assert(0);
-        //const aligned = tyvector(tym) ? STACKALIGN >= 16 : true;
-        //const op = xmmstore(tym, aligned);
-        //cdb.genc1(op,modregxrm(2, reg - XMM0, BPRM),FL.cs,cast(targ_size_t)slot);
-        //return;
-    }
     code cs;
     cs.IFL1 = FL.cs;
     cs.Iflags = CF.off;
@@ -387,7 +384,7 @@ void gen_storecse(ref CodeBuilder cdb, tym_t tym, reg_t reg, size_t slot)
     uint sz = tysize(tym);
     if (isRegisterPair(true, tybasic(tym), 0))
         sz /= 2;                // each register of a pair is saved in its own slot
-    storeToEA(cs, reg, sz);
+    storeToEA(cs, reg, sz);     // a vector is a Q register
     assert(cs.Iop);
     cdb.gen(&cs);
 }
@@ -397,14 +394,6 @@ void gen_loadcse(ref CodeBuilder cdb, tym_t tym, reg_t reg, size_t slot)
 {
     //printf("gen_loadcse() tym: %s reg: %d slot: %d\n", tym_str(tym), reg, cast(int)slot);
     // MOV reg,slot[BP]
-    if (tyvector(tym)) // TODO AArch64
-    {
-        assert(0);
-        //const aligned = tyvector(tym) ? STACKALIGN >= 16 : true;
-        //const op = xmmload(tym, aligned);
-        //cdb.genc1(op,modregxrm(2, reg - XMM0, BPRM),FL.cs,cast(targ_size_t)slot);
-        //return;
-    }
     code cs;
     cs.IFL1 = FL.cs;
     cs.Iflags = CF.off;
@@ -417,7 +406,7 @@ void gen_loadcse(ref CodeBuilder cdb, tym_t tym, reg_t reg, size_t slot)
     uint szr = tysize(tym);
     if (isRegisterPair(true, tybasic(tym), 0))
         szr /= 2;               // each register of a pair is saved in its own slot
-    uint szw = szr == 8 ? 8 : 4;
+    uint szw = szr == 16 ? 16 : szr == 8 ? 8 : 4;   // a vector is a Q register
     loadFromEA(cs, reg, szw, szr);
     cdb.gen(&cs);
 }
@@ -1574,8 +1563,12 @@ void genmovreg(ref CodeBuilder cdb, reg_t to, reg_t from, tym_t ty = TYMAX)
         }
         else // one or both are floating point registers
         {
-            const uint ftype = INSTR.szToFtype(ty == TYMAX ? 8 : _tysize[ty]);
-            if (to & from & 32) // both are fp registers
+            const uint ftype = ty != TYMAX && _tysize[ty] == 16 ? 1 : INSTR.szToFtype(ty == TYMAX ? 8 : _tysize[ty]);
+            if (to & from & 32 && ty != TYMAX && _tysize[ty] == 16)
+            {
+                cdb.gen1(INSTR.mov_orr_advsimd_reg(1, from & 31, to & 31));  // MOV Vd.16B,Vn.16B
+            }
+            else if (to & from & 32) // both are fp registers
             {
                 // floating point
                 cdb.gen1(INSTR.fmov(ftype, from, to));               // FMOV fp,fp https://www.scs.stanford.edu/~zyedidia/arm64/fmov_float.html

@@ -173,7 +173,9 @@ void addPredefinedGlobalIdentifiers(const ref Target tgt)
     import dmd.cond : VersionCondition;
 
     alias predef = VersionCondition.addPredefinedGlobalIdent;
-    if ((tgt.isX86_64 || tgt.isX86) && tgt.cpu >= CPU.sse2)
+    if (tgt.isAArch64)
+        predef("D_SIMD");       // NEON, which every AArch64 CPU has
+    else if ((tgt.isX86_64 || tgt.isX86) && tgt.cpu >= CPU.sse2)
     {
         predef("D_SIMD");
         if (tgt.cpu >= CPU.avx)
@@ -696,6 +698,28 @@ extern (C++) struct Target
      */
     extern (C++) int isVectorTypeSupported(int sz, Type type) @safe
     {
+        if (isAArch64)
+        {
+            // the 128 bit NEON vectors
+            switch (type.ty)
+            {
+            case TY.Tvoid:
+            case TY.Tint8:
+            case TY.Tuns8:
+            case TY.Tint16:
+            case TY.Tuns16:
+            case TY.Tint32:
+            case TY.Tuns32:
+            case TY.Tfloat32:
+            case TY.Tint64:
+            case TY.Tuns64:
+            case TY.Tfloat64:
+                break;
+            default:
+                return 2; // wrong base type
+            }
+            return sz == 16 ? 0 : 3;
+        }
         if (!isXmmSupported())
             return 1; // not supported
 
@@ -778,6 +802,9 @@ extern (C++) struct Target
         // Only operations on these sizes are supported (see isVectorTypeSupported)
         if (vecsize != 16 && vecsize != 32)
             return false;
+
+        if (isAArch64)
+            return isNeonOpSupported(tvec, op);
 
         switch (op)
         {
@@ -964,6 +991,51 @@ extern (C++) struct Target
             assert(0, "unhandled op " ~ EXPtoString(cast(EXP)op));
         }
         return false;
+    }
+
+    /**
+     * Checks whether the AArch64 NEON instructions do an operation on a 128 bit vector.
+     */
+    extern (D) private static bool isNeonOpSupported(Type tvecType, EXP op)
+    {
+        auto tvec = tvecType.isTypeVector();
+        const elemty = tvec.elementType().ty;
+        const bool is64 = elemty == TY.Tint64 || elemty == TY.Tuns64;
+        switch (op)
+        {
+        case EXP.uadd:
+            return tvec.isScalar();
+
+        case EXP.negate:
+        case EXP.add, EXP.addAssign, EXP.min, EXP.minAssign:
+        case EXP.lessThan, EXP.greaterThan, EXP.lessOrEqual, EXP.greaterOrEqual:
+        case EXP.equal, EXP.notEqual:
+            return true;        // (F)NEG, (F)ADD, (F)SUB, (F)CM*
+
+        case EXP.mul, EXP.mulAssign:
+            return !is64;       // FMUL, MUL of 8, 16 and 32 bit lanes
+
+        case EXP.div, EXP.divAssign:
+            return tvec.isFloating();   // FDIV
+
+        case EXP.and, EXP.andAssign, EXP.or, EXP.orAssign, EXP.xor, EXP.xorAssign:
+        case EXP.tilde:
+            return tvec.isIntegral();   // AND, ORR, EOR, NOT
+
+        case EXP.leftShift, EXP.leftShiftAssign, EXP.rightShift, EXP.rightShiftAssign,
+             EXP.unsignedRightShift, EXP.unsignedRightShiftAssign:
+            return tvec.isIntegral();   // SSHL, USHL by the lanes of a vector
+
+        case EXP.identity, EXP.notIdentity:
+        case EXP.mod, EXP.modAssign:
+        case EXP.not:
+        case EXP.pow, EXP.powAssign:
+            return false;
+
+        default:
+            import dmd.hdrgen : EXPtoString;
+            assert(0, "unhandled op " ~ EXPtoString(cast(EXP)op));
+        }
     }
 
     /**

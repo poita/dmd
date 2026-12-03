@@ -849,7 +849,7 @@ bool isRegisterPair(bool AArch64, tym_t tym, regm_t retregs)
     {
         if (tycomplex(tym))
             return true;
-        else if (size <= REGSIZE || tyfloating(tym))
+        else if (size <= REGSIZE || tyfloating(tym) || tyvector(tym))
             return false;
         else if (size <= 2 * REGSIZE)
             return true;
@@ -1910,7 +1910,7 @@ regm_t allocretregs(ref CGstate cg, const tym_t ty, type* t, const tym_t tyf, ou
             goto case 4;
 
         case 16:
-            if (AArch64 && tym == TYreal)
+            if (AArch64 && (tym == TYreal || tyvector(tym)))
                 return rralloc.fpt();
             goto default;
 

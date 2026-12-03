@@ -2149,6 +2149,16 @@ elem* toElem(Expression e, ref IRState irs)
             tym_t tym = totym(ce.type);
             elem* ex;  // store side effects in ex
 
+            if (irs.target.isAArch64)
+            {
+                /* NEON compares signed and unsigned integer lanes, and floats,
+                 * with each of the operators
+                 */
+                e = el_bin(eop, tym, e1, e2);
+                elem_setLoc(e, ce.loc);
+                return e;
+            }
+
             // swap operands
             void swapOps()
             {

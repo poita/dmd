@@ -1842,7 +1842,7 @@ void cdind(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         Ri = findreg(retregsi);
     }
 
-    if (tyfloating(tym))
+    if (tyfloating(tym) || tyvector(tym))
     {
         regm_t retregs = pretregs & INSTR.FLOATREGS;
         if (retregs == 0)                   /* if no return regs speced (such as mPSW)     */
