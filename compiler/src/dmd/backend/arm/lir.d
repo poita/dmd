@@ -11457,6 +11457,8 @@ private enum Neon : uint
     // between 4 lanes of 32 bits and two vectors of 2 lanes of 64 bits
     sxtl2d = 0x0F20A400, sxtl2_2d = 0x4F20A400, uxtl2d = 0x2F20A400, uxtl2_2d = 0x6F20A400,
     uzp1_4s = 0x4E801800,       // the low 32 bits of the 64 bit lanes of Vn, then of Vm
+    // the lanes of the low halves of Vn and Vm in turn: bytes, of 8 bytes, halves, words, and of the high halves
+    zip1_8b = 0x0E003800, zip1_8h = 0x4E403800, zip2_4s = 0x4E807800,
 }
 
 /* The form on 2 lanes of 64 bits of the instruction on 4 lanes of 32 bits templ,
@@ -11628,6 +11630,12 @@ private struct LoopVec
     bool d64;                   // the lanes are 2 of 64 bits, not 4 of 32
     ubyte nb;                   // or of nb bytes, 1 or 2: 16 or 8 lanes, each of the low bits of the values
     bool looked;                // the loop's instructions were looked at
+    // a store every other element, waiting for the one between, done with it as one store
+    bool pendSt;
+    int pendT;
+    long pendK;
+    ubyte pendSz;
+    Reg pendR;
 
     void dtor()
     {
@@ -11656,6 +11664,7 @@ private struct LoopVec
         ivTerm = -1;
         hasStore = false;
         looked = false;
+        pendSt = false;
     }
 
     // the number of iterations the vector loop does at once
@@ -11867,6 +11876,16 @@ private struct LoopVec
             (cond == (signed ? COND.lt : COND.cc) || signed && smallBound))
         {
             t = term(signed ? LvT.sext : LvT.zext, ivTerm, -1, 0, noReg);
+            k = x.k;
+            return true;
+        }
+        /* c times an induction going up from 0 or more below a constant bound, plus k,
+         * not wrapping around in any iteration: the extension of c times its extension
+         */
+        if (ivSize == 4 && cond == COND.cc && boundIsImm && x.k >= 0 && x.term == scaleTerm(ivTerm, c) &&
+            c * (cast(uint)boundImm - 1L) + x.k < 0x8000_0000L)
+        {
+            t = scaleTerm(term(signed ? LvT.sext : LvT.zext, ivTerm, -1, 0, noReg), c);
             k = x.k;
             return true;
         }
@@ -12755,11 +12774,15 @@ private struct LoopVec
             {
                 if (i.flags & F.volatile_)
                     return no("volatile load");
+                bool loadPending = pendSt;
                 int t;
                 long c, k;
                 Reg pa, ba, bx;
                 if (!address(i, i.a, i.b, t, c, k, pa, ba, bx))
                     return false;
+                // a store waiting for its other half may be of what this reads
+                if (loadPending && t == pendT)
+                    return no("load between interleaved stores");
                 if (c == 0)
                 {
                     // the same in every iteration, as stores to other memory leave it
@@ -12843,6 +12866,77 @@ private struct LoopVec
                 Reg pa, ba, bx;
                 if (!address(i, i.b, i.c, t, c, k, pa, ba, bx))
                     return false;
+                if (c == 2 * i.sz && !d64 && !nb && (rcOf(i.a) == RC.gp ? i.sz <= 4 : i.sz == 4))
+                {
+                    /* every other element: with the store of the elements between, the
+                     * lanes of the two in turn
+                     */
+                    mems.push(LvMem(true, false, i.sz, t, c, k, pa));
+                    hasStore = true;
+                    loaded.setLength(0);
+                    if (!lanesFit(v))
+                        return no("narrow affine");
+                    Reg r = lanesOf(v);
+                    if (i.sz <= 2)
+                        r = vop(Neon.xtn4h, r);
+                    if (i.sz == 1)
+                        r = vop(Neon.xtn8b, r);
+                    if (!pendSt)
+                    {
+                        pendSt = true;
+                        pendT = t;
+                        pendK = k;
+                        pendSz = i.sz;
+                        pendR = r;
+                        return true;
+                    }
+                    if (pendT != t || pendSz != i.sz || k - pendK != i.sz && pendK - k != i.sz)
+                        return no("interleaved store");
+                    pendSt = false;
+                    const lower = pendK > k;
+                    Reg lo = lower ? r : pendR, hi = lower ? pendR : r;
+                    Reg base = ba;
+                    long imm = lower ? i.imm : i.imm - i.sz;
+                    if (bx)
+                    {
+                        base = newVreg(RC.gp, 8);
+                        emitTo(body, LOp.add, 8, base, ba, bx);
+                    }
+                    long off;
+                    const vsz = 2 * i.sz * lanes;
+                    Reg at = reach(base, imm, vsz == 8 ? 8 : 16, off);
+                    if (vsz == 32 && !(off >= 0 && off % 16 == 0 && off / 16 < 4095 || off >= -256 && off + 16 < 256))
+                    {
+                        at = reach(at, off, 16, off);
+                        if (off)
+                        {
+                            Reg d = newVreg(RC.gp, 8);
+                            addImm(body, 8, d, at, off);
+                            at = d;
+                            off = 0;
+                        }
+                    }
+                    void storeAt(Reg x, long o, uint size)
+                    {
+                        LIns s;
+                        s.op = LOp.vst;
+                        s.sz = cast(ubyte)size;
+                        s.a = x;
+                        s.b = at;
+                        s.imm = o;
+                        body.push(s);
+                    }
+                    if (i.sz == 4)
+                    {
+                        storeAt(vop(Neon.zip1_4s, lo, hi), off, 16);
+                        storeAt(vop(Neon.zip2_4s, lo, hi), off + 16, 16);
+                    }
+                    else
+                        storeAt(vop(i.sz == 1 ? Neon.zip1_8b : Neon.zip1_8h, lo, hi), off, vsz);
+                    return true;
+                }
+                if (pendSt)
+                    return no("interleaved store");
                 if (c != i.sz || (d64 ? i.sz != 8 : i.sz > 4))
                     return no("store stride");
                 if (nb && (i.sz != nb || rcOf(i.a) != RC.gp))
@@ -13581,6 +13675,15 @@ private bool vectorizeLoops()
                 }
                 if (cnd != COND.cc && cnd != COND.lt && cnd != COND.ne)
                     return fails("latch condition");
+                long bimm = cmp.imm;
+                // a constant bound made again in each iteration
+                if (inLoopReg(b) && lv.ndefs[b - firstVreg] == 1 && ins[lv.defIns[b - firstVreg]].op == LOp.movi)
+                {
+                    bimm = ins[lv.defIns[b - firstVreg]].imm;
+                    if (cmp.sz == 4)
+                        bimm = cnd == COND.lt ? cast(int)bimm : cast(uint)bimm;
+                    b = noReg;
+                }
                 if (!inLoopReg(x) || b && (isPhys(b) || inLoopReg(b)))
                     return fails("latch operands");
                 // x is the induction, or its update
@@ -13601,7 +13704,7 @@ private bool vectorizeLoops()
                 lv.cond = cnd;
                 lv.bound = b;
                 lv.boundIsImm = !b;
-                lv.boundImm = cmp.imm;
+                lv.boundImm = bimm;
             }
             lv.ivTerm = lv.term(LvT.reg, -1, -1, 0, lv.iv);
 
@@ -13638,6 +13741,8 @@ private bool vectorizeLoops()
             foreach (n; start .. cmpAt)
                 if (!lv.look(ins[n]))
                     return fails(lv.why);
+            if (lv.pendSt)
+                return fails("store stride");
             foreach (n; cmpAt + 1 .. lend - 1)
                 if (ins[n].op != LOp.nop)
                     return fails("latch");
@@ -13805,9 +13910,17 @@ private bool vectorizeLoops()
              */
             const scalarLabel = br.target;
             const scalarToLabel = (br.flags & F.toLabel) != 0;
+            // a block, or a label in the block the code goes in, as of a versioned loop's copy
+            uint exitTarget = segBlock[e];
+            bool exitToLabel;
             if (segStart[e] != blockStart[segBlock[e]] || blockSeg[segBlock[e]] != e)
-                return fails("exit");
-            const exitTarget = segBlock[e];
+            {
+                if (ins[segStart[e]].op != LOp.label || segBlock[e] != segBlock[h] ||
+                    blockStart[segBlock[h]] == segStart[h])
+                    return fails("exit");
+                exitTarget = ins[segStart[e]].target;
+                exitToLabel = true;
+            }
 
             // the code before the vector loop: the bound, and enough iterations left
             Barray!LIns code;
@@ -13925,6 +14038,13 @@ private bool vectorizeLoops()
                     endOf[m] = newVreg(RC.gp, 8);
                     if (x.uniform)
                         LoopVec.addImm(code, 8, endOf[m], x.addr, x.size);
+                    else if (x.c > x.size)
+                    {
+                        // one past the last byte accessed: addr + c * (cnt - 1) + size
+                        Reg e = newVreg(RC.gp, 8);
+                        LoopVec.emitTo(code, LOp.add, 8, e, x.addr, times(x.c));
+                        LoopVec.emitTo(code, LOp.subi, 8, endOf[m], e, noReg, x.c - x.size);
+                    }
                     else
                         LoopVec.emitTo(code, LOp.add, 8, endOf[m], x.addr, times(x.size));
                 }
@@ -13938,7 +14058,15 @@ private bool vectorizeLoops()
                         continue;
                     if (A.uniform && !B.store || B.uniform && !A.store)
                         continue;
-                    if (!A.uniform && !B.uniform && A.size == B.size)
+                    if (!A.uniform && !B.uniform && A.size == B.size && A.c == B.c && A.term == B.term && A.c > A.size)
+                    {
+                        // every other element: those of A and B are apart, or the same
+                        const d = B.k - A.k, r = (d % A.c + A.c) % A.c;
+                        if (r >= A.size && r <= A.c - A.size)
+                            continue;
+                        return fails("overlap");
+                    }
+                    if (!A.uniform && !B.uniform && A.size == B.size && A.c == A.size && B.c == B.size)
                     {
                         // B - A (B after A in the iteration) not in 1 .. L sizes - 1
                         if (A.term == B.term)
@@ -14084,11 +14212,11 @@ private bool vectorizeLoops()
                 LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, Neon.fmovWS);
             }
             if (known >= 0 && known % L == 0)
-                branch(code, COND.al, exitTarget, false);      // no iterations left
+                branch(code, COND.al, exitTarget, exitToLabel);      // no iterations left
             else
             {
                 LoopVec.emitTo(code, LOp.cmp, w, noReg, lv.iv, nreg);
-                branch(code, notCond, exitTarget, false);
+                branch(code, notCond, exitTarget, exitToLabel);
             }
 
             // commit
