@@ -3057,6 +3057,7 @@ bool cse_simple(code* c, elem* e)
         e.Eoper == OPadd &&
         sz == REGSIZE &&
         e.E2.Eoper == OPconst &&
+        (!I64 || el_signx32(e.E2)) &&       // the displacement of an LEA is 32 bits
         e.E1.Eoper == OPvar &&
         isregvar(e.E1,regm,reg) &&
         !(e.E1.Vsym.Sflags & SFLspill)
