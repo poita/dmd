@@ -1367,7 +1367,7 @@ public:
             return writesOnlyLocals(fd);
         }
 
-        void lift(ref Expression e)
+        void lift(ref Expression e) @trusted   // keeps the address of e, which outlives the call
         {
             auto ce = e.isCallExp();
             auto vd = new VarDeclaration(ce.loc, ce.type, Identifier.generateId("__liftval"), null);
