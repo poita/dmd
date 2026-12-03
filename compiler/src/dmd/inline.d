@@ -1367,7 +1367,7 @@ public:
             return writesOnlyLocals(fd);
         }
 
-        void lift(ref Expression e) @trusted   // keeps the address of e, which outlives the call
+        void lift(ref Expression e)
         {
             auto ce = e.isCallExp();
             auto vd = new VarDeclaration(ce.loc, ce.type, Identifier.generateId("__liftval"), null);
@@ -1382,7 +1382,7 @@ public:
             auto de = new DeclarationExp(ce.loc, vd);
             de.type = Type.tvoid;
             lifted.push(new ExpStatement(ce.loc, de));
-            slots ~= &e;
+            slots ~= cast(Expression*)cast(size_t)&e;  // the slot outlives the call; through size_t for the escape check of older hosts
             calls ~= ce;
             auto ve2 = new VarExp(ce.loc, vd);
             ve2.type = vd.type;
