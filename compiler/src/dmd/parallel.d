@@ -1225,4 +1225,3 @@ private const(char)* toCString(const(char)[] s)
     p[s.length] = 0;
     return p;
 }
-
