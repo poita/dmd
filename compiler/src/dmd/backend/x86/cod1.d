@@ -686,6 +686,13 @@ void loadea(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref code cs,uint op,reg_
         regm_t rm = cg.regcon.cse.mval & ~cg.regcon.cse.mops & ~cg.regcon.mvar; // possible regs
         if (op == 0xFF && reg == 6)
             rm &= ~XMMREGS;             // can't PUSH an XMM register
+        /* An XMM register is an operand of SSE instructions only, which with a general
+         * register in the reg field are the conversions to integers: a CSE of an int
+         * read from a vector in an XMM register is not EAX
+         */
+        if (!(mask(reg) & XMMREGS) &&
+            !(op == CVTTSD2SI || op == CVTTSS2SI || op == CVTSD2SI || op == CVTSS2SI))
+            rm &= ~XMMREGS;
         if (sz > REGSIZE)               // value is in 2 or 4 registers
         {
             if (I16 && sz == 8)     // value is in 4 registers
