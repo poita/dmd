@@ -91,12 +91,18 @@ struct Struct(T, int N)
     T[N] buf;
 }
 
-private void callee(S)(S s)
+// Neither is inlined nor, having a side effect, removed: -O inlines, and drops
+// calls that have no effect.
+__gshared int sideEffect;
+
+pragma(inline, false) private void callee(S)(S s)
 {
+    ++sideEffect;
 }
 
-private T getRValue(T)()
+pragma(inline, false) private T getRValue(T)()
 {
+    ++sideEffect;
     return T.init;
 }
 

@@ -1,5 +1,7 @@
 /* REQUIRED_ARGS: -O
+ * DISABLED: x86
  */
+// x86: calls the AArch64 atomic helpers of druntime
 // druntime's atomic or, expanded where it is called: the value before, the bits
 // of each size or'ed in, and no update lost to threads or'ing other bits
 

@@ -1,5 +1,7 @@
 /* REQUIRED_ARGS: -O
+ * DISABLED: x86
  */
+// x86: divides T.min by -1, which traps on x86, and reads AArch64 instructions
 // Division and remainder by constants: every operand size and signedness, against
 // the same operations with the divisor not known, and a division by a constant
 // compiled without a divide instruction

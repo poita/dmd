@@ -1,5 +1,7 @@
 /* REQUIRED_ARGS: -O
+ * DISABLED: x86
  */
+// x86: AArch64 conversions saturate, and give 0 for NaN; x86 ones give int.min
 // Conversions to an integer rounding toward minus infinity, written as truncation and a fix up
 
 pragma(inline, true) int ifloor(float x)
