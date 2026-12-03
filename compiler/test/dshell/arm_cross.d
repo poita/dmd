@@ -63,6 +63,7 @@ int main()
         "arm",
         "bcraii",
         "bcraii2",
+        "neon_simd",
         "opcolon",
         "powinline",
         "test18472",

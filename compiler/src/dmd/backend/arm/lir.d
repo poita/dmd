@@ -18,6 +18,10 @@ module dmd.backend.arm.lir;
 
 import core.stdc.stdio;
 import core.stdc.stdlib;
+
+// qsort is only nothrow in newer versions of druntime (since 2.081.0)
+private alias QsortCmp = extern(C) int function(scope const void*, scope const void*) nothrow;
+private extern(C) void qsort(scope void* base, size_t nmemb, size_t size, QsortCmp compar) nothrow @nogc;
 import core.stdc.string;
 
 import dmd.backend.barray;
@@ -976,7 +980,6 @@ private void assignVariables()
     crossBlockVars.setLength(0);
     if (varCses.length > 1)
     {
-        import core.stdc.stdlib : qsort;
         extern (C) static int cmpUse(scope const void* p, scope const void* q) nothrow
         {
             const a = cast(const Use*)p;
@@ -1258,9 +1261,9 @@ private Reg varRegOf(const(elem)* e)
                 fail("aggregate read as integer");
                 return noReg;
             }
-            return av.slots[e.Voffset / av.abi.esz];
+            return av.slots[cast(size_t)(e.Voffset / av.abi.esz)];
         }
-        return av.slots[e.Voffset / 8];
+        return av.slots[cast(size_t)(e.Voffset / 8)];
     }
     return noReg;
 }
@@ -2348,7 +2351,6 @@ private void genSwitch(block* b)
     Barray!Case cases;
     foreach (n, val; b.Bswitch)
         cases.push(Case(val, b.Bsucc[1 + n]));
-    import core.stdc.stdlib : qsort;
     extern (C) static int cmpCase(scope const void* p, scope const void* q) nothrow
     {
         const a = (cast(const Case*)p).val, c = (cast(const Case*)q).val;
@@ -3539,7 +3541,7 @@ private AggVal genAgg(elem* e)
                     return v;
                 }
                 foreach (k; cast(uint)(e.Voffset / 8) .. av.abi.nregs)
-                    v.r[k - e.Voffset / 8] = av.slots[k];
+                    v.r[cast(size_t)(k - e.Voffset / 8)] = av.slots[k];
                 return v;
             }
             if (Reg r = varReg(e.Vsym))
@@ -6947,13 +6949,13 @@ private void computeLiveness()
                 if (vi(i.d).rematIns != n)
                     vi(i.d).cost += weight;     // a constant made again at its uses needs no store
             }
-            void use(Reg r)
+            void useAt(Reg r)
             {
                 if (isPhys(r)) return;
                 addRange(r, bfrom, usePos(n) + 1);
                 vi(r).cost += weight;
             }
-            forUses(*i, &use);
+            forUses(*i, &useAt);
         }
     }
 }
@@ -9354,7 +9356,7 @@ private bool ifConvertBranches()
                     i.d = i.a = noReg;
                 }
                 else if (uncond)
-                    i.flags &= ~F.condDef;
+                    i.flags &= cast(typeof(i.flags))~cast(uint)F.condDef;
             }
             foreach (v; w.a .. w.b)
                 used[v] = true;
@@ -10156,13 +10158,13 @@ private void hoistInvariantTests()
                 }
                 // what the tests read is defined before where they go in the preheader
                 bool early = true;
-                void check(Reg r)
+                void checkEarly(Reg r)
                 {
                     foreach (n; at .. pend)
                         if (ins[n].d == r)
                             early = false;
                 }
-                forUses(ins[sw], &check);
+                forUses(ins[sw], &checkEarly);
                 if (early)
                     chosen.push(w);
             }
@@ -10190,8 +10192,8 @@ private void hoistInvariantTests()
                             if (sm >= v && sm <= last || bodyOk && sm == after)
                                 continue;
                             bool uses;
-                            void check(Reg r) { uses |= r == d; }
-                            forUses(u, &check);
+                            void checkUse(Reg r) { uses |= r == d; }
+                            forUses(u, &checkUse);
                             if (uses)
                                 local = false;
                         }
@@ -11339,7 +11341,7 @@ private struct Slp
                 i = ins[v.rev ? v.m1 : v.m0];
                 i.d = V;
                 i.sz = 8;
-                i.flags &= ~F.signed;
+                i.flags &= cast(typeof(i.flags))~cast(uint)F.signed;
                 break;
             }
             case VK.pack:
@@ -13573,10 +13575,10 @@ private struct LoopVec
                     {
                         if (!opA())
                             return false;
-                        static immutable uint[5] t = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                        static immutable uint[5] ti = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
                         const k = x.op == LOp.addi ? 0 : x.op == LOp.subi ? 1 : x.op == LOp.andi ? 2 : x.op == LOp.orri ? 3 : 4;
                         Reg c = splat64(x.imm);
-                        pairOp(t[k], a, [c, c], lo, hi);
+                        pairOp(ti[k], a, [c, c], lo, hi);
                         break;
                     }
                     case LOp.lsli, LOp.lsri, LOp.asri:
@@ -14113,7 +14115,7 @@ private struct LoopVec
                     l.b = noReg;
                     l.imm = 0;
                     l.sym = null;
-                    l.flags &= ~F.scaled;
+                    l.flags &= cast(typeof(l.flags))~cast(uint)F.scaled;
                     l.d = newVreg(rcOf(i.d), vi(i.d).sz);
                     pre.push(l);
                     vals[n].pre = vals[n].body = l.d;
@@ -14523,9 +14525,9 @@ private struct LoopVec
             }
             case LOp.addi, LOp.subi, LOp.andi, LOp.orri, LOp.eori:
             {
-                static immutable uint[5] t = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                static immutable uint[5] ti = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
                 const k = i.op == LOp.addi ? 0 : i.op == LOp.subi ? 1 : i.op == LOp.andi ? 2 : i.op == LOp.orri ? 3 : 4;
-                r = vop(t[k], A(), splatConst(i.imm));
+                r = vop(ti[k], A(), splatConst(i.imm));
                 break;
             }
             case LOp.lsli, LOp.lsri, LOp.asri:
@@ -15027,7 +15029,7 @@ private bool vectorizeLoops()
                 if (n >= start && n < lend || i.op == LOp.nop || !reached[segOf[n]])
                     continue;
                 bool bad;
-                void use(Reg r)
+                void use2(Reg r)
                 {
                     if (isPhys(r) || !lv.inLoop[r - firstVreg])
                         return;
@@ -15037,7 +15039,7 @@ private bool vectorizeLoops()
                     if (!carried)
                         bad = true;
                 }
-                forUses(i, &use);
+                forUses(i, &use2);
                 if (bad)
                     return fails("live out");
             }
@@ -15609,7 +15611,7 @@ private bool vectorizeLoops()
                 if (c.of < 0)
                     continue;
                 // the least index of the lanes holding the minimum or maximum found
-                const ref m = lv.carry[c.of];
+                const m = &lv.carry[c.of];
                 Reg mv = newVreg(RC.fp, 16), eq = newVreg(RC.fp, 16), g = newVreg(RC.gp, 4), big = newVreg(RC.fp, 16);
                 Reg sel = newVreg(RC.fp, 16), s = newVreg(RC.fp, 16);
                 LoopVec.emitTo(code, LOp.vqg, 16, mv, m.r, noReg, Neon.dup4sW);
@@ -18324,7 +18326,6 @@ private void computeLoops(ref Barray!uint predStart, ref Barray!uint preds, ref 
             work.dtor();
             body.dtor();
         }
-    import core.stdc.stdlib : qsort;
     extern (C) static int bySize(scope const void* p, scope const void* q) nothrow
     {
         const a = (cast(const Loop*)p).size, b = (cast(const Loop*)q).size;
@@ -19247,7 +19248,6 @@ private void allocate()
     foreach (k; 0 .. vinfo.length)
         if (vinfo[k].ranges.length)
             order.push(cast(Reg)(firstVreg + k));
-    import core.stdc.stdlib : qsort;
     extern (C) static int cmp(scope const void* p, scope const void* q) nothrow
     {
         const a = *cast(const Reg*)p;
@@ -20431,7 +20431,7 @@ private void shrinkWrap()
     foreach (bi, b; blocks[])
     {
         if (reached(cast(uint)bi) && dominates(s, cast(uint)bi))
-            b.Bflags &= ~BFL.outsideprolog;
+            b.Bflags &= cast(typeof(b.Bflags))~cast(uint)BFL.outsideprolog;
         else
             b.Bflags |= BFL.outsideprolog;
     }
@@ -21487,12 +21487,16 @@ private void dump()
 
 @trusted private const(char)* lopName(LOp op)
 {
+    static string cases()
+    {
+        string s;
+        foreach (m; __traits(allMembers, LOp))  // no static foreach, for GDC 9
+            s ~= "case LOp." ~ m ~ `: return "` ~ m ~ `";`;
+        return s;
+    }
     switch (op)
     {
-        static foreach (m; __traits(allMembers, LOp))
-        {
-            case __traits(getMember, LOp, m): return m.ptr;
-        }
+        mixin(cases());
         default: return "?";
     }
 }

@@ -43,6 +43,7 @@ import dmd.backend.type;
 
 import dmd.backend.arm.disasmarm;
 import dmd.backend.arm.instr;
+import dmd.backend.arm.neon : isNeonElem, cdneon;
 
 import dmd.backend.x86.code_x86;
 import dmd.backend.x86.disasm86;
@@ -113,6 +114,38 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
     cg.setSPtoFPonEpilog = false;
     cg.AArch64 = config.target_cpu == TARGET_AArch64;
     cg.BP = cg.AArch64 ? 29 : BP;
+    /* AAPCS64 preserves only the low 64 bits of V8..V15 across a call, so a
+     * 128 bit value held in one of them does not survive the call
+     */
+    cg.vecCallClobber = 0;
+    if (cg.AArch64)
+    {
+        static bool has128(elem* e)
+        {
+            while (1)
+            {
+                const ty = tybasic(e.Ety);
+                if (tyvector(ty) || ty == TYreal)
+                    return true;
+                if (!OTbinary(e.Eoper))
+                {
+                    if (!OTunary(e.Eoper))
+                        return false;
+                    e = e.E1;
+                    continue;
+                }
+                if (has128(e.E2))
+                    return true;
+                e = e.E1;
+            }
+        }
+        for (block* b = bo.startblock; b; b = b.Bnext)
+            if (b.Belem && has128(b.Belem))
+            {
+                cg.vecCallClobber = 0xFFUL << 40;     // V8..V15
+                break;
+            }
+    }
 
     /* Sadly, the dwarf and Windows unwinders relies on the function epilog to exist
      */
@@ -2641,7 +2674,7 @@ private void comsub(ref CodeBuilder cdb,elem* e, ref regm_t pretregs)
                     {
                         if (!(retregs & (cg.allregs | INSTR.FLOATREGS)))
                         {
-                            retregs = tyfloating(tym) ? INSTR.FLOATREGS : cg.allregs;
+                            retregs = (tyfloating(tym) || tyvector(tym)) ? INSTR.FLOATREGS : cg.allregs;
                         }
                     }
                     else if (byte_ && !(retregs & BYTEREGS))
@@ -3081,6 +3114,16 @@ void codelem(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs,uin
     if (config.addlinenumbers && e.Esrcpos.Slinnum)
         cdb.genlinnum(e.Esrcpos);
 
+    if (cg.AArch64 && isNeonElem(e))
+    {
+        // the 128 bit vectors, with NEON
+        if (e.Ecount && (pretregs & (cg.allregs | INSTR.FLOATREGS)) == 0)
+            pretregs |= INSTR.FLOATREGS;
+        cdneon(cg, cdb, e, pretregs);
+        cssave(e, pretregs, !OTleaf(op));
+        goto L1;
+    }
+
     switch (op)
     {
         default:
@@ -3092,7 +3135,7 @@ void codelem(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs,uin
                     if ((pretregs & (cg.allregs | INSTR.FLOATREGS)) == 0)
                     {
                         // keep mPSW, the result may also be wanted in the flags
-                        pretregs |= (tyfloating(e.Ety)) ? INSTR.FLOATREGS : cg.allregs;
+                        pretregs |= (tyfloating(e.Ety) || tyvector(e.Ety)) ? INSTR.FLOATREGS : cg.allregs;
                     }
                 }
                 else if ((pretregs & (mSTACK | mES | ALLREGS | mBP | XMMREGS)) == 0)
@@ -3189,7 +3232,7 @@ void codelem(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs,uin
                 }
                 if (cg.AArch64)
                 {
-                    pretregs = tyfloating(e.Ety) ? INSTR.FLOATREGS : INSTR.ALLREGS;
+                    pretregs = (tyfloating(e.Ety) || tyvector(e.Ety)) ? INSTR.FLOATREGS : INSTR.ALLREGS;
                 }
             }
             loaddata(cgstate,cdb,e,pretregs);

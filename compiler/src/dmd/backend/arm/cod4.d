@@ -77,7 +77,7 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
     int e2oper = e2.Eoper;
     tym_t tyml = tybasic(e1.Ety);              // type of lvalue
     regm_t retregs = pretregs;
-    const regm_t allregs = tyfloating(tyml) ? INSTR.FLOATREGS : INSTR.ALLREGS;
+    const regm_t allregs = (tyfloating(tyml) || tyvector(tyml)) ? INSTR.FLOATREGS : INSTR.ALLREGS;
     bool isPair = isRegisterPair(true,tyml,0);
 
     if (0 && tyxmmreg(tyml))    // TODO AArch64
@@ -136,6 +136,7 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         if (e2oper == OPconst &&       // if rvalue is a constant
             !(evalinregister(e2) && plenty) &&
             !isPair &&
+            !tyvector(tyml) &&
             !e1.Ecount)        // and no CSE headaches
         {
             // Look for special case of (*p++ = ...), where p is a register variable
@@ -281,7 +282,7 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         cdb.gen(&cs);
     }
     else
-        assert(sz <= REGSIZE);
+        assert(sz <= REGSIZE || sz == 16 && reg >= 32);
 
     if (e1.Ecount ||                    // if lvalue is a CSE or
         regvar)                         // rvalue can't be a CSE

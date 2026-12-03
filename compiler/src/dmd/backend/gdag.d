@@ -214,7 +214,7 @@ private uint aeHash(ref GlobalOptimizer go, const(elem)* n, uint limit)
     else if (n.Eoper == OPvar || n.Eoper == OPrelconst)
     {
         const size_t p = cast(size_t)n.Vsym;
-        h = ((h ^ cast(uint)p ^ cast(uint)(p >> 32)) * 0x85EBCA6B ^ cast(uint)n.Voffset) * 0xC2B2AE35;
+        h = ((h ^ cast(uint)p ^ cast(uint)(cast(ulong)p >> 32)) * 0x85EBCA6B ^ cast(uint)n.Voffset) * 0xC2B2AE35;
     }
     return h;
 }

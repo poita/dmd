@@ -118,6 +118,8 @@ void cgreg_init()
             (sz = cast(uint)type_size(s.Stype)) == 0 ||
             (tysize(s.ty()) == -1) ||
             (I16 && sz > REGSIZE) ||
+            // TODO AArch64: hold vectors in a single V register
+            (cgstate.AArch64 && tyvector(s.ty())) ||
             (tyfloating(s.ty()) && !(cgstate.AArch64 ? aarch64FloatRegCand(s.ty())
                                                       : config.fpxmmregs && tyxmmreg(s.ty())))
            )
@@ -1108,12 +1110,12 @@ int cgreg_assign(ref CGstate cg, Symbol* retsym)
                     else
                         printf("symbol '%s' is not a candidate\n",s.Sident.ptr);
                 }
-    
+
                 return Reg.init;
             }
-    
+
             tym_t ty = s.ty();
-    
+
             debug
             {
                 if (debugr)
@@ -1123,17 +1125,17 @@ int cgreg_assign(ref CGstate cg, Symbol* retsym)
                     vec_println(s.Srange);
                 }
             }
-    
+
             // Select sequence of registers to try to map s onto
             const(reg_t)[] pseq;                     // sequence to try for LSW
             const(reg_t)[] pseqmsw = null;           // sequence to try for MSW, null if none
             cgreg_set_priorities(ty, pseq, pseqmsw);
-    
+
             u.benefit = 0;
             for (int i = 0; i < pseq.length; i++)
             {
                 reg_t reg = pseq[i];
-    
+
                 // Symbols used as return values should only be mapped into return value registers
                 if (s == retsym && !(reg == dst_integer_reg || reg == dst_float_reg))
                     continue;
@@ -1141,11 +1143,11 @@ int cgreg_assign(ref CGstate cg, Symbol* retsym)
                 // The registers a value is returned in as a pair or more are needed for it
                 if (retMultiRegs & mask(reg))
                     continue;
-    
+
                 // If BP isn't available, can't assign to it
                 if (!AArch64 && reg == BP && !(cg.allregs & mBP))
                     continue;
-    
+
     static if (0 && TARGET_LINUX)
     {
                 // Need EBX for static pointer
@@ -1161,31 +1163,31 @@ int cgreg_assign(ref CGstate cg, Symbol* retsym)
                     /* Win64 doesn't use the Posix variadic scheme, so we can skip SCshadowreg
                      */
                 }
-    
+
                 /* Don't assign register parameter to another register parameter
                  */
                 if ((s.Sclass == SC.fastpar || s.Sclass == SC.shadowreg) &&
                     (1UL << reg) & regparams &&
                     reg != s.Spreg)
                     continue;
-    
+
                 if (!AArch64 &&
                     s.Sflags & GTbyte &&
                     !((1UL << reg) & BYTEREGS))
                         continue;
-    
+
                 int benefit = cgreg_benefit(cg,s,reg,retsym);
-    
+
                 debug if (debugr)
                 {   printf(" %s",regstring[reg]);
                     vec_print(regrange[reg]);
                     printf(" %d\n",benefit);
                 }
-    
+
                 if (benefit > u.benefit)
                 {   // successful assigning of lsw
                     reg_t regmsw = NOREG;
-    
+
                     // Now assign MSW
                     foreach (r2; pseqmsw[])
                     {
@@ -1196,12 +1198,12 @@ int cgreg_assign(ref CGstate cg, Symbol* retsym)
                             (1UL << r2) & regparams &&
                             r2 != s.Spreg2)
                             continue;
-    
+
                         debug if (debugr)
                         {   printf(".%s",regstring[r2]);
                             vec_println(regrange[r2]);
                         }
-    
+
                         if (vec_disjoint(lastLvreg,regrange[r2]))
                         {
                             regmsw = r2;

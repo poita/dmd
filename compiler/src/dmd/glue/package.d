@@ -3007,7 +3007,7 @@ private FuncDeclaration literalOf(Expression init)
     if (!ae)
         return null;
     Expression e = ae.e2;
-    while (auto ce = e.isCastExp())
+    for (auto ce = e.isCastExp(); ce; ce = e.isCastExp())
         e = ce.e1;
     if (auto fe = e.isFuncExp())
         return fe.fd;

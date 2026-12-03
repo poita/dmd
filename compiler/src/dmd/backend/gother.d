@@ -15,6 +15,10 @@ module dmd.backend.gother;
 
 import core.stdc.stdio;
 import core.stdc.stdlib;
+
+// qsort is only nothrow in newer versions of druntime (since 2.081.0)
+private alias QsortCmp = extern(C) int function(scope const void*, scope const void*) nothrow;
+private extern(C) void qsort(scope void* base, size_t nmemb, size_t size, QsortCmp compar) nothrow @nogc;
 import core.stdc.time;
 
 import dmd.backend.backconfig : debugc;

@@ -1902,7 +1902,7 @@ elem* toElem(Expression e, ref IRState irs)
              * There is no floating point remainder instruction, it's fmod().
              */
             Expression ev1 = be.e1;
-            while (auto ce = ev1.isCastExp())
+            for (auto ce = ev1.isCastExp(); ce; ce = ev1.isCastExp())
                 ev1 = ce.e1;
             const tym_t tyv = totym(ev1.type);
             const tym_t tyop = totym(be.e1.type);
@@ -2148,6 +2148,16 @@ elem* toElem(Expression e, ref IRState irs)
 
             tym_t tym = totym(ce.type);
             elem* ex;  // store side effects in ex
+
+            if (irs.target.isAArch64)
+            {
+                /* NEON compares signed and unsigned integer lanes, and floats,
+                 * with each of the operators
+                 */
+                e = el_bin(eop, tym, e1, e2);
+                elem_setLoc(e, ce.loc);
+                return e;
+            }
 
             // swap operands
             void swapOps()

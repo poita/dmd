@@ -155,6 +155,7 @@ struct CGstate
     bool hasframe;              // true if this function has a stack frame
     bool enforcealign;          // enforced stack alignment
     bool anyiasm;               // !=0 if any inline assembler
+    regm_t vecCallClobber;      // AArch64: V8..V15, when the function has 128 bit values a call destroys the upper half of
     bool setSPtoFPonEpilog;     // set SP to FP in function epilog
     bool calledafunc;           // true if called a function
 
