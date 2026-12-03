@@ -14553,7 +14553,7 @@ private struct LoopVec
             case LOp.csel, LOp.fcsel:
             {
                 Reg mm;
-                if (nb && minMax(i, va, vb, mm))
+                if (minMax(i, va, vb, mm))
                     r = mm;
                 else
                 {
@@ -14631,14 +14631,20 @@ private struct LoopVec
         return true;
     }
 
-    /* In narrow lanes, the select i of va and vb as the minimum or maximum of the two
-     * it is, when the comparison it reads is of them: SMAX, SMIN, UMAX or UMIN
+    /* The select i of va and vb as the minimum or maximum of the two it is, when the
+     * comparison it reads is of them, in narrow lanes or 32 bit ones: SMAX, SMIN, UMAX
+     * or UMIN. Also the second select of a clamp, q > C ? C : x of x = max(q, D) with
+     * D <= C, which is min(x, C) (and q < C ? C : x of x = min(q, D), D >= C, max(x, C))
      */
     @trusted bool minMax(ref const LIns i, int va, int vb, out Reg r)
     {
         if (i.op != LOp.csel || curFlags < 0 || flags[curFlags].uni)
             return false;
         const f = &flags[curFlags];
+        // in 32 bit lanes, of 32 bit compares and selects only
+        if (!nb && (i.sz != 4 || f.sz != 4 || f.op != LOp.cmp && f.op != LOp.cmpi))
+            return false;
+        const lb = nb ? nb * 8 : 32;    // the bits of a lane
         // the register a value the same in every iteration extends from nb bytes or more, as narrow lanes hold the same of both
         @trusted Reg root(int v)
         {
@@ -14649,7 +14655,7 @@ private struct LoopVec
             while (r && !isPhys(r) && r - firstVreg < nregs && ndefs[r - firstVreg] == 1)
             {
                 const d = &ins[defIns[r - firstVreg]];
-                if (d.op != LOp.sext && d.op != LOp.zext || d.imm < nb * 8 || !d.a || rcOf(d.a) != RC.gp)
+                if (d.op != LOp.sext && d.op != LOp.zext || d.imm < lb || !d.a || rcOf(d.a) != RC.gp)
                     break;
                 r = d.a;
             }
@@ -14666,7 +14672,7 @@ private struct LoopVec
             if (x.kind == LvVal.Kind.lanes && y.kind == LvVal.Kind.lanes)
                 return x.body && x.body == y.body;
             if (x.kind == LvVal.Kind.uni && x.isConst && y.kind == LvVal.Kind.uni && y.isConst)
-                return ((x.cval ^ y.cval) & ((1L << (nb * 8)) - 1)) == 0;
+                return ((x.cval ^ y.cval) & ((1L << lb) - 1)) == 0;
             return root(v) && root(v) == root(w);
         }
         bool isB(int v, int fb)
@@ -14680,20 +14686,111 @@ private struct LoopVec
         }
         const aFirst = same(f.a, va) && isB(vb, f.b);     // cond ? a : b, of a <=> b
         const bFirst = same(f.a, vb) && isB(va, f.b);     // of b <=> a
-        if (!aFirst && !bFirst)
-            return false;
         uint bc;
         bool u;
         const why0 = why;
-        if (!laneCond(curFlags, i.cond, bc, u) || bc == COND.eq || bc == COND.ne)
+        if (nb)
         {
-            why = why0;
-            return false;
+            if (!laneCond(curFlags, i.cond, bc, u) || bc == COND.eq || bc == COND.ne)
+            {
+                why = why0;
+                return false;
+            }
         }
-        bool max = bc == COND.gt || bc == COND.ge;
-        if (bFirst)
-            max = !max;
-        r = vop(u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s), lanesOf(va), lanesOf(vb));
+        else
+        {
+            switch (i.cond)
+            {
+                case COND.gt, COND.ge, COND.lt, COND.le: bc = i.cond; break;
+                case COND.hi: bc = COND.gt; u = true; break;
+                case COND.cs: bc = COND.ge; u = true; break;
+                case COND.cc: bc = COND.lt; u = true; break;
+                case COND.ls: bc = COND.le; u = true; break;
+                default: return false;
+            }
+        }
+        Neon op(bool max) { return u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s); }
+        if (aFirst || bFirst)
+        {
+            bool max = bc == COND.gt || bc == COND.ge;
+            if (bFirst)
+                max = !max;
+            r = vop(op(max), lanesOf(va), lanesOf(vb));
+            return true;
+        }
+        // q > C ? C : x, x the select of q and D by q <=> D; C and D constants
+        if (nb)
+            return false;
+        long C;
+        if (f.op == LOp.cmpi)
+            C = f.imm;
+        else if (f.b >= 0 && vals[f.b].kind == LvVal.Kind.uni && vals[f.b].isConst)
+            C = vals[f.b].cval;
+        else
+            return false;
+        bool isC(int v)
+        {
+            const y = &vals[v];
+            return y.kind == LvVal.Kind.uni && y.isConst && cast(int)y.cval == cast(int)C;
+        }
+        bool above = bc == COND.gt || bc == COND.ge;
+        int xi = vb, ci = va;
+        if (!isC(va))
+        {
+            // q <= C ? x : C, the same as q > C ? C : x
+            if (!isC(vb))
+                return false;
+            xi = va;
+            ci = vb;
+            above = !above;
+        }
+        const xv = &vals[xi];
+        if (xv.kind != LvVal.Kind.lanes || xv.op != LOp.csel || xv.sz != 4 || xv.fl < 0)
+            return false;
+        const g = &flags[xv.fl];
+        if (g.op != LOp.cmp && g.op != LOp.cmpi || g.sz != 4 || g.uni || !same(g.a, f.a))
+            return false;
+        // x's select: which operand is q and which the constant D, and D
+        long D;
+        bool dConst(int v)
+        {
+            const y = &vals[v];
+            if (y.kind != LvVal.Kind.uni || !y.isConst)
+                return false;
+            D = cast(int)y.cval;
+            return true;
+        }
+        bool qFirst;
+        if (same(xv.oa, f.a) && dConst(xv.ob))
+            qFirst = true;
+        else if (same(xv.ob, f.a) && dConst(xv.oa))
+            qFirst = false;
+        else
+            return false;
+        if (g.op == LOp.cmpi ? cast(int)g.imm != D : !dConst(g.b) || !same(g.b, qFirst ? xv.ob : xv.oa))
+            return false;
+        // x = (q gcond D) ? first : second: whether it is max(q, D)
+        bool xmax, xu;
+        switch (xv.cond)
+        {
+            case COND.gt, COND.ge: xmax = true; break;
+            case COND.lt, COND.le: xmax = false; break;
+            case COND.hi, COND.cs: xmax = true; xu = true; break;
+            case COND.cc, COND.ls: xmax = false; xu = true; break;
+            default: return false;
+        }
+        if (!qFirst)
+            xmax = !xmax;
+        if (xu != u)
+            return false;
+        const lessEq = u ? cast(uint)D <= cast(uint)C : cast(int)D <= cast(int)C;
+        const moreEq = u ? cast(uint)D >= cast(uint)C : cast(int)D >= cast(int)C;
+        if (above && xmax && lessEq)
+            r = vop(op(false), lanesOf(xi), lanesOf(ci));       // min(x, C)
+        else if (!above && !xmax && moreEq)
+            r = vop(op(true), lanesOf(xi), lanesOf(ci));        // max(x, C)
+        else
+            return false;
         return true;
     }
 
