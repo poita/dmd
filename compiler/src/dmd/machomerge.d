@@ -1352,7 +1352,7 @@ struct Merger
                     {
                         const from = start + s.map(d.start);
                         const to = start + s.map(d.end);
-                        os.data.buf[from .. to] = 0;
+                        os.data.buf[cast(size_t)from .. cast(size_t)to] = 0;
                     }
                     if (s.removed.length && isEhFrame(s.segname, s.sectname))
                         rebaseCiePointers(s, os.data.buf.ptr + start);

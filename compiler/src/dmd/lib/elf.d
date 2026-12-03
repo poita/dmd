@@ -280,7 +280,7 @@ final class LibElf : Library
         }
         else
         {
-            om.file_time = stamp.time;
+            om.file_time = cast(time_t) stamp.time;
             om.user_id = stamp.userId;
             om.group_id = stamp.groupId;
             om.file_mode = (1 << 15) | (6 << 6) | (4 << 3) | (4 << 0); // 0100644
@@ -410,7 +410,7 @@ private:
         om.length = cast(uint)(hoffset - (8 + ElfLibHeader.sizeof));
         om.offset = 8;
         om.name = "";
-        om.file_time = memberStamp().time;
+        om.file_time = cast(time_t) memberStamp().time;
         om.user_id = 0;
         om.group_id = 0;
         om.file_mode = 0;

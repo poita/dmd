@@ -2055,7 +2055,7 @@ private void accumaecpx(ref GlobalOptimizer go, elem* n)
                 killBits(go, go.starkill);         /* kill all 'starred' refs */
                 vec_subass(GEN,go.starkill);
             }
-            void killAll(vec_t KILL, vec_t GEN)
+            void killAll2(vec_t KILL, vec_t GEN)
             {
                 foreach (uint i; 1 .. go.exptop)        // for each ae elem
                 {
@@ -2089,7 +2089,7 @@ private void accumaecpx(ref GlobalOptimizer go, elem* n)
             const si = localIndex(s);
             if (si == size_t.max)
             {
-                killAll(KILL, GEN);
+                killAll2(KILL, GEN);
                 aeCand.setLength(aeCandBase);   // no AE outside KILL has an operand in it
             }
             else
@@ -2099,7 +2099,7 @@ private void accumaecpx(ref GlobalOptimizer go, elem* n)
                 {
                     checkKILL = vec_clone(KILL);
                     checkGEN = vec_clone(GEN);
-                    killAll(checkKILL, checkGEN);
+                    killAll2(checkKILL, checkGEN);
                 }
 
                 /* Kill the uses of s and the AEs outside KILL with an operand

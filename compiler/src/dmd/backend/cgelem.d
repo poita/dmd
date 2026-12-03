@@ -3405,7 +3405,7 @@ private elem* constantLoad(elem* e)
     const size = tysize(tym);
     if (size <= 0 || size > 8 || a.Voffset < 0)
         return null;
-    const(ubyte)* p = cast(const(ubyte)*)atomicLoad(s.Sconstdata);
+    const(ubyte)* p = cast(const(ubyte)*)atomicLoad(*cast(shared(size_t)*)&s.Sconstdata);  // older druntimes cannot load the pointer itself
     const(ubyte)* own;
     if (!p && s.Sdt)
         p = own = dtConstantBytes(s.Sdt, 4096);

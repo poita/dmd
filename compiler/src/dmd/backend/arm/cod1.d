@@ -2361,7 +2361,7 @@ bool hfaElementValues(elem* e, const ref AggregateABI a, ref elem*[4] vals)
         if (x.Eoper != OPeq || x.E1.Eoper != OPvar || x.E1.Vsym !is t || !tyfloating(x.E1.Ety) ||
             tysize(x.E1.Ety) != a.esz || x.E1.Voffset % a.esz || el_sideeffect(x.E2))
             return false;
-        const k = x.E1.Voffset / a.esz;
+        const k = cast(size_t)(x.E1.Voffset / a.esz);
         if (k >= a.nregs || vals[k])
             return false;
         vals[k] = x.E2;

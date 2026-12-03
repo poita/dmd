@@ -113,7 +113,7 @@ TemplateInstance[] adoptLateInstances() @system
         {
             if (!ti.minst)
                 speculative[still++] = ti;
-            else if (moduleWorker(ti.memberOf) != workerIndex)
+            else if (moduleWorker(ti.memberOf) != thisWorker())
             {
                 if (ti.semanticRun < PASS.semantic3)
                     semantic3(ti, null);
