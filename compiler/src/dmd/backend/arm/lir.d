@@ -13112,9 +13112,9 @@ private struct LoopVec
             }
             case LOp.addi, LOp.subi, LOp.andi, LOp.orri, LOp.eori:
             {
-                static immutable uint[5] t = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                static immutable uint[5] ti = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
                 const k = i.op == LOp.addi ? 0 : i.op == LOp.subi ? 1 : i.op == LOp.andi ? 2 : i.op == LOp.orri ? 3 : 4;
-                r = vop(t[k], A(), splatConst(i.imm));
+                r = vop(ti[k], A(), splatConst(i.imm));
                 break;
             }
             case LOp.lsli, LOp.lsri, LOp.asri:
@@ -19943,12 +19943,16 @@ private void dump()
 
 @trusted private const(char)* lopName(LOp op)
 {
+    static string cases()
+    {
+        string s;
+        foreach (m; __traits(allMembers, LOp))  // no static foreach, for GDC 9
+            s ~= "case LOp." ~ m ~ `: return "` ~ m ~ `";`;
+        return s;
+    }
     switch (op)
     {
-        static foreach (m; __traits(allMembers, LOp))
-        {
-            case __traits(getMember, LOp, m): return m.ptr;
-        }
+        mixin(cases());
         default: return "?";
     }
 }
