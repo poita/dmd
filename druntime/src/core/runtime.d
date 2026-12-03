@@ -757,7 +757,24 @@ Throwable.TraceInfo defaultTraceHandler( void* ptr = null ) // @nogc
                 enum FIRSTFRAME = 4;
             else version (Win32)
                 enum FIRSTFRAME = 0;
-            return allocate!StackTrace(FIRSTFRAME, cast(CONTEXT*)ptr);
+            /* The frames skipped are counted: this one and those of the constructor
+             * are frames whatever an optimizer inlines
+             */
+            pragma(inline, false)
+            static StackTrace newStackTrace(size_t skip, CONTEXT* context) @nogc
+            {
+                import core.stdc.stdlib : malloc;
+                import core.stdc.string : memcpy;
+                enum size = __traits(classInstanceSize, StackTrace);
+                auto p = malloc(size);
+                if (!p)
+                    return null;
+                memcpy(p, __traits(initSymbol, StackTrace).ptr, size);
+                auto result = cast(StackTrace) p;
+                result.__ctor(skip, context);
+                return result;
+            }
+            return newStackTrace(FIRSTFRAME, cast(CONTEXT*)ptr);
         }
         else
             return null;

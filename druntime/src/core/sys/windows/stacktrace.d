@@ -43,6 +43,7 @@ public:
      *  skip = The number of stack frames to skip.
      *  context = The context to receive the stack trace from. Can be null.
      */
+    pragma(inline, false) // one of the frames skipped
     this(size_t skip, CONTEXT* context) @nogc
     {
         if (context is null)
@@ -117,6 +118,7 @@ public:
     }
 
     /// ditto
+    pragma(inline, false) // one of the frames skipped
     static ulong[] trace(ulong[] buffer, size_t skip = 0, CONTEXT* context = null) @nogc
     {
         EnterCriticalSection(&mutex);
@@ -150,6 +152,7 @@ private:
     ulong[] m_trace;
 
 
+    pragma(inline, false) // one of the frames skipped
     static ulong[] traceNoSync(ulong[] buffer, size_t skip, CONTEXT* context) @nogc
     {
         auto dbghelp  = DbgHelp.get();
