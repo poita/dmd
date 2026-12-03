@@ -49,7 +49,7 @@ private ref Tarr _d_arrayappendcTX_(Tarr : T[], T)(return ref scope Tarr px, siz
     pragma(inline, true);
     version (D_TypeInfo)
     {
-        import core.internal.gc.blkcache : __appendCachedInPlace;
+        import core.internal.gc.appendcache : __appendCachedInPlace;
         // the thread's own cache, used as in pure code as the GC's own calls are
         alias InPlace = bool function(void[], size_t) pure nothrow @nogc @trusted;
 
