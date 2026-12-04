@@ -1044,6 +1044,9 @@ private code* callFinallyBlock(ref CGstate cg, block* bf, regm_t retregs)
         }
     }
     cdbs.genc(0xE8,0,FL.unde,0,FL.block,cast(targ_size_t)bf);
+    const depth = npush + nalign;
+    assert(!cg.finallyCallDepth || cg.finallyCallDepth == depth);
+    cg.finallyCallDepth = depth;
     cgstate.regcon.immed.mval = 0;
     if (nalign)
         cod3_stackadj(cdbs, -nalign);
@@ -5942,6 +5945,7 @@ void assignaddr(ref CGstate cg, block* bl)
         cg.EBPtoESP = -REGSIZE;
         cg.hasframe = false;
     }
+    cg.EBPtoESP += bl.Bcalldepth;  // a called finally block runs below the body's stack
     assignaddrc(cg,bl.Bcode);
     cg.hasframe = hasframesave;
     cg.EBPtoESP = EBPtoESPsave;

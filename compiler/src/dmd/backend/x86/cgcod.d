@@ -192,6 +192,7 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
         memset(global87.stack.ptr,0,global87.stack.sizeof);
 
         cg.calledFinally = false;
+        cg.finallyCallDepth = 0;
         cg.usednteh = 0;
 
         if (sfunc.Sfunc.Fflags & Fjmonitor &&
@@ -429,6 +430,8 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
 
     if (eecontext.EEelem)
         genEEcode(cg);
+
+    markCalledFinallyBlocks(cg, bo.startblock);
 
     for (block* b = bo.startblock; b; b = b.Bnext)
     {
@@ -3666,4 +3669,60 @@ void disassemble(ubyte[] code)
     dmd.backend.arm.disasmarm.getopstring(&put, (cast(ubyte*)&ins)[0..4], 0, 4, 64, false, true, /*bURL*/ true,
             null, null, null, null);
     printf("\n");
+}
+
+/*****************************************
+ * In a function whose locals are addressed from the stack pointer, as when it
+ * realigns the stack, set `Bcalldepth` of the blocks of the finally blocks it
+ * calls (see `callFinallyBlock`), which run with the stack pointer lowered by the
+ * call, so that their locals are still found.
+ * Params:
+ *      cg = code generator state
+ *      startblock = first block of the function
+ */
+@trusted
+private void markCalledFinallyBlocks(ref CGstate cg, block* startblock)
+{
+    for (block* b = startblock; b; b = b.Bnext)
+        b.Bcalldepth = 0;
+    if (cg.AArch64 || !cg.enforcealign || !cg.calledFinally || !cg.finallyCallDepth)
+        return;
+
+    static struct Item { block* b; uint depth; }
+    Barray!Item work;
+    void push(block* b, uint depth)
+    {
+        if (b && !(b.Bflags & BFL.visited))
+        {
+            b.Bflags |= BFL.visited;
+            b.Bcalldepth = depth;
+            work.push(Item(b, depth));
+        }
+    }
+
+    for (block* b = startblock; b; b = b.Bnext)
+        b.Bflags = cast(BFL)(b.Bflags & ~cast(uint)BFL.visited);
+    push(startblock, 0);
+    for (block* b = startblock; b; b = b.Bnext)
+    {
+        if (b.bc == BC.finally_)
+            push(b, 0);
+        while (work.length)
+        {
+            Item item = work[work.length - 1];
+            work.setLength(work.length - 1);
+            block* bw = item.b;
+            if (bw.bc == BC.finRet)
+                continue;           // returns to the caller
+            foreach (i, bs; bw.Bsucc[])
+            {
+                // the first successor of a finally block is called
+                const called = bw.bc == BC.finally_ && i == 0;
+                push(bs, item.depth + (called ? cg.finallyCallDepth : 0));
+            }
+        }
+    }
+    work.dtor();
+    for (block* b = startblock; b; b = b.Bnext)
+        b.Bflags = cast(BFL)(b.Bflags & ~cast(uint)BFL.visited);
 }

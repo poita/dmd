@@ -43,7 +43,19 @@ int main()
         writeln("an object file with debug information is split without -j");
         return 1;
     }
-    if (!splits("-g -j=4"))
+    // x86-64 Mach-O object files with debug information are never split, as `ld -r`
+    // would replace their debug information with a debug map (see `debugMap` in
+    // dmd/main.d)
+    version (OSX) version (X86_64) enum debugMap = true;
+    static if (is(typeof(debugMap)))
+    {
+        if (splits("-g -j=4"))
+        {
+            writeln("an x86-64 Mach-O object file with debug information is split");
+            return 1;
+        }
+    }
+    else if (!splits("-g -j=4"))
     {
         writeln("an object file with debug information is not split with -j=4");
         return 1;

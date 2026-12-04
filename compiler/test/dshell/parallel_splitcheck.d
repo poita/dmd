@@ -94,7 +94,10 @@ int use%1$d(int n)
 
 int main()
 {
-    version (OSX) {} else return DISABLED;      // tools/splitcheck.py reads Mach-O objects only
+    // tools/splitcheck.py reads only AArch64 Mach-O objects: it does not decode the
+    // section relative relocations of x86-64 Mach-O
+    version (OSX) version (AArch64) enum machOAArch64 = true;
+    static if (!is(typeof(machOAArch64))) return DISABLED;
 
     const checker = buildPath(__FILE_FULL_PATH__.dirName.dirName, "tools", "splitcheck.py");
     string files = "$OUTPUT_BASE/shared_.d";

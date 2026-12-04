@@ -2018,6 +2018,61 @@ struct Glue
 
 private __gshared Glue glue;
 
+/// The functions written to object files of their own ahead of a function the backend
+/// may inline them into (see `obj_write_deferred`)
+private __gshared bool[void*] compiledAhead;
+
+/// Returns: the functions not yet generated that are written in the object file of `s`:
+/// a function, or an aggregate or template instance whose functions all go in it
+private FuncDeclaration[] functionsWrittenWith(Dsymbol s)
+{
+    import dmd.dsymbolsem : include;
+
+    FuncDeclaration[] fs;
+    void collect(Dsymbol d)
+    {
+        if (auto f = d.isFuncDeclaration())
+        {
+            if (f.semanticRun < PASS.obj)
+                fs ~= f;
+        }
+        else if (auto ad = d.isAttribDeclaration())
+            ad.include(null).foreachDsymbol(&collect);
+        else if (auto agg = d.isAggregateDeclaration())
+        {
+            agg.members.foreachDsymbol(&collect);
+            // the functions for its TypeInfo, which are not among its members
+            if (auto sd = agg.isStructDeclaration())
+            {
+                if (sd.xeq && sd.xeq != StructDeclaration.xerreq)
+                    collect(sd.xeq);
+                if (sd.xcmp && sd.xcmp != StructDeclaration.xerrcmp)
+                    collect(sd.xcmp);
+                if (sd.xhash)
+                    collect(sd.xhash);
+            }
+        }
+        else if (auto ti = d.isTemplateInstance())
+        {
+            if (ti is s)
+                ti.members.foreachDsymbol(&collect);
+        }
+    }
+    collect(s);
+    return fs;
+}
+
+/// Returns: true if `g` is `s` or declared within it
+private bool isWithin(Dsymbol g, Dsymbol s)
+{
+    for (Dsymbol p = g; p; p = p.parent)
+    {
+        if (p is s)
+            return true;
+    }
+    return false;
+}
+
 /*******************************
  * Generating multiple object files, one per Dsymbol
  * in symbols_towrite[].
@@ -2026,12 +2081,50 @@ private __gshared Glue glue;
  *      symbols_towrite = array of Dsymbols
  */
 extern (D)
+
 private void obj_write_deferred(ref OutBuffer objbuf, Library library, ref Dsymbols symbols_towrite)
 {
     // this array can grow during the loop; do not replace with foreach
     for (size_t i = 0; i < symbols_towrite.length; ++i)
     {
         Dsymbol s = symbols_towrite[i];
+
+        /* The functions the backend may inline into a function are compiled before
+         * it (see `inlineCallees`): each in an object file of its own, as when it is
+         * not inlined, and not in the object file of the function (or of the aggregate or
+         * template instance it is a member of), which a program would otherwise link in
+         * wherever it needs one of them.
+         */
+        auto fd = s.isFuncDeclaration();
+        if (fd && fd.semanticRun >= PASS.obj && cast(void*)fd in compiledAhead)
+            continue;   // already written ahead
+        if (driverParams.optimize && (fd ? fd.semanticRun < PASS.obj : s.isAggregateDeclaration() || s.isTemplateInstance()))
+        {
+            Dsymbols ahead;
+            foreach (f; functionsWrittenWith(s))
+            {
+                foreach (g; inlineCallees(f))
+                {
+                    if (g.semanticRun < PASS.obj && !(cast(void*)g in compiledAhead) && !isWithin(g, s))
+                    {
+                        compiledAhead[cast(void*)g] = true;
+                        ahead.push(g);
+                    }
+                }
+            }
+            if (ahead.length)
+            {
+                symbols_towrite.insert(i, &ahead);
+                --i;
+                continue;
+            }
+        }
+        const ahead = fd && cast(void*)fd in compiledAhead;
+        auto savedGenerated = generatedForInlining;
+        if (ahead)
+            generatedForInlining = fd;   // generated here whatever worker generates it
+        scope (exit) generatedForInlining = savedGenerated;
+
         Module m = s.getModule();
 
         const(char)* mname;

@@ -6,6 +6,17 @@ import dshell;
 import std.algorithm : canFind, count, splitter;
 import std.process : execute;
 
+/* x86-64 Mach-O puts a template function in the __textcoal_nt section, which nm
+ * shows as `S` (a symbol in another section)
+ */
+bool isMachOCoalesced(const(char)[] line)
+{
+    version (OSX)
+        return line.canFind(" S ");
+    else
+        return false;
+}
+
 int main()
 {
     version (Posix) {} else return DISABLED;
@@ -27,7 +38,7 @@ int main()
     // `twice!int` mangles to _D4tmpl__T5twiceTiZQjFNaNbNiNfiZi
     const definitions = nm.output.splitter('\n')
         .count!(line => line.canFind("tmpl__T5twiceTiZQj") &&
-                        (line.canFind(" T ") || line.canFind(" W ")));
+                        (line.canFind(" T ") || line.canFind(" W ") || isMachOCoalesced(line)));
     if (definitions != 1)
     {
         writeln(nm.output);
