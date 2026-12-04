@@ -35,7 +35,8 @@ int main()
     auto log = File(Vars.OUTPUT_BASE ~ "/log.txt", "w");
     run("$DMD -m$MODEL -v -o- $OUTPUT_BASE/m.d", log);
     log.close();
-    const output = std.file.readText(Vars.OUTPUT_BASE ~ "/log.txt");
+    // on Windows the compiler writes its lines ending in "\r\n"
+    const output = std.file.readText(Vars.OUTPUT_BASE ~ "/log.txt").replace("\r\n", "\n");
     foreach (caller; ["m.Outer!long.Inner!long.get", "m.Outer!long.Mixed!().mixed"])
     {
         if (output.indexOf("inlined   m.twice =>\n          " ~ caller) < 0)
