@@ -12595,7 +12595,7 @@ private bool versionLoops()
                             ++nbr;
                     if (!nbr)
                         foreach (ref i; code[copyStart .. code.length])
-                            i.flags &= ~F.condDef;
+                            i.flags &= cast(ubyte)~cast(uint)F.condDef;
                 }
                 // out of the loop, with what is used after it
                 const lexit = newLabel();

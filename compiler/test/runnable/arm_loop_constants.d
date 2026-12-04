@@ -15,6 +15,8 @@ pragma(inline, false) ulong hashAll(const(uint)[] a, ulong seed)
     return h;
 }
 
+pragma(inline, false) T opaque(T)(T x) { return x; }
+
 pragma(inline, false) double scale(float[] a, double[] b)
 {
     double s = 0;
@@ -120,7 +122,8 @@ void main()
     float[3] f = [1, 2, 3];
     double[3] d = [1, 2, 3];
     const s = scale(f, d);
-    assert(f[0] == 1 * 0.7f + 1.3f && d[2] == 3 * 1.1 - 0.3);
+    // computed at run time: constants fold in `real` precision, wider than double on x86
+    assert(f[0] == opaque(1.0f) * 0.7f + 1.3f && d[2] == opaque(3.0) * 1.1 - 0.3);
     double es = 0;
     foreach (k; 0 .. 3)
         es += ((k + 1) * 0.7f + 1.3f) * 1e-6;

@@ -94,7 +94,7 @@ int use%1$d(int n)
 
 int main()
 {
-    version (Posix) {} else return DISABLED;
+    version (OSX) {} else return DISABLED;      // tools/splitcheck.py reads Mach-O objects only
 
     const checker = buildPath(__FILE_FULL_PATH__.dirName.dirName, "tools", "splitcheck.py");
     string files = "$OUTPUT_BASE/shared_.d";

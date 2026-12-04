@@ -3057,6 +3057,7 @@ bool cse_simple(code* c, elem* e)
         e.Eoper == OPadd &&
         sz == REGSIZE &&
         e.E2.Eoper == OPconst &&
+        (!I64 || el_signx32(e.E2)) &&       // the displacement of an LEA is 32 bits
         e.E1.Eoper == OPvar &&
         isregvar(e.E1,regm,reg) &&
         !(e.E1.Vsym.Sflags & SFLspill)
@@ -3530,7 +3531,11 @@ void movregconst(ref CGstate cg,ref CodeBuilder cdb,reg_t reg,targ_size_t value,
                 regv = 0;
             }
             else
+            {
                 genregs(cdb,0x30,reg,reg);      // XOR regL,regL
+                if (I64 && reg >= 4 && !(flags & 16))
+                    code_orrex(cdb.last(), REX);    // SPL..DIL, not AH..BH
+            }
             flags &= ~mPSW;                     // flags already set by XOR
         }
         else
@@ -3543,7 +3548,11 @@ void movregconst(ref CGstate cg,ref CodeBuilder cdb,reg_t reg,targ_size_t value,
         }
     L2:
         if (flags & mPSW)
+        {
             genregs(cdb,0x84,reg,reg);            // TEST regL,regL
+            if (I64 && reg >= 4 && !(flags & 16))
+                code_orrex(cdb.last(), REX);
+        }
 
         if (regm)
             // Set just the 'L' part of the register value
@@ -5993,6 +6002,8 @@ void assignaddrc(ref CGstate cg, code* c)
                     c.Iflags = CF.off;
                     c.IFL1 = FL.const_;
                     c.IEV1.Vuns = -cg.EBPtoESP;
+                    if (I64)
+                        c.Irex |= REX_W;            // LEA RSP
                     if (cg.enforcealign)
                     {
                         // AND ESP, -STACKALIGN
@@ -6003,7 +6014,7 @@ void assignaddrc(ref CGstate cg, code* c)
                         cn.IFL2 = FL.const_;
                         cn.IEV2.Vsize_t = -STACKALIGN;
                         if (I64)
-                            c.Irex |= REX_W;
+                            cn.Irex |= REX_W;       // AND RSP
                         cn.next = c.next;
                         c.next = cn;
                     }

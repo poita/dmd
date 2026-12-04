@@ -3216,8 +3216,10 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
     return true;
 
 Lno:
+    // once per function: a call may ask for both its statement and expression forms
     if (fd.inlining == PINLINE.always && pass == PASS.inlinePragma &&
-        global.errorSink.useWarnings == DiagnosticReporting.inform)
+        global.errorSink.useWarnings == DiagnosticReporting.inform &&
+        (statementsToo ? fd.inlineStatusExp : fd.inlineStatusStmt) != ILS.no)
     {
         eSink.warning(fd.loc, "cannot inline function `%s`", fd.toPrettyChars());
     }

@@ -76,6 +76,7 @@ SRCS=\
 	src\core\internal\elf\dl.d \
 	src\core\internal\elf\io.d \
 	\
+	src\core\internal\gc\appendcache.d \
 	src\core\internal\gc\bits.d \
 	src\core\internal\gc\blkcache.d \
 	src\core\internal\gc\blockmeta.d \

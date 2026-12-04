@@ -10,7 +10,7 @@
  */
 
 import core.math : cos, sin;
-import core.stdc.stdarg : va_arg, va_end, va_list, va_start;
+import core.stdc.stdarg;   // not selective: va_start on x86-64 needs __va_list_tag
 
 version (OSX) version (AArch64) version = DarwinArm;
 

@@ -1,5 +1,7 @@
 /* REQUIRED_ARGS: -O
+ * DISABLED: x86
  */
+// x86: relies on the AArch64 code generator's tail calls
 // A call whose result is returned replaces the caller's frame when no local of the
 // caller can still be referred to: mutual recursion far deeper than the stack, a
 // local whose address is taken on another path, and a local whose address is passed

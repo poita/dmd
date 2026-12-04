@@ -13,10 +13,11 @@ debug (PRINTF) import core.stdc.stdio : printf;
 alias BlkInfo = GC.BlkInfo;
 alias BlkAttr = GC.BlkAttr;
 
-/**
-  cache for the lookup of the block info
-  */
-private enum N_CACHE_BLOCKS = 8;
+// the cache's state and its fast path, apart so that templates inlining the fast
+// path do not make their users import this module and core.thread.threadbase:
+// on Windows, that is a cycle of module constructors through core.runtime
+public import core.internal.gc.appendcache : __appendCachedInPlace;
+import core.internal.gc.appendcache : N_CACHE_BLOCKS, BlkCacheState, __blkcacheState;
 
 static if (N_CACHE_BLOCKS == 1)
 {
@@ -26,27 +27,7 @@ else
 {
     //version=simple_cache; // uncomment to test simple cache strategy
     //version=random_cache; // uncomment to test random cache strategy
-
-    // ensure N_CACHE_BLOCKS is power of 2.
-    static assert(!((N_CACHE_BLOCKS - 1) & N_CACHE_BLOCKS));
 }
-
-/* The thread's cache state, in one thread local variable so that a lookup finds
- * all of it at once: thread locals are reached through a call on some platforms
- */
-private struct BlkCacheState
-{
-    BlkInfo* storage;
-    static if (N_CACHE_BLOCKS != 1)
-    {
-        version (random_cache)
-            int nextRndNum;
-        int nextBlkIdx;     // the head: the entry put in or found last
-    }
-}
-
-// note this is TLS, so no need to sync.
-private BlkCacheState __blkcacheState;
 
 @property BlkInfo *__blkcache() nothrow @nogc
 {
@@ -144,28 +125,6 @@ unittest
         so any use of the returned BlkInfo should copy it and then check the
         base ptr of the copy before actually using it.
   */
-/**
- * Set the used length of the block of `slice` to `newUsed` bytes in place, when
- * the block is the cache entry found or put in last and the array ends where its
- * used part does, as when one array is appended to again and again
- * Returns: whether it was set
- */
-pragma(inline, true)
-bool __appendCachedInPlace(void[] slice, size_t newUsed) nothrow @nogc @trusted
-{
-    import core.internal.gc.blockmeta : __expandUsedInPlace;
-    auto state = &__blkcacheState;
-    BlkInfo* ptr = state.storage;
-    if (ptr is null)
-        return false;
-    static if (N_CACHE_BLOCKS != 1)
-        ptr += state.nextBlkIdx;
-    auto base = ptr.base;
-    if (!base || base > slice.ptr || cast(size_t)(slice.ptr - base) >= ptr.size)
-        return false;
-    return __expandUsedInPlace(ptr, slice, newUsed);
-}
-
 BlkInfo *__getBlkInfo(void *interior) nothrow @nogc
 {
     auto state = &__blkcacheState;

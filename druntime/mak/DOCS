@@ -543,6 +543,7 @@ DOCS=\
 	$(DOCDIR)\etc_linux_memoryerror.html \
 	$(DOCDIR)\etc_valgrind_valgrind.html \
 	\
+	$(DOCDIR)\core_internal_gc_appendcache.html \
 	$(DOCDIR)\core_internal_gc_bits.html \
 	$(DOCDIR)\core_internal_gc_blkcache.html \
 	$(DOCDIR)\core_internal_gc_blockmeta.html \

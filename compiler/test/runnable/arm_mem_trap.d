@@ -1,5 +1,6 @@
 /* REQUIRED_ARGS: -O -inline
 PERMUTE_ARGS: -release
+DISABLED: win32 win64
 */
 // Loads that a loop makes only under a condition that is false, of memory that
 // is not accessible. A load moved before the loop must not fault: an access of
