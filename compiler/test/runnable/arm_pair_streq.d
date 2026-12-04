@@ -4,11 +4,11 @@
 
 import core.atomic;
 
-struct Pair { long a, b; }
+struct Pair { size_t a, b; }  // as large as a double-width CAS
 
-pragma(inline, true) ulong[2] bits(Pair value)
+pragma(inline, true) size_t[2] bits(Pair value)
 {
-    const ulong[2] desired = *cast(ulong[2]*) &value;
+    const size_t[2] desired = *cast(size_t[2]*) &value;
     return desired;
 }
 

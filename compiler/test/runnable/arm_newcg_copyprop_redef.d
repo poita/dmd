@@ -5,12 +5,12 @@
 
 import std.algorithm.mutation, std.typecons;
 
-__gshared ulong g = 3;
+__gshared size_t g = 3;
 
 void main()
 {
     int[] arr = [0, 1, 2, 3, 4, 5, 6];
-    ulong i = g;
+    size_t i = g;
     assert(arr.remove!(SwapStrategy.stable)(tuple(i, i)).length == 7);
     foreach (k; 0 .. arr.length)
         assert(arr.remove!(SwapStrategy.stable)(tuple(k, k)) == [0, 1, 2, 3, 4, 5, 6]);

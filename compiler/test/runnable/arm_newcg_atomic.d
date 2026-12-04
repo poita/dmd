@@ -10,7 +10,7 @@ shared ubyte b8;
 shared ushort b16;
 shared uint b32;
 shared ulong b64;
-shared long counter;
+shared size_t counter;  // 64-bit fetch-add needs a 64-bit target
 
 void sizes(T)(ref shared T v)
 {
@@ -38,7 +38,8 @@ void main()
     sizes(b8);
     sizes(b16);
     sizes(b32);
-    sizes(b64);
+    version (D_LP64)
+        sizes(b64);
 
     Thread[] ts;
     foreach (k; 0 .. 4)
@@ -46,7 +47,7 @@ void main()
             foreach (i; 0 .. 100_000)
             {
                 atomicFetchAdd(counter, 1);
-                long old = atomicLoad(counter);
+                size_t old = atomicLoad(counter);
                 while (!cas(&counter, old, old + 2))
                     old = atomicLoad(counter);
             }
