@@ -2118,6 +2118,19 @@ reg_t aggregateAddress(ref CGstate cg, ref CodeBuilder cdb, elem* e, regm_t keep
 {
     e = evalToAggregate(cg, cdb, e, keepmsk);
     regm_t regs = cg.allregs & ~keepmsk;
+    if (e.Eoper == OPcond)
+    {
+        /* c ? a : b  =>  *(c ? &a : &b), e.g. a ?: between two array
+         * literals returned as a static array
+         */
+        const tym = e.Ety;
+        type* t = e.ET;
+        if (elem* ep = aggregateToPointer(e))
+        {
+            e = el_una(OPind, tym, ep);
+            e.ET = t;
+        }
+    }
     if (e.Eoper == OPind)
     {
         scodelem(cg, cdb, e.E1, regs, keepmsk, false);
@@ -2138,6 +2151,105 @@ reg_t aggregateAddress(ref CGstate cg, ref CodeBuilder cdb, elem* e, regm_t keep
     else
         assert(0, "AArch64: address of aggregate rvalue");
     return findreg(regs);
+}
+
+/***********************************
+ * Rewrite aggregate lvalue e into an expression for its address, so that
+ * the address of an OPcond of aggregates can be taken.
+ * Params:
+ *      e = aggregate expression, consumed on success
+ * Returns:
+ *      pointer expression, or null (e unchanged) if e is not an lvalue
+ */
+@trusted
+private elem* aggregateToPointer(elem* e)
+{
+    static bool isLvalue(const(elem)* e)
+    {
+        while (true)
+        {
+            if (e.Ecount)
+                return false;
+            switch (e.Eoper)
+            {
+                case OPcomma:
+                case OPstrpar:
+                    e = e.Eoper == OPcomma ? e.E2 : e.E1;
+                    continue;
+                case OPind:
+                    return true;
+                case OPvar:
+                    return e.Vsym.Sfl != FL.reg;
+                case OPcall:
+                case OPucall:
+                    return e.ET !is null;   // copied to a temporary
+                case OPcond:
+                    return e.E2.Eoper == OPcolon && !e.E2.Ecount &&
+                           isLvalue(e.E2.E1) && isLvalue(e.E2.E2);
+                default:
+                    return false;
+            }
+        }
+    }
+
+    static elem* toPointer(elem* e)
+    {
+        switch (e.Eoper)
+        {
+            case OPcomma:
+                e.E2 = toPointer(e.E2);
+                e.Ety = TYnptr;
+                e.ET = null;
+                return e;
+            case OPstrpar:
+            {
+                elem* e1 = e.E1;
+                freenode(e);
+                return toPointer(e1);
+            }
+            case OPind:
+            {
+                elem* e1 = e.E1;
+                freenode(e);
+                return e1;
+            }
+            case OPvar:
+                e.Vsym.Sflags |= SFLread;      // the aggregate is read through the address
+                e.Eoper = OPrelconst;
+                e.Ety = TYnptr;
+                e.ET = null;
+                return e;
+            case OPcall:
+            case OPucall:
+            {
+                // an aggregate returned in registers: (tmp = call), &tmp
+                Symbol* tmp = symbol_genauto(e.ET);
+                tmp.Sfl = FL.auto_;
+                tmp.Sflags |= SFLread;
+                elem* ev = el_var(tmp);
+                ev.Ety = e.Ety;
+                ev.ET = e.ET;
+                elem* eeq = el_bin(OPstreq, e.Ety, ev, e);
+                eeq.ET = e.ET;
+                elem* ea = el_var(tmp);
+                ea.Eoper = OPrelconst;
+                ea.Ety = TYnptr;
+                return el_bin(OPcomma, TYnptr, eeq, ea);
+            }
+            case OPcond:
+                e.E2.E1 = toPointer(e.E2.E1);
+                e.E2.E2 = toPointer(e.E2.E2);
+                e.E2.Ety = TYnptr;
+                e.Ety = TYnptr;
+                e.ET = null;
+                e.E2.ET = null;
+                return e;
+            default:
+                assert(0);
+        }
+    }
+
+    return isLvalue(e) ? toPointer(e) : null;
 }
 
 /***********************************
