@@ -235,6 +235,10 @@ nothrow:
     BFL         Bflags;         // flags (BFLxxxx)
     code*       Bcode;          // code generated for this block
 
+    uint        Bcalldepth;     // x86: bytes the stack pointer is below its level in the
+                                // function body when this block runs, called as part of
+                                // a finally block (see `markCalledFinallyBlocks`)
+
     uint        Bweight;        // relative number of times this block
                                 // is executed (optimizer and codegen)
 

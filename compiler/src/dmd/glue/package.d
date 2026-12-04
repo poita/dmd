@@ -2018,6 +2018,10 @@ struct Glue
 
 private __gshared Glue glue;
 
+/// The functions written to object files of their own ahead of a function the backend
+/// may inline them into (see `obj_write_deferred`)
+private __gshared bool[void*] compiledAhead;
+
 /*******************************
  * Generating multiple object files, one per Dsymbol
  * in symbols_towrite[].
@@ -2026,12 +2030,46 @@ private __gshared Glue glue;
  *      symbols_towrite = array of Dsymbols
  */
 extern (D)
+
 private void obj_write_deferred(ref OutBuffer objbuf, Library library, ref Dsymbols symbols_towrite)
 {
     // this array can grow during the loop; do not replace with foreach
     for (size_t i = 0; i < symbols_towrite.length; ++i)
     {
         Dsymbol s = symbols_towrite[i];
+
+        /* The functions the backend may inline into a function are compiled before
+         * it (see `inlineCallees`): each in an object file of its own, as when it is
+         * not inlined, and not in the object file of the function, which a program
+         * would otherwise link in wherever it needs one of them.
+         */
+        auto fd = s.isFuncDeclaration();
+        if (fd && fd.semanticRun >= PASS.obj && cast(void*)fd in compiledAhead)
+            continue;   // already written ahead
+        if (driverParams.optimize && fd && fd.semanticRun < PASS.obj)
+        {
+            Dsymbols ahead;
+            foreach (g; inlineCallees(fd))
+            {
+                if (g.semanticRun < PASS.obj && !(cast(void*)g in compiledAhead))
+                {
+                    compiledAhead[cast(void*)g] = true;
+                    ahead.push(g);
+                }
+            }
+            if (ahead.length)
+            {
+                symbols_towrite.insert(i, &ahead);
+                --i;
+                continue;
+            }
+        }
+        const ahead = fd && cast(void*)fd in compiledAhead;
+        auto savedGenerated = generatedForInlining;
+        if (ahead)
+            generatedForInlining = fd;   // generated here whatever worker generates it
+        scope (exit) generatedForInlining = savedGenerated;
+
         Module m = s.getModule();
 
         const(char)* mname;
