@@ -1,5 +1,7 @@
 // REQUIRED_ARGS: -O
 // PERMUTE_ARGS: -inline -release
+// DISABLED: win32
+// Not on 32-bit Windows, whose x87 code keeps float and double values in `real` precision.
 
 // Negation and square root of a floating point value kept for other uses
 

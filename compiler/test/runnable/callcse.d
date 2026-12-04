@@ -51,6 +51,9 @@ int throw2(int x)
 
 void main()
 {
+    // 32-bit Windows' x87 code keeps float values in `real` precision, which the
+    // two sides round to float at different points
+    version (Win32) {} else
     foreach (i; 0 .. 50)
     {
         const a = i * 0.37f - 7;
@@ -73,5 +76,6 @@ void main()
     assert(loops(5) + loops(5) == 20);
     assert(recurses(5) + recurses(5) == 240);
     assert(asserts(3) + asserts(3) == 6);
-    assert(sqrt(2.0) * sqrt(2.0) == sqrt(2.0) ^^ 2);
+    version (Win32) {} else         // `real` precision on the x87, as above
+        assert(sqrt(2.0) * sqrt(2.0) == sqrt(2.0) ^^ 2);
 }

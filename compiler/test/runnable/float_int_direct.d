@@ -1,3 +1,5 @@
+// DISABLED: win32
+// Not on 32-bit Windows, whose x87 code keeps float and double values in `real` precision.
 // Conversions between float and integers, which AArch64 can do directly
 // without going through double.
 

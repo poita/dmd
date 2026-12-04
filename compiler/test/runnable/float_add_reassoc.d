@@ -1,4 +1,6 @@
 // REQUIRED_ARGS: -O
+// DISABLED: win32
+// Not on 32-bit Windows, whose x87 code keeps float and double values in `real` precision.
 // Floating-point addition is not associative, so ((x + c) + y) must not be
 // regrouped as ((x + y) + c).
 
