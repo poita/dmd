@@ -39,9 +39,35 @@ import dmd.backend.ty;
 import dmd.backend.debugprint : tym_str;
 import dmd.backend.type;
 import dmd.backend.x86.code_x86;
-import dmd.backend.arm.cod1 : loadFromEA, storeToEA, AggregateABI, aarch64Aggregate;
+import dmd.backend.arm.cod1 : loadFromEA, storeToEA, AggregateABI;
+import cod1 = dmd.backend.arm.cod1;
 import dmd.backend.arm.cod3 : COND, genBranch, movregconstant;
 import dmd.backend.arm.instr;
+import dmd.backend.vecop;
+
+/* How an aggregate is split into registers. On x86-64, whose aggregates are not
+ * yet passed or returned in registers, in eightbytes held in general registers
+ */
+@trusted
+private AggregateABI aarch64Aggregate(type* t) nothrow
+{
+    if (!isX86)
+        return cod1.aarch64Aggregate(t);
+    AggregateABI a;
+    if (!t || !tyaggregate(t.Tty))
+        return a;
+    a.size = cast(uint)type_size(t);
+    if (a.size == 0)
+        return a;
+    if (a.size <= 16)
+    {
+        a.kind = AggregateABI.Kind.gpr;
+        a.nregs = cast(ubyte)((a.size + 7) / 8);
+    }
+    else
+        a.kind = AggregateABI.Kind.byRef;
+    return a;
+}
 
 nothrow:
 @safe:
@@ -56,6 +82,23 @@ enum Reg firstVreg = 65;
 Reg phys(uint r) { return r + 1; }
 bool isPhys(Reg r) { return r && r < firstVreg; }
 uint physOf(Reg r) { assert(isPhys(r)); return r - 1; }
+
+/* The code is for x86-64 rather than AArch64. There the physical registers are
+ * RAX .. R15 as 0 .. 15 and XMM0 .. XMM15 as 32 .. 47, the backend's register
+ * numbers but for the XMM registers, which the backend has as 16 .. 31.
+ */
+package(dmd.backend) __gshared bool isX86;
+
+/// The physical register of the backend's register number r
+@trusted Reg bphys(uint r) { return isX86 && r >= 16 ? phys(r + 16) : phys(r); }
+/// The bit of the backend's register r in a mask of physical registers
+@trusted ulong pbit(uint r) { return 1UL << physOf(bphys(r)); }
+/// The backend's register number of physical register p
+@trusted ubyte breg(uint p) { return cast(ubyte)(isX86 && p >= 32 ? p - 16 : p); }
+/// The register the high half of a pair is returned in: x1, or RDX
+@trusted Reg retHi() { return isX86 ? phys(2) : phys(1); }
+/// The stack pointer
+@trusted Reg spPhys() { return isX86 ? phys(4) : phys(31); }
 
 /// Register classes
 enum RC : ubyte { gp, fp }
@@ -127,7 +170,7 @@ enum LOp : ubyte
     clz,            // d = the number of zero bits above the highest one of a
     rev,            // d = the bytes of a reversed, sz 2, 4 or 8
     popcnt,         // d = the number of bits set in a
-    // on 128 bit vectors, imm the NEON instruction with its registers 0, Vd | Vn << 5 | Vm << 16 added
+    // on 128 bit vectors, imm the vector operation (dmd.backend.vecop.vins)
     vq,             // d = imm on a and b, all vector registers
     vqg,            // d = imm on the general register a
     vgq,            // the general register d = imm on a
@@ -200,7 +243,7 @@ struct VInfo
     bool callSaved;             // in a caller saved register, stored before and loaded after the calls it is live across
 }
 
-private __gshared
+package(dmd.backend) __gshared
 {
     Barray!LIns ins;
     Barray!VInfo vinfo;         // indexed by Reg - firstVreg
@@ -238,7 +281,7 @@ private __gshared
 
 /// The value of the environment variable `name`, looked up once
 @trusted
-private const(char)* env(string name)()
+package(dmd.backend) const(char)* env(string name)()
 {
     __gshared bool looked;
     __gshared const(char)* value;
@@ -302,6 +345,7 @@ bool lirCodegen(ref CGstate cg)
 {
     if (!enabledFor(funcsym_p.Sident.ptr))
         return false;
+    isX86 = config.target_cpu != TARGET_AArch64;
     if (!supported(cg))
     {
         if (env!"DMD_NEWCG_WHY")
@@ -375,7 +419,8 @@ bool lirCodegen(ref CGstate cg)
     if (!failed)
     {
         insertHoisted();
-        fuseFloorConverts();
+        if (!isX86)
+            fuseFloorConverts();
         if (!env!"DMD_NEWCG_NOVERSION")
         {
             versionedBlocks.setLength(0);
@@ -411,8 +456,8 @@ bool lirCodegen(ref CGstate cg)
             propagateCopies();
         // the vectors made may be of values the same throughout a loop
         const loopsDone = !env!"DMD_NEWCG_NOLOOPVEC" && vectorizeLoops();
-        const pairsDone = !env!"DMD_NEWCG_NOSLP" && vectorize();
-        const chainsDone = !env!"DMD_NEWCG_NOSLPRED" && vectorizeReductionChains();
+        const pairsDone = !isX86 && !env!"DMD_NEWCG_NOSLP" && vectorize();
+        const chainsDone = !isX86 && !env!"DMD_NEWCG_NOSLPRED" && vectorizeReductionChains();
         if ((loopsDone || pairsDone || chainsDone) && !env!"DMD_NEWCG_NOLICM")
             hoistInvariants();
         if (!env!"DMD_NEWCG_NOTHREAD")
@@ -422,8 +467,11 @@ bool lirCodegen(ref CGstate cg)
         removeUnreachable();
         removeDead();
         fuseSignTests();
-        fuseMultiplyAdds();
-        fuseCompareChains();
+        if (!isX86)
+        {
+            fuseMultiplyAdds();
+            fuseCompareChains();
+        }
         foldSelectOperations();
         if (!env!"DMD_NEWCG_NODOMTEST")
         {
@@ -431,6 +479,8 @@ bool lirCodegen(ref CGstate cg)
             removeUnreachable();
             removeDead();
         }
+        if (isX86)
+            x86RepairFlags();
     }
     if (failed)
     {
@@ -458,11 +508,20 @@ bool lirCodegen(ref CGstate cg)
         dump();
     splitSpilled();
     rewriteSpills();
-    pairMemoryOps();
+    if (!isX86)
+    {
+        pairMemoryOps();
+        shrinkWrap();
+    }
     if (env!"DMD_NEWCG_RASTATS")
         printAllocationStats();
-    shrinkWrap();
-    emit(cg);
+    if (isX86)
+    {
+        import dmd.backend.x86.lirx86 : emitX86;
+        emitX86(cg);
+    }
+    else
+        emit(cg);
     finishVariables();
     if (hasTry)
     {
@@ -530,6 +589,24 @@ private bool supported(ref CGstate cg)
         return false;
     }
     whyNot = "other";
+
+    if (isX86)
+    {
+        // for now: ELF, values in registers, no exception handling
+        whyNot = "x86 return type";
+        if (tyaggregate(tyr) || config.objfmt != OBJ_ELF)
+            return false;
+        whyNot = "x86 aggregate parameter";
+        foreach (s; globsym[])
+            if ((s.Sclass == SC.fastpar || s.Sclass == SC.parameter) && tyaggregate(s.Stype.Tty))
+                return false;
+        whyNot = "x86 exception handling";
+        for (block* b = bo.startblock; b; b = b.Bnext)
+            if (b.bc == BC.try_ || b.bc == BC.finally_ || b.bc == BC.finRet || b.bc == BC.jcatch ||
+                b.bc == BC.lpad || b.Btry)
+                return false;
+        whyNot = "other";
+    }
 
     foreach (s; globsym[])
     {
@@ -676,6 +753,14 @@ private bool supportedElem(const(elem)* e)
                 import dmd.backend.debugprint : oper_str;
                 fprintf(stderr, "newcg-type: %s %s %d\n", oper_str(op), tym_str(e.Ety), cast(int)tysize(e.Ety));
             }
+            return false;
+        }
+        // not yet done for x86-64
+        if (isX86 && (op == OPframeptr || op == OPbsf || op == OPbsr || op == OPpopcnt ||
+                      op == OPdctor || op == OPddtor ||
+                      (op == OPmod || op == OPmodass) && tyfloating(e.Ety)))
+        {
+            whyNot = "x86 operator";
             return false;
         }
         switch (op)
@@ -836,7 +921,7 @@ private bool varSupported(const Symbol* s)
 
 /* Whether s is in static memory
  */
-private bool isStatic(const Symbol* s)
+package(dmd.backend) bool isStatic(const Symbol* s)
 {
     switch (s.Sclass)
     {
@@ -1428,7 +1513,7 @@ private Reg newVreg(RC rc, uint sz)
 }
 
 @trusted
-private VInfo* vi(Reg r) { return &vinfo[r - firstVreg]; }
+package(dmd.backend) VInfo* vi(Reg r) { return &vinfo[r - firstVreg]; }
 
 @trusted
 private RC rcOf(Reg r)
@@ -1550,7 +1635,7 @@ private __gshared
 }
 
 /// What a label instruction marks in its cond, besides its place
-private enum LabelMark : ubyte
+package(dmd.backend) enum LabelMark : ubyte
 {
     none,
     rangeStart,     // the start of a range of the exception table
@@ -1990,8 +2075,8 @@ private void select()
             continue;
         if (s.Sclass == SC.fastpar)
         {
-            emitIns(LOp.copy, rcOf(r) == RC.fp ? tysize(s.Stype.Tty) : 8, r, phys(s.Spreg));
-            vi(r).hint = phys(s.Spreg);
+            emitIns(LOp.copy, rcOf(r) == RC.fp ? tysize(s.Stype.Tty) : 8, r, bphys(s.Spreg));
+            vi(r).hint = bphys(s.Spreg);
         }
         else if (s.Sclass == SC.parameter)
         {
@@ -2006,12 +2091,12 @@ private void select()
         Symbol* s = av.sym;
         if (s.Sclass != SC.fastpar)
             continue;
-        emitIns(LOp.copy, 8, av.slots[0], phys(s.Spreg));
-        vi(av.slots[0]).hint = phys(s.Spreg);
+        emitIns(LOp.copy, 8, av.slots[0], bphys(s.Spreg));
+        vi(av.slots[0]).hint = bphys(s.Spreg);
         if (s.Spreg2 != NOREG)
         {
-            emitIns(LOp.copy, 8, av.slots[1], phys(s.Spreg2));
-            vi(av.slots[1]).hint = phys(s.Spreg2);
+            emitIns(LOp.copy, 8, av.slots[1], bphys(s.Spreg2));
+            vi(av.slots[1]).hint = bphys(s.Spreg2);
         }
     }
     paramEnd = cast(uint)ins.length;
@@ -2122,7 +2207,7 @@ private void select()
                 {
                     Pair p = genPair(e);
                     emitIns(LOp.copy, 8, phys(0), p.lo);
-                    emitIns(LOp.copy, 8, phys(1), p.hi);
+                    emitIns(LOp.copy, 8, retHi(), p.hi);
                     break;
                 }
                 if (tyaggregate(ty))
@@ -4690,7 +4775,7 @@ private void returnCallsInPlace()
 @trusted
 private bool tailCallable(block* b, elem* e, bool isVoid)
 {
-    if (!noLocalAddress[b.Bdfoidx] || takesLocalAddress(e) || b.Btry)
+    if (isX86 || !noLocalAddress[b.Bdfoidx] || takesLocalAddress(e) || b.Btry)
         return false;
     while (e.Eoper == OPcomma)
         e = e.E2;
@@ -5394,7 +5479,7 @@ private Reg genx(elem* e)
                 // an integer 0 is the zero register
                 Reg arm(elem* x)
                 {
-                    if (rc == RC.gp && x.Eoper == OPconst && el_tolong(x) == 0)
+                    if (rc == RC.gp && x.Eoper == OPconst && el_tolong(x) == 0 && !isX86)
                         return phys(31);
                     return gen(x);
                 }
@@ -5624,6 +5709,14 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
     if (pair)
         *pair = Pair(newVreg(RC.gp, 8), newVreg(RC.gp, 8));     // also the result if this fails
+    if (isX86 && (agg || hidden || e.Nflags & NFLhidden || e.numParams))
+    {
+        if (env!"DMD_NEWCG_WHY")
+            fprintf(stderr, "newcg-x86call: agg %d hidden %d nflhidden %d numParams %d\n", agg !is null,
+                hidden !is null, (e.Nflags & NFLhidden) != 0, e.numParams);
+        fail("x86 call form");
+        return newVreg(RC.gp, 8);
+    }
     AggregateABI resAbi;
     if (agg)
     {
@@ -5731,6 +5824,11 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             continue;
         }
         const isPair = pairType(ep.Ety);
+        if (holdsAggregate(ep.Ety, ep.ET) && isX86)
+        {
+            fail("x86 aggregate argument");
+            return newVreg(RC.gp, 8);
+        }
         if (holdsAggregate(ep.Ety, ep.ET))
         {
             // in consecutive registers from p.reg
@@ -5811,6 +5909,13 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             alignsize = 16;
         if (p.isVariadic)
             alignsize = 8;
+        if (isX86)
+        {
+            // each argument in eightbytes of its own
+            if (alignsize < 8)
+                alignsize = 8;
+            sz = (sz + 7) & ~7;
+        }
         numpara = (numpara + (alignsize - 1)) & ~(alignsize - 1);
         p.offset = numpara;
         numpara += sz;
@@ -5897,7 +6002,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             if (p.reg != NOREG || i == hiddenIdx)
                 continue;
             Mem m;
-            m.base = phys(31);
+            m.base = spPhys();
             m.offset = p.offset;
             const ty = tybasic(p.e.Ety);
             if (holdsAggregate(p.e.Ety, p.e.ET))
@@ -5948,17 +6053,26 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             continue;
         }
         const ty = tybasic(p.e.Ety);
-        emitIns(LOp.copy, tyfloating(ty) ? tysize(ty) : 8, phys(p.reg), vals[i]);
-        hintCopy(vals[i], phys(p.reg));
-        argRegs |= mask(p.reg);
+        emitIns(LOp.copy, tyfloating(ty) ? tysize(ty) : 8, bphys(p.reg), vals[i]);
+        hintCopy(vals[i], bphys(p.reg));
+        argRegs |= pbit(p.reg);
         if (p.reg2 != NOREG)
         {
-            emitIns(LOp.copy, 8, phys(p.reg2), his[i]);
-            hintCopy(his[i], phys(p.reg2));
-            argRegs |= mask(p.reg2);
+            emitIns(LOp.copy, 8, bphys(p.reg2), his[i]);
+            hintCopy(his[i], bphys(p.reg2));
+            argRegs |= pbit(p.reg2);
         }
     }
 
+    // a variadic function is told in AL how many XMM registers hold arguments
+    if (isX86 && e.Eflags & EFLAGS_variadic)
+    {
+        uint nxmm;
+        foreach (ref p; params)
+            nxmm += (p.reg >= XMM0 && p.reg != NOREG) + (p.reg2 >= XMM0 && p.reg2 != NOREG);
+        emitIns(LOp.movi, 4, phys(0), noReg, noReg, nxmm);
+        argRegs |= pbit(0);
+    }
     auto c = emitIns(LOp.call, 0, noReg, target, noReg, cast(long)argRegs);
     c.sym = sf;
     c.target = callPad();
@@ -5999,9 +6113,9 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
     if (pair)
     {
         emitIns(LOp.copy, 8, pair.lo, phys(0));
-        emitIns(LOp.copy, 8, pair.hi, phys(1));
+        emitIns(LOp.copy, 8, pair.hi, retHi());
         hintCopy(pair.lo, phys(0));
-        hintCopy(pair.hi, phys(1));
+        hintCopy(pair.hi, retHi());
         return pair.lo;
     }
     if (tyr == TYvoid || tyr == TYnoreturn || pairType(tyr) || tyaggregate(tyr))
@@ -6653,8 +6767,28 @@ private void forUses(ref LIns i, scope void delegate(Reg) nothrow dg)
 
 /* The registers a call destroys
  */
-private enum regm_t callClobbers = (0x7_FFFF | (1UL << 30)) |       // x0 .. x18, x30
-                                   (0xFFUL << 32) | (0xFFFF_0000UL << 32);   // v0 .. v7, v16 .. v31
+private enum regm_t armCallClobbers = (0x7_FFFF | (1UL << 30)) |       // x0 .. x18, x30
+                                      (0xFFUL << 32) | (0xFFFF_0000UL << 32);   // v0 .. v7, v16 .. v31
+/// x86-64 System V: RAX, RCX, RDX, RSI, RDI, R8 .. R11, XMM0 .. XMM15
+package(dmd.backend) enum regm_t x86CallClobberMask = 0b0000_1111_1100_0111 | (0xFFFFUL << 32);
+@trusted private regm_t callClobbers() { return isX86 ? x86CallClobberMask : armCallClobbers; }
+
+/* The registers an x86 instruction destroys that are not its operands: those of
+ * the fixed registers of division, the high half of a multiplication, and shifts
+ * by a register
+ */
+private regm_t x86Clobbers(ref const LIns i)
+{
+    switch (i.op)
+    {
+        case LOp.sdiv, LOp.udiv, LOp.umulh, LOp.smulh:
+            return 1 << 0 | 1 << 2;     // RAX, RDX
+        case LOp.lslv, LOp.lsrv, LOp.asrv, LOp.rorv:
+            return 1 << 1;              // RCX
+        default:
+            return 0;
+    }
+}
 
 @trusted
 private void addRange(Reg r, uint from, uint to)
@@ -12144,6 +12278,15 @@ private bool versionLoops()
                 foreach (j; 0 .. a.n)
                     if (a.cs[j] < 0)
                         return fails("store address");
+                // a load hoisted of what the loop stores is of the value before it, and
+                // what it points to is read before the checks of the copy taken
+                if (!i.c && !definedIn(i.b))
+                    foreach (ref ld; loads[])
+                    {
+                        const li = &ins[ld.at];
+                        if (ld.hoisted && li.a == i.b && li.imm < i.imm + i.sz && i.imm < li.imm + li.sz)
+                            return fails("store to a load hoisted");
+                    }
                 stores.push(VStore(cast(uint)n, a, i.imm, i.imm + i.sz));
             }
 
@@ -12739,47 +12882,45 @@ private bool constOf(Reg r, out long k)
 
 /******************************* Loop vectorization ******************************/
 
-/* The 128 bit NEON instructions the loop vectorizer makes, with their registers 0
+/* The vector operations the loop vectorizer makes, most of them on 4 lanes of 32 bits,
+ * which t() makes of the lanes the loop has
  */
-private enum Neon : uint
+private enum VI : uint
 {
-    add4s = 0x4EA08400, sub4s = 0x6EA08400, mul4s = 0x4EA09C00,
-    and16b = 0x4E201C00, orr16b = 0x4EA01C00, eor16b = 0x6E201C00, not16b = 0x6E205800,
-    neg4s = 0x6EA0B800,
-    smax4s = 0x4EA06400, smin4s = 0x4EA06C00, umax4s = 0x6EA06400, umin4s = 0x6EA06C00,
-    cmeq4s = 0x6EA08C00, cmgt4s = 0x4EA03400, cmge4s = 0x4EA03C00, cmhi4s = 0x6EA03400, cmhs4s = 0x6EA03C00,
-    cmtst4s = 0x4EA08C00,
-    shl4s = 0x4F205400,                         // | shift << 16
-    ushr4s = 0x6F000400, sshr4s = 0x4F000400,   // | (64 - shift) << 16
-    ushl4s = 0x6EA04400, sshl4s = 0x4EA04400,
-    fadd4s = 0x4E20D400, fsub4s = 0x4EA0D400, fmul4s = 0x6E20DC00, fdiv4s = 0x6E20FC00,
-    fneg4s = 0x6EA0F800, fabs4s = 0x4EA0F800, fsqrt4s = 0x6EA1F800,
-    fcmeq4s = 0x4E20E400, fcmge4s = 0x6E20E400, fcmgt4s = 0x6EA0E400,
-    scvtf4s = 0x4E21D800, ucvtf4s = 0x6E21D800, fcvtzs4s = 0x4EA1B800, fcvtzu4s = 0x6EA1B800,
-    fcvtms4s = 0x4E21B800,
-    uxtl8h = 0x2F08A400, uxtl4s = 0x2F10A400, sxtl8h = 0x0F08A400, sxtl4s = 0x0F10A400,
-    xtn4h = 0x0E612800, xtn8b = 0x0E212800,
-    dup4sLane0 = 0x4E040400, zip1_4s = 0x4E803800, zip1_2d = 0x4EC03800, movi0 = 0x6F00E400,
-    addv = 0x4EB1B800, smaxv = 0x4EB0A800, sminv = 0x4EB1A800, umaxv = 0x6EB0A800, uminv = 0x6EB1A800,
+    add4s = vins(VOp.add, 2), sub4s = vins(VOp.sub, 2), mul4s = vins(VOp.mul, 2),
+    and16b = vins(VOp.and_, 0), orr16b = vins(VOp.orr, 0), eor16b = vins(VOp.eor, 0), not16b = vins(VOp.not, 0),
+    neg4s = vins(VOp.neg, 2),
+    smax4s = vins(VOp.smax, 2), smin4s = vins(VOp.smin, 2), umax4s = vins(VOp.umax, 2), umin4s = vins(VOp.umin, 2),
+    cmeq4s = vins(VOp.cmeq, 2), cmgt4s = vins(VOp.cmgt, 2), cmge4s = vins(VOp.cmge, 2), cmhi4s = vins(VOp.cmhi, 2),
+    cmhs4s = vins(VOp.cmhs, 2), cmtst4s = vins(VOp.cmtst, 2),
+    ushl4s = vins(VOp.ushl, 2), sshl4s = vins(VOp.sshl, 2),
+    fadd4s = vins(VOp.fadd, 2), fsub4s = vins(VOp.fsub, 2), fmul4s = vins(VOp.fmul, 2), fdiv4s = vins(VOp.fdiv, 2),
+    fneg4s = vins(VOp.fneg, 2), fabs4s = vins(VOp.fabs, 2), fsqrt4s = vins(VOp.fsqrt, 2),
+    fcmeq4s = vins(VOp.fcmeq, 2), fcmge4s = vins(VOp.fcmge, 2), fcmgt4s = vins(VOp.fcmgt, 2),
+    scvtf4s = vins(VOp.scvtf, 2), ucvtf4s = vins(VOp.ucvtf, 2), fcvtzs4s = vins(VOp.fcvtzs, 2), fcvtzu4s = vins(VOp.fcvtzu, 2),
+    fcvtms4s = vins(VOp.fcvtms, 2),
+    uxtl8h = vins(VOp.uxtl, 1), uxtl4s = vins(VOp.uxtl, 2), sxtl8h = vins(VOp.sxtl, 1), sxtl4s = vins(VOp.sxtl, 2),
+    xtn4h = vins(VOp.xtn, 1), xtn8b = vins(VOp.xtn, 0),
+    dup4sLane0 = vins(VOp.dupLane, 2), zip1_4s = vins(VOp.zip1, 2), zip1_2d = vins(VOp.zip1, 3), movi0 = vins(VOp.zero, 0),
+    addv = vins(VOp.addv, 2), smaxv = vins(VOp.smaxv, 2), sminv = vins(VOp.sminv, 2), umaxv = vins(VOp.umaxv, 2),
+    uminv = vins(VOp.uminv, 2),
     // vqg, from a general register
-    dup4sW = 0x4E040C00,        // DUP Vd.4S,Wn
-    dup8hW = 0x4E020C00, dup16bW = 0x4E010C00, dup8hLane0 = 0x4E020400, dup16bLane0 = 0x4E010400,
-    fmovSW = 0x1E270000,        // FMOV Sd,Wn: the other lanes zero
+    dup4sW = vins(VOp.dupGp, 2),
+    dup8hW = vins(VOp.dupGp, 1), dup16bW = vins(VOp.dupGp, 0), dup8hLane0 = vins(VOp.dupLane, 1), dup16bLane0 = vins(VOp.dupLane, 0),
+    fmovSW = vins(VOp.insGp0, 2),       // the other lanes zero
     // vgq, to a general register
-    fmovWS = 0x1E260000, fmovXD = 0x9E660000,
-    umovXD1 = 0x4E183C00,       // UMOV Xd,Vn.D[1]
+    fmovWS = vins(VOp.lane0Gp, 2), fmovXD = vins(VOp.lane0Gp, 3),
+    umovXD1 = vins(VOp.laneGp, 3, 1),   // lane 1 of 2 lanes of 64 bits
     // the 64 bit lane forms
-    dup2dX = 0x4E080C00,        // DUP Vd.2D,Xn
-    dup2dLane0 = 0x4E080400,
-    fmovDX = 0x9E670000,        // FMOV Dd,Xn: the other lane zero
-    shl2d = 0x4F405400,                         // | shift << 16
-    ushr2d = 0x6F000400, sshr2d = 0x4F000400,   // | (128 - shift) << 16
-    addp2d = 0x5EF1B800,        // ADDP Dd,Vn.2D
+    dup2dX = vins(VOp.dupGp, 3),
+    dup2dLane0 = vins(VOp.dupLane, 3),
+    fmovDX = vins(VOp.insGp0, 3),       // the other lane zero
+    addp2d = vins(VOp.addp, 3),
     // between 4 lanes of 32 bits and two vectors of 2 lanes of 64 bits
-    sxtl2d = 0x0F20A400, sxtl2_2d = 0x4F20A400, uxtl2d = 0x2F20A400, uxtl2_2d = 0x6F20A400,
-    uzp1_4s = 0x4E801800,       // the low 32 bits of the 64 bit lanes of Vn, then of Vm
-    // the lanes of the low halves of Vn and Vm in turn: bytes, of 8 bytes, halves, words, and of the high halves
-    zip1_8b = 0x0E003800, zip1_8h = 0x4E403800, zip2_4s = 0x4E807800,
+    sxtl2d = vins(VOp.sxtl, 3), sxtl2_2d = vins(VOp.sxtl2, 3), uxtl2d = vins(VOp.uxtl, 3), uxtl2_2d = vins(VOp.uxtl2, 3),
+    uzp1_4s = vins(VOp.uzp1, 2),        // the low 32 bits of the 64 bit lanes of a, then of b
+    // the lanes of the low halves of a and b in turn: bytes, of 8 bytes, halves, words, and of the high halves
+    zip1_8b = vins(VOp.zip1, 0, 0, true), zip1_8h = vins(VOp.zip1, 1), zip2_4s = vins(VOp.zip2, 2),
 }
 
 /* The form on 2 lanes of 64 bits of the instruction on 4 lanes of 32 bits templ,
@@ -12789,20 +12930,20 @@ private uint lanes64(uint templ)
 {
     switch (templ)
     {
-        case Neon.and16b, Neon.orr16b, Neon.eor16b, Neon.not16b, Neon.movi0, Neon.zip1_2d:
+        case VI.and16b, VI.orr16b, VI.eor16b, VI.not16b, VI.movi0, VI.zip1_2d:
             return templ;
-        case Neon.dup4sW:
-            return Neon.dup2dX;
-        case Neon.dup4sLane0:
-            return Neon.dup2dLane0;
-        case Neon.fmovSW:
-            return Neon.fmovDX;
-        case Neon.add4s, Neon.sub4s, Neon.neg4s, Neon.ushl4s, Neon.sshl4s:
-        case Neon.cmeq4s, Neon.cmgt4s, Neon.cmge4s, Neon.cmhi4s, Neon.cmhs4s, Neon.cmtst4s:
-        case Neon.fadd4s, Neon.fsub4s, Neon.fmul4s, Neon.fdiv4s, Neon.fneg4s, Neon.fabs4s, Neon.fsqrt4s:
-        case Neon.fcmeq4s, Neon.fcmge4s, Neon.fcmgt4s:
-        case Neon.scvtf4s, Neon.ucvtf4s, Neon.fcvtzs4s, Neon.fcvtzu4s, Neon.fcvtms4s:
-            return templ | 0x0040_0000;     // the size 3, or for floats sz 1
+        case VI.dup4sW:
+            return VI.dup2dX;
+        case VI.dup4sLane0:
+            return VI.dup2dLane0;
+        case VI.fmovSW:
+            return VI.fmovDX;
+        case VI.add4s, VI.sub4s, VI.neg4s, VI.ushl4s, VI.sshl4s:
+        case VI.cmeq4s, VI.cmgt4s, VI.cmge4s, VI.cmhi4s, VI.cmhs4s, VI.cmtst4s:
+        case VI.fadd4s, VI.fsub4s, VI.fmul4s, VI.fdiv4s, VI.fneg4s, VI.fabs4s, VI.fsqrt4s:
+        case VI.fcmeq4s, VI.fcmge4s, VI.fcmgt4s:
+        case VI.scvtf4s, VI.ucvtf4s, VI.fcvtzs4s, VI.fcvtzu4s, VI.fcvtms4s:
+            return withLg(templ, 3);
         default:
             return 0;
     }
@@ -12815,16 +12956,16 @@ private uint narrowLanes(uint templ, uint nb)
 {
     switch (templ)
     {
-        case Neon.and16b, Neon.orr16b, Neon.eor16b, Neon.not16b, Neon.movi0:
+        case VI.and16b, VI.orr16b, VI.eor16b, VI.not16b, VI.movi0:
             return templ;
-        case Neon.dup4sW:
-            return nb == 1 ? Neon.dup16bW : Neon.dup8hW;
-        case Neon.dup4sLane0:
-            return nb == 1 ? Neon.dup16bLane0 : Neon.dup8hLane0;
-        case Neon.add4s, Neon.sub4s, Neon.mul4s, Neon.neg4s:
-        case Neon.smax4s, Neon.smin4s, Neon.umax4s, Neon.umin4s:
-        case Neon.cmeq4s, Neon.cmgt4s, Neon.cmge4s, Neon.cmhi4s, Neon.cmhs4s:
-            return templ & ~0x00C0_0000 | (nb == 2 ? 0x0040_0000 : 0);     // the size 1 or 0
+        case VI.dup4sW:
+            return nb == 1 ? VI.dup16bW : VI.dup8hW;
+        case VI.dup4sLane0:
+            return nb == 1 ? VI.dup16bLane0 : VI.dup8hLane0;
+        case VI.add4s, VI.sub4s, VI.mul4s, VI.neg4s:
+        case VI.smax4s, VI.smin4s, VI.umax4s, VI.umin4s:
+        case VI.cmeq4s, VI.cmgt4s, VI.cmge4s, VI.cmhi4s, VI.cmhs4s:
+            return withLg(templ, nb == 2 ? 1 : 0);
         default:
             return 0;
     }
@@ -12901,7 +13042,7 @@ private struct LvCarry
     ubyte w;            // induction: its size
     int phi = -1;       // reduction: its value at the start of an iteration
     Reg acc;            // reduction: the vector of its lanes
-    uint red;           // reduction: the NEON reduction, or for AND, ORR and EOR the LOp
+    uint red;           // reduction: the vector operation across the lanes, or for AND, ORR and EOR the LOp
     bool zeroLanes;     // reduction: lanes 1 .. 3 start at zero, not as lane 0
     int of = -1;        // reduction: the index in carry of the minimum or maximum this is the first index of
     bool signedIndex;   // reduction of an index: the index is signed
@@ -13008,12 +13149,8 @@ private struct LoopVec
     }
 
     // SHL, USHR and SSHR by an immediate on the lanes there are
-    uint shlBy(uint n) const { return d64 ? Neon.shl2d | n << 16 : Neon.shl4s | n << 16; }
-    uint shrBy(bool signed, uint n) const
-    {
-        return d64 ? (signed ? Neon.sshr2d : Neon.ushr2d) | (128 - n) << 16
-                   : (signed ? Neon.sshr4s : Neon.ushr4s) | (64 - n) << 16;
-    }
+    uint shlBy(uint n) const { return vins(VOp.shl, d64 ? 3 : 2, n); }
+    uint shrBy(bool signed, uint n) const { return vins(signed ? VOp.sshr : VOp.ushr, d64 ? 3 : 2, n); }
 
     bool no(const(char)* reason)
     {
@@ -13327,7 +13464,7 @@ private struct LoopVec
             {
                 // only its 64 bit lanes are made: their low 32 bits
                 Reg r = newVreg(RC.fp, 16);
-                emitTo(body, LOp.vq, 16, r, x.wlo, x.whi, Neon.uzp1_4s);
+                emitTo(body, LOp.vq, 16, r, x.wlo, x.whi, VI.uzp1_4s);
                 vals[v].body = r;
                 return r;
             }
@@ -13344,18 +13481,18 @@ private struct LoopVec
             {
                 r = newVreg(RC.fp, 16);
                 if (rcOf(x.pre) == RC.gp)
-                    emitTo(pre, LOp.vqg, 16, r, x.pre, noReg, t(Neon.dup4sW));
+                    emitTo(pre, LOp.vqg, 16, r, x.pre, noReg, t(VI.dup4sW));
                 else
-                    emitTo(pre, LOp.vq, 16, r, x.pre, noReg, t(Neon.dup4sLane0));
+                    emitTo(pre, LOp.vq, 16, r, x.pre, noReg, t(VI.dup4sLane0));
             }
         }
         else
         {
             // lane 0 and c more in each lane after
             Reg d = newVreg(RC.fp, 16);
-            emitTo(body, LOp.vqg, 16, d, x.body, noReg, t(Neon.dup4sW));
+            emitTo(body, LOp.vqg, 16, d, x.body, noReg, t(VI.dup4sW));
             r = newVreg(RC.fp, 16);
-            emitTo(body, LOp.vq, 16, r, d, iota(x.c), t(Neon.add4s));
+            emitTo(body, LOp.vq, 16, r, d, iota(x.c), t(VI.add4s));
         }
         vals[v].vec = r;
         return r;
@@ -13370,12 +13507,12 @@ private struct LoopVec
                 return splat[n];
         Reg r = newVreg(RC.fp, 16);
         if (c == 0)
-            emitTo(pre, LOp.vq, 16, r, noReg, noReg, Neon.movi0);
+            emitTo(pre, LOp.vq, 16, r, noReg, noReg, VI.movi0);
         else
         {
             Reg g = newVreg(RC.gp, d64 ? 8 : 4);
             emitTo(pre, LOp.movi, d64 ? 8 : 4, g, noReg, noReg, c);
-            emitTo(pre, LOp.vqg, 16, r, g, noReg, t(Neon.dup4sW));
+            emitTo(pre, LOp.vqg, 16, r, g, noReg, t(VI.dup4sW));
         }
         splat.push(r);
         splatOf.push(c);
@@ -13394,10 +13531,10 @@ private struct LoopVec
         {
             // 0 and c
             Reg z = newVreg(RC.fp, 16), one = newVreg(RC.fp, 16), g = newVreg(RC.gp, 8), v = newVreg(RC.fp, 16);
-            emitTo(pre, LOp.vq, 16, z, noReg, noReg, Neon.movi0);
+            emitTo(pre, LOp.vq, 16, z, noReg, noReg, VI.movi0);
             emitTo(pre, LOp.movi, 8, g, noReg, noReg, c);
-            emitTo(pre, LOp.vqg, 16, one, g, noReg, Neon.fmovDX);
-            emitTo(pre, LOp.vq, 16, v, z, one, Neon.zip1_2d);
+            emitTo(pre, LOp.vqg, 16, one, g, noReg, VI.fmovDX);
+            emitTo(pre, LOp.vq, 16, v, z, one, VI.zip1_2d);
             iotas.push(v);
             iotaOf.push(c);
             return v;
@@ -13407,18 +13544,18 @@ private struct LoopVec
         {
             l[k] = newVreg(RC.fp, 16);
             if (k == 0)
-                emitTo(pre, LOp.vq, 16, l[k], noReg, noReg, Neon.movi0);
+                emitTo(pre, LOp.vq, 16, l[k], noReg, noReg, VI.movi0);
             else
             {
                 Reg g = newVreg(RC.gp, 4);
                 emitTo(pre, LOp.movi, 4, g, noReg, noReg, cast(uint)(k * c));
-                emitTo(pre, LOp.vqg, 16, l[k], g, noReg, Neon.fmovSW);
+                emitTo(pre, LOp.vqg, 16, l[k], g, noReg, VI.fmovSW);
             }
         }
         Reg lo = newVreg(RC.fp, 16), hi = newVreg(RC.fp, 16), r = newVreg(RC.fp, 16);
-        emitTo(pre, LOp.vq, 16, lo, l[0], l[1], Neon.zip1_4s);
-        emitTo(pre, LOp.vq, 16, hi, l[2], l[3], Neon.zip1_4s);
-        emitTo(pre, LOp.vq, 16, r, lo, hi, Neon.zip1_2d);
+        emitTo(pre, LOp.vq, 16, lo, l[0], l[1], VI.zip1_4s);
+        emitTo(pre, LOp.vq, 16, hi, l[2], l[3], VI.zip1_4s);
+        emitTo(pre, LOp.vq, 16, r, lo, hi, VI.zip1_2d);
         iotas.push(r);
         iotaOf.push(c);
         return r;
@@ -13432,12 +13569,12 @@ private struct LoopVec
                 return splats64[n];
         Reg r = newVreg(RC.fp, 16);
         if (c == 0)
-            emitTo(pre, LOp.vq, 16, r, noReg, noReg, Neon.movi0);
+            emitTo(pre, LOp.vq, 16, r, noReg, noReg, VI.movi0);
         else
         {
             Reg g = newVreg(RC.gp, 8);
             emitTo(pre, LOp.movi, 8, g, noReg, noReg, c);
-            emitTo(pre, LOp.vqg, 16, r, g, noReg, Neon.dup2dX);
+            emitTo(pre, LOp.vqg, 16, r, g, noReg, VI.dup2dX);
         }
         splats64.push(r);
         splat64Of.push(c);
@@ -13458,8 +13595,8 @@ private struct LoopVec
     {
         lo = newVreg(RC.fp, 16);
         hi = newVreg(RC.fp, 16);
-        emitTo(body, LOp.vq, 16, lo, r, noReg, signed ? Neon.sxtl2d : Neon.uxtl2d);
-        emitTo(body, LOp.vq, 16, hi, r, noReg, signed ? Neon.sxtl2_2d : Neon.uxtl2_2d);
+        emitTo(body, LOp.vq, 16, lo, r, noReg, signed ? VI.sxtl2d : VI.uxtl2d);
+        emitTo(body, LOp.vq, 16, hi, r, noReg, signed ? VI.sxtl2_2d : VI.uxtl2_2d);
     }
 
     /* The 64 bit values of the 4 lanes of value v in the vector loop, as the vectors
@@ -13485,7 +13622,7 @@ private struct LoopVec
                     return no("wide value");
                 // a 32 bit register holds its value zero extended
                 lo = hi = newVreg(RC.fp, 16);
-                emitTo(pre, LOp.vqg, 16, lo, x.pre, noReg, Neon.dup2dX);
+                emitTo(pre, LOp.vqg, 16, lo, x.pre, noReg, VI.dup2dX);
             }
         }
         else if (x.kind == LvVal.Kind.aff)
@@ -13497,12 +13634,12 @@ private struct LoopVec
                 // lane 0 and c more in each lane after: + 0, c and + 2c, 3c
                 const long c = x.c;
                 Reg d = newVreg(RC.fp, 16);
-                emitTo(body, LOp.vqg, 16, d, x.body, noReg, Neon.dup2dX);
+                emitTo(body, LOp.vqg, 16, d, x.body, noReg, VI.dup2dX);
                 Reg s01 = newVreg(RC.fp, 16), s23 = newVreg(RC.fp, 16);
                 Reg z = splat64(0), c1 = splat64(c), c2 = splat64(2 * c), c3 = splat64(3 * c);
-                emitTo(pre, LOp.vq, 16, s01, z, c1, Neon.zip1_2d);
-                emitTo(pre, LOp.vq, 16, s23, c2, c3, Neon.zip1_2d);
-                pairOp(Neon.add4s, [d, d], [s01, s23], lo, hi);
+                emitTo(pre, LOp.vq, 16, s01, z, c1, VI.zip1_2d);
+                emitTo(pre, LOp.vq, 16, s23, c2, c3, VI.zip1_2d);
+                pairOp(VI.add4s, [d, d], [s01, s23], lo, hi);
             }
         }
         else
@@ -13556,8 +13693,7 @@ private struct LoopVec
                             if (x.cond > 2 || x.imm >= 64)
                                 return no("wide shifted operand");
                             const n = cast(uint)x.imm;
-                            const templ = x.cond == 0 ? Neon.shl2d | n << 16
-                                                      : (x.cond == 2 ? Neon.sshr2d : Neon.ushr2d) | (128 - n) << 16;
+                            const templ = vins(x.cond == 0 ? VOp.shl : x.cond == 2 ? VOp.sshr : VOp.ushr, 3, n);
                             if (n)
                                 foreach (h; 0 .. 2)
                                 {
@@ -13566,7 +13702,7 @@ private struct LoopVec
                                     b[h] = r;
                                 }
                         }
-                        static immutable uint[5] t = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                        static immutable uint[5] t = [VI.add4s, VI.sub4s, VI.and16b, VI.orr16b, VI.eor16b];
                         const k = x.op == LOp.add ? 0 : x.op == LOp.sub ? 1 : x.op == LOp.and_ ? 2 : x.op == LOp.orr ? 3 : 4;
                         pairOp(t[k], a, b, lo, hi);
                         break;
@@ -13575,7 +13711,7 @@ private struct LoopVec
                     {
                         if (!opA())
                             return false;
-                        static immutable uint[5] ti = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                        static immutable uint[5] ti = [VI.add4s, VI.sub4s, VI.and16b, VI.orr16b, VI.eor16b];
                         const k = x.op == LOp.addi ? 0 : x.op == LOp.subi ? 1 : x.op == LOp.andi ? 2 : x.op == LOp.orri ? 3 : 4;
                         Reg c = splat64(x.imm);
                         pairOp(ti[k], a, [c, c], lo, hi);
@@ -13593,8 +13729,7 @@ private struct LoopVec
                         else
                         {
                             const n = cast(uint)x.imm;
-                            const templ = x.op == LOp.lsli ? Neon.shl2d | n << 16
-                                                           : (x.op == LOp.asri ? Neon.sshr2d : Neon.ushr2d) | (128 - n) << 16;
+                            const templ = vins(x.op == LOp.lsli ? VOp.shl : x.op == LOp.asri ? VOp.sshr : VOp.ushr, 3, n);
                             lo = newVreg(RC.fp, 16);
                             hi = newVreg(RC.fp, 16);
                             emitTo(body, LOp.vq, 16, lo, a[0], noReg, templ);
@@ -13608,15 +13743,15 @@ private struct LoopVec
                         // by the amount modulo 64, to the right as a negative shift left
                         Reg m = splat64(63);
                         Reg n0, n1;
-                        pairOp(Neon.and16b, b, [m, m], n0, n1);
+                        pairOp(VI.and16b, b, [m, m], n0, n1);
                         Reg[2] n = [n0, n1];
                         if (x.op != LOp.lslv)
                         {
                             Reg z = splat64(0);
-                            pairOp(Neon.sub4s, [z, z], n, n0, n1);
+                            pairOp(VI.sub4s, [z, z], n, n0, n1);
                             n = [n0, n1];
                         }
-                        pairOp(x.op == LOp.asrv ? Neon.sshl4s : Neon.ushl4s, a, n, lo, hi);
+                        pairOp(x.op == LOp.asrv ? VI.sshl4s : VI.ushl4s, a, n, lo, hi);
                         break;
                     }
                     case LOp.neg, LOp.mvn:
@@ -13626,12 +13761,12 @@ private struct LoopVec
                         if (x.op == LOp.mvn)
                         {
                             Reg c = splat64(-1);
-                            pairOp(Neon.eor16b, a, [c, c], lo, hi);
+                            pairOp(VI.eor16b, a, [c, c], lo, hi);
                         }
                         else
                         {
                             Reg z = splat64(0);
-                            pairOp(Neon.sub4s, [z, z], a, lo, hi);
+                            pairOp(VI.sub4s, [z, z], a, lo, hi);
                         }
                         break;
                     }
@@ -13675,9 +13810,7 @@ private struct LoopVec
     Reg vop(uint templ, Reg a, Reg b = noReg)
     {
         Reg d = newVreg(RC.fp, 16);
-        const isShift = (templ & 0xFF80FC00) == (Neon.shl4s & 0xFF80FC00) ||
-                        (templ & 0xFF80FC00) == (Neon.ushr4s & 0xFF80FC00) ||
-                        (templ & 0xFF80FC00) == (Neon.sshr4s & 0xFF80FC00);
+        const isShift = shiftByImm(vopOf(templ));
         emitTo(body, LOp.vq, 16, d, a, b, isShift ? templ : t(templ));
         return d;
     }
@@ -13750,7 +13883,7 @@ private struct LoopVec
             pre.push(cs);
             emitTo(pre, LOp.neg, d64 ? 8 : 4, n, c1);
             m = newVreg(RC.fp, 16);
-            emitTo(pre, LOp.vqg, 16, m, n, noReg, t(Neon.dup4sW));
+            emitTo(pre, LOp.vqg, 16, m, n, noReg, t(VI.dup4sW));
         }
         else if (!lanesFit(x.a) || !lanesFit(x.b))
             return no("narrow affine");
@@ -13764,12 +13897,12 @@ private struct LoopVec
             Reg b = x.op == LOp.cmp ? lanesOf(x.b) : splatConst(x.imm);
             switch (bc)
             {
-                case COND.eq: m = vop(Neon.cmeq4s, a, b); break;
-                case COND.ne: m = vop(Neon.cmeq4s, a, b); inverted = true; break;
-                case COND.gt: m = vop(u ? Neon.cmhi4s : Neon.cmgt4s, a, b); break;
-                case COND.ge: m = vop(u ? Neon.cmhs4s : Neon.cmge4s, a, b); break;
-                case COND.lt: m = vop(u ? Neon.cmhi4s : Neon.cmgt4s, b, a); break;
-                case COND.le: m = vop(u ? Neon.cmhs4s : Neon.cmge4s, b, a); break;
+                case COND.eq: m = vop(VI.cmeq4s, a, b); break;
+                case COND.ne: m = vop(VI.cmeq4s, a, b); inverted = true; break;
+                case COND.gt: m = vop(u ? VI.cmhi4s : VI.cmgt4s, a, b); break;
+                case COND.ge: m = vop(u ? VI.cmhs4s : VI.cmge4s, a, b); break;
+                case COND.lt: m = vop(u ? VI.cmhi4s : VI.cmgt4s, b, a); break;
+                case COND.le: m = vop(u ? VI.cmhs4s : VI.cmge4s, b, a); break;
                 default: assert(0);
             }
         }
@@ -13782,7 +13915,7 @@ private struct LoopVec
                 if (!zero)
                 {
                     zero = newVreg(RC.fp, 16);
-                    emitTo(pre, LOp.vq, 16, zero, noReg, noReg, Neon.movi0);
+                    emitTo(pre, LOp.vq, 16, zero, noReg, noReg, VI.movi0);
                 }
                 b = zero;
             }
@@ -13793,11 +13926,11 @@ private struct LoopVec
                 return no("float condition");
             switch (bc)
             {
-                case COND.eq: m = vop(Neon.fcmeq4s, a, b); break;
-                case COND.mi: m = vop(Neon.fcmgt4s, b, a); break;
-                case COND.ls: m = vop(Neon.fcmge4s, b, a); break;
-                case COND.ge: m = vop(Neon.fcmge4s, a, b); break;
-                case COND.gt: m = vop(Neon.fcmgt4s, a, b); break;
+                case COND.eq: m = vop(VI.fcmeq4s, a, b); break;
+                case COND.mi: m = vop(VI.fcmgt4s, b, a); break;
+                case COND.ls: m = vop(VI.fcmge4s, b, a); break;
+                case COND.ge: m = vop(VI.fcmge4s, a, b); break;
+                case COND.gt: m = vop(VI.fcmgt4s, a, b); break;
                 default: assert(0);
             }
         }
@@ -13811,22 +13944,22 @@ private struct LoopVec
             {
                 if (cnd != COND.eq && cnd != COND.ne)
                     return no("test condition");
-                m = vop(Neon.cmtst4s, a, b);
+                m = vop(VI.cmtst4s, a, b);
                 inverted = cnd == COND.eq;
             }
             else
                 switch (cnd)
                 {
-                    case COND.eq: m = vop(Neon.cmeq4s, a, b); break;
-                    case COND.ne: m = vop(Neon.cmeq4s, a, b); inverted = true; break;
-                    case COND.ge: m = vop(Neon.cmge4s, a, b); break;
-                    case COND.lt: m = vop(Neon.cmgt4s, b, a); break;
-                    case COND.gt: m = vop(Neon.cmgt4s, a, b); break;
-                    case COND.le: m = vop(Neon.cmge4s, b, a); break;
-                    case COND.cs: m = vop(Neon.cmhs4s, a, b); break;
-                    case COND.cc: m = vop(Neon.cmhi4s, b, a); break;
-                    case COND.hi: m = vop(Neon.cmhi4s, a, b); break;
-                    case COND.ls: m = vop(Neon.cmhs4s, b, a); break;
+                    case COND.eq: m = vop(VI.cmeq4s, a, b); break;
+                    case COND.ne: m = vop(VI.cmeq4s, a, b); inverted = true; break;
+                    case COND.ge: m = vop(VI.cmge4s, a, b); break;
+                    case COND.lt: m = vop(VI.cmgt4s, b, a); break;
+                    case COND.gt: m = vop(VI.cmgt4s, a, b); break;
+                    case COND.le: m = vop(VI.cmge4s, b, a); break;
+                    case COND.cs: m = vop(VI.cmhs4s, a, b); break;
+                    case COND.cc: m = vop(VI.cmhi4s, b, a); break;
+                    case COND.hi: m = vop(VI.cmhi4s, a, b); break;
+                    case COND.ls: m = vop(VI.cmhs4s, b, a); break;
                     default:
                         return no("condition");
                 }
@@ -14161,9 +14294,9 @@ private struct LoopVec
                 body.push(l);
                 const signed = (i.flags & F.signed) != 0;
                 if (i.sz == 1 && !nb)
-                    r = vop(signed ? Neon.sxtl8h : Neon.uxtl8h, r);
+                    r = vop(signed ? VI.sxtl8h : VI.uxtl8h, r);
                 if (i.sz <= 2 && !nb)
-                    r = vop(signed ? Neon.sxtl4s : Neon.uxtl4s, r);
+                    r = vop(signed ? VI.sxtl4s : VI.uxtl4s, r);
                 const n = lanesVal(r, LOp.ld, i.sz, -1, -1);
                 vals[n].iflags = i.flags;
                 if (nb)
@@ -14199,9 +14332,9 @@ private struct LoopVec
                         return no("narrow affine");
                     Reg r = lanesOf(v);
                     if (i.sz <= 2)
-                        r = vop(Neon.xtn4h, r);
+                        r = vop(VI.xtn4h, r);
                     if (i.sz == 1)
-                        r = vop(Neon.xtn8b, r);
+                        r = vop(VI.xtn8b, r);
                     if (!pendSt)
                     {
                         pendSt = true;
@@ -14249,11 +14382,11 @@ private struct LoopVec
                     }
                     if (i.sz == 4)
                     {
-                        storeAt(vop(Neon.zip1_4s, lo, hi), off, 16);
-                        storeAt(vop(Neon.zip2_4s, lo, hi), off + 16, 16);
+                        storeAt(vop(VI.zip1_4s, lo, hi), off, 16);
+                        storeAt(vop(VI.zip2_4s, lo, hi), off + 16, 16);
                     }
                     else
-                        storeAt(vop(i.sz == 1 ? Neon.zip1_8b : Neon.zip1_8h, lo, hi), off, vsz);
+                        storeAt(vop(i.sz == 1 ? VI.zip1_8b : VI.zip1_8h, lo, hi), off, vsz);
                     return true;
                 }
                 if (pendSt)
@@ -14271,9 +14404,9 @@ private struct LoopVec
                     return no("narrow affine");
                 Reg r = lanesOf(v);
                 if (i.sz <= 2 && !nb)
-                    r = vop(Neon.xtn4h, r);
+                    r = vop(VI.xtn4h, r);
                 if (i.sz == 1 && !nb)
-                    r = vop(Neon.xtn8b, r);
+                    r = vop(VI.xtn8b, r);
                 long off;
                 const vsz = i.sz * lanes;
                 Reg at = bx ? ba : reach(ba, i.imm, vsz, off);
@@ -14505,7 +14638,7 @@ private struct LoopVec
                     if (i.imm)
                         b = vop(i.cond == 0 ? shlBy(cast(uint)i.imm) : shrBy(i.cond != 1, cast(uint)i.imm), b);
                 }
-                static immutable uint[5] t = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                static immutable uint[5] t = [VI.add4s, VI.sub4s, VI.and16b, VI.orr16b, VI.eor16b];
                 const k = i.op == LOp.add ? 0 : i.op == LOp.sub ? 1 : i.op == LOp.and_ ? 2 : i.op == LOp.orr ? 3 : 4;
                 r = vop(t[k], A(), b);
                 break;
@@ -14513,19 +14646,19 @@ private struct LoopVec
             case LOp.mul:
                 if (d64)
                     return no("64 bit multiply");
-                r = vop(Neon.mul4s, A(), B());
+                r = vop(VI.mul4s, A(), B());
                 break;
             case LOp.madd, LOp.msub:
             {
                 if (d64)
                     return no("64 bit multiply");
-                Reg p = vop(Neon.mul4s, A(), B());
-                r = vop(i.op == LOp.madd ? Neon.add4s : Neon.sub4s, lanesOf(vc), p);
+                Reg p = vop(VI.mul4s, A(), B());
+                r = vop(i.op == LOp.madd ? VI.add4s : VI.sub4s, lanesOf(vc), p);
                 break;
             }
             case LOp.addi, LOp.subi, LOp.andi, LOp.orri, LOp.eori:
             {
-                static immutable uint[5] ti = [Neon.add4s, Neon.sub4s, Neon.and16b, Neon.orr16b, Neon.eor16b];
+                static immutable uint[5] ti = [VI.add4s, VI.sub4s, VI.and16b, VI.orr16b, VI.eor16b];
                 const k = i.op == LOp.addi ? 0 : i.op == LOp.subi ? 1 : i.op == LOp.andi ? 2 : i.op == LOp.orri ? 3 : 4;
                 r = vop(ti[k], A(), splatConst(i.imm));
                 break;
@@ -14545,17 +14678,17 @@ private struct LoopVec
                 if (wide)
                     return pairOnly(i, va, vb);
                 // by the amount modulo 32, to the right as a negative shift left
-                Reg n = vop(Neon.and16b, B(), splatConst(bits - 1));
+                Reg n = vop(VI.and16b, B(), splatConst(bits - 1));
                 if (i.op != LOp.lslv)
-                    n = vop(Neon.neg4s, n);
-                r = vop(i.op == LOp.asrv ? Neon.sshl4s : Neon.ushl4s, A(), n);
+                    n = vop(VI.neg4s, n);
+                r = vop(i.op == LOp.asrv ? VI.sshl4s : VI.ushl4s, A(), n);
                 break;
             }
             case LOp.neg:
-                r = vop(Neon.neg4s, A());
+                r = vop(VI.neg4s, A());
                 break;
             case LOp.mvn:
-                r = vop(Neon.not16b, A());
+                r = vop(VI.not16b, A());
                 break;
             case LOp.sext, LOp.zext:
                 if (i.imm >= bits)
@@ -14616,26 +14749,26 @@ private struct LoopVec
                 if (!mask(curFlags, i.cond, m, inv))
                     return false;
                 if (inv)
-                    m = vop(Neon.not16b, m);
+                    m = vop(VI.not16b, m);
                 r = vop(shrBy(false, bits - 1), m);
                 break;
             }
-            case LOp.fadd: r = vop(Neon.fadd4s, A(), B()); break;
-            case LOp.fsub: r = vop(Neon.fsub4s, A(), B()); break;
-            case LOp.fmul: r = vop(Neon.fmul4s, A(), B()); break;
-            case LOp.fdiv: r = vop(Neon.fdiv4s, A(), B()); break;
-            case LOp.fneg: r = vop(Neon.fneg4s, A()); break;
-            case LOp.fabs: r = vop(Neon.fabs4s, A()); break;
-            case LOp.fsqrt: r = vop(Neon.fsqrt4s, A()); break;
+            case LOp.fadd: r = vop(VI.fadd4s, A(), B()); break;
+            case LOp.fsub: r = vop(VI.fsub4s, A(), B()); break;
+            case LOp.fmul: r = vop(VI.fmul4s, A(), B()); break;
+            case LOp.fdiv: r = vop(VI.fdiv4s, A(), B()); break;
+            case LOp.fneg: r = vop(VI.fneg4s, A()); break;
+            case LOp.fabs: r = vop(VI.fabs4s, A()); break;
+            case LOp.fsqrt: r = vop(VI.fsqrt4s, A()); break;
             case LOp.scvtf, LOp.ucvtf:
                 if (i.imm != (d64 ? 8 : 4))
                     return no("conversion size");
-                r = vop(i.op == LOp.scvtf ? Neon.scvtf4s : Neon.ucvtf4s, A());
+                r = vop(i.op == LOp.scvtf ? VI.scvtf4s : VI.ucvtf4s, A());
                 break;
             case LOp.fcvtzs, LOp.fcvtzu, LOp.fcvtms:
                 if (i.sz != (d64 ? 8 : 4) || i.imm != (d64 ? 8 : 4))
                     return no("conversion size");
-                r = vop(i.op == LOp.fcvtzs ? Neon.fcvtzs4s : i.op == LOp.fcvtzu ? Neon.fcvtzu4s : Neon.fcvtms4s, A());
+                r = vop(i.op == LOp.fcvtzs ? VI.fcvtzs4s : i.op == LOp.fcvtzu ? VI.fcvtzu4s : VI.fcvtms4s, A());
                 break;
             default:
                 return no("lane operation");
@@ -14728,7 +14861,7 @@ private struct LoopVec
                 default: return false;
             }
         }
-        Neon op(bool max) { return u ? (max ? Neon.umax4s : Neon.umin4s) : (max ? Neon.smax4s : Neon.smin4s); }
+        VI op(bool max) { return u ? (max ? VI.umax4s : VI.umin4s) : (max ? VI.smax4s : VI.smin4s); }
         if (aFirst || bFirst)
         {
             bool max = bc == COND.gt || bc == COND.ge;
@@ -15254,7 +15387,7 @@ private bool vectorizeLoops()
                         if (x.op == LOp.and_ || x.op == LOp.orr || x.op == LOp.eor)
                             c.red = x.op;
                         else
-                            c.red = lv.d64 || wideRed ? Neon.addp2d : Neon.addv;
+                            c.red = lv.d64 || wideRed ? VI.addp2d : VI.addv;
                         c.zeroLanes = x.op != LOp.and_ && x.op != LOp.orr;
                         if (wideRed)
                         {
@@ -15310,7 +15443,7 @@ private bool vectorizeLoops()
                             return fails("reduction index");
                         if (x.oa != P)
                             max = !max;     // keeps Y when P cond Y
-                        c.red = signed ? (max ? Neon.smaxv : Neon.sminv) : (max ? Neon.umaxv : Neon.uminv);
+                        c.red = signed ? (max ? VI.smaxv : VI.sminv) : (max ? VI.umaxv : VI.uminv);
                         break;
                     }
                     default:
@@ -15525,14 +15658,14 @@ private bool vectorizeLoops()
                     continue;
                 if (c.acc2)
                 {
-                    LoopVec.emitTo(code, LOp.vqg, 16, c.acc, c.r, noReg, c.zeroLanes ? Neon.fmovDX : Neon.dup2dX);
+                    LoopVec.emitTo(code, LOp.vqg, 16, c.acc, c.r, noReg, c.zeroLanes ? VI.fmovDX : VI.dup2dX);
                     if (c.zeroLanes)
-                        LoopVec.emitTo(code, LOp.vq, 16, c.acc2, noReg, noReg, Neon.movi0);
+                        LoopVec.emitTo(code, LOp.vq, 16, c.acc2, noReg, noReg, VI.movi0);
                     else
-                        LoopVec.emitTo(code, LOp.vqg, 16, c.acc2, c.r, noReg, Neon.dup2dX);
+                        LoopVec.emitTo(code, LOp.vqg, 16, c.acc2, c.r, noReg, VI.dup2dX);
                 }
                 else
-                    LoopVec.emitTo(code, LOp.vqg, 16, c.acc, c.r, noReg, lv.t(c.zeroLanes ? Neon.fmovSW : Neon.dup4sW));
+                    LoopVec.emitTo(code, LOp.vqg, 16, c.acc, c.r, noReg, lv.t(c.zeroLanes ? VI.fmovSW : VI.dup4sW));
             }
             Reg c4 = newVreg(RC.gp, w), vend = newVreg(RC.gp, w);
             if (known >= 0)
@@ -15577,16 +15710,16 @@ private bool vectorizeLoops()
                 {
                     // the two vectors of 2 lanes as one
                     acc = newVreg(RC.fp, 16);
-                    const uint op = c.red == LOp.and_ ? Neon.and16b : c.red == LOp.orr ? Neon.orr16b :
-                                    c.red == LOp.eor ? Neon.eor16b : lanes64(Neon.add4s);
+                    const uint op = c.red == LOp.and_ ? VI.and16b : c.red == LOp.orr ? VI.orr16b :
+                                    c.red == LOp.eor ? VI.eor16b : lanes64(VI.add4s);
                     LoopVec.emitTo(code, LOp.vq, 16, acc, c.acc, c.acc2, op);
                 }
                 const d64 = lv.d64 || c.acc2;
                 if (c.red == LOp.and_ || c.red == LOp.orr || c.red == LOp.eor)
                 {
                     Reg x = newVreg(RC.gp, 8), y = newVreg(RC.gp, 8), z = newVreg(RC.gp, 8), t = newVreg(RC.gp, 8);
-                    LoopVec.emitTo(code, LOp.vgq, 8, x, acc, noReg, Neon.fmovXD);
-                    LoopVec.emitTo(code, LOp.vgq, 8, y, acc, noReg, Neon.umovXD1);
+                    LoopVec.emitTo(code, LOp.vgq, 8, x, acc, noReg, VI.fmovXD);
+                    LoopVec.emitTo(code, LOp.vgq, 8, y, acc, noReg, VI.umovXD1);
                     if (d64)
                         LoopVec.emitTo(code, cast(LOp)c.red, 8, c.r, x, y);
                     else
@@ -15601,9 +15734,9 @@ private bool vectorizeLoops()
                     Reg s = newVreg(RC.fp, 16);
                     LoopVec.emitTo(code, LOp.vq, 16, s, acc, noReg, c.red);
                     if (d64)
-                        LoopVec.emitTo(code, LOp.vgq, 8, c.r, s, noReg, Neon.fmovXD);
+                        LoopVec.emitTo(code, LOp.vgq, 8, c.r, s, noReg, VI.fmovXD);
                     else
-                        LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, Neon.fmovWS);
+                        LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, VI.fmovWS);
                 }
             }
             foreach (ref c; lv.carry[])
@@ -15614,10 +15747,10 @@ private bool vectorizeLoops()
                 const m = &lv.carry[c.of];
                 Reg mv = newVreg(RC.fp, 16), eq = newVreg(RC.fp, 16), g = newVreg(RC.gp, 4), big = newVreg(RC.fp, 16);
                 Reg sel = newVreg(RC.fp, 16), s = newVreg(RC.fp, 16);
-                LoopVec.emitTo(code, LOp.vqg, 16, mv, m.r, noReg, Neon.dup4sW);
-                LoopVec.emitTo(code, LOp.vq, 16, eq, m.acc, mv, Neon.cmeq4s);
+                LoopVec.emitTo(code, LOp.vqg, 16, mv, m.r, noReg, VI.dup4sW);
+                LoopVec.emitTo(code, LOp.vq, 16, eq, m.acc, mv, VI.cmeq4s);
                 LoopVec.emitTo(code, LOp.movi, 4, g, noReg, noReg, c.signedIndex ? int.max : uint.max);
-                LoopVec.emitTo(code, LOp.vqg, 16, big, g, noReg, Neon.dup4sW);
+                LoopVec.emitTo(code, LOp.vqg, 16, big, g, noReg, VI.dup4sW);
                 LIns b;
                 b.op = LOp.vbsl;
                 b.sz = 16;
@@ -15626,8 +15759,8 @@ private bool vectorizeLoops()
                 b.b = c.acc;
                 b.c = big;
                 code.push(b);
-                LoopVec.emitTo(code, LOp.vq, 16, s, sel, noReg, c.signedIndex ? Neon.sminv : Neon.uminv);
-                LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, Neon.fmovWS);
+                LoopVec.emitTo(code, LOp.vq, 16, s, sel, noReg, c.signedIndex ? VI.sminv : VI.uminv);
+                LoopVec.emitTo(code, LOp.vgq, 4, c.r, s, noReg, VI.fmovWS);
             }
             if (known >= 0 && known % L == 0)
                 branch(code, COND.al, exitTarget, exitToLabel);      // no iterations left
@@ -15636,6 +15769,13 @@ private bool vectorizeLoops()
                 LoopVec.emitTo(code, LOp.cmp, w, noReg, lv.iv, nreg);
                 branch(code, notCond, exitTarget, exitToLabel);
             }
+
+            // what the target does not do with a few instructions
+            if (isX86)
+                foreach (ref i; code[])
+                    if ((i.op == LOp.vq || i.op == LOp.vqg || i.op == LOp.vgq) && !sse2Has(cast(uint)i.imm) ||
+                        i.op >= LOp.vfadd && i.op <= LOp.vzip2)
+                        return fails("x86 vector operation");
 
             // commit
             foreach (ref i; code[])
@@ -16176,22 +16316,6 @@ private void vectorizeRegion(ref Slp s, uint rs, uint re)
  * between changes them. The CSET and what follows it are then left to removeDead()
  */
 /******************************* Reduction chains ******************************/
-
-/* The NEON instruction across the lanes of a vector, of lanes of 1 << size bytes,
- * a whole 16 byte register if q: opc 0x0A max, 0x1A min, 0x1B add, 0x03 add long
- */
-private uint acrossLanes(uint opc, bool unsigned, uint size, bool q)
-{
-    return 0x0E300800 | q << 30 | unsigned << 29 | size << 22 | opc << 12;
-}
-
-/* The NEON instruction on the lanes of two vectors, of lanes of 1 << size bytes:
- * opc 0x64 max, 0x6C min, 0x84 add
- */
-private uint laneByLane(uint opc, bool unsigned, uint size)
-{
-    return 0x4E200000 | unsigned << 29 | size << 22 | opc << 8;
-}
 
 /* Chains of additions, bitwise operations, minimums or maximums in straight line code,
  * each of the one before and of one more value, of 4 or more values loaded one after
@@ -16759,12 +16883,12 @@ private bool vectorizeReductionChains()
                 uint templ;
                 final switch (kind)
                 {
-                    case K.add: templ = laneByLane(0x84, false, size); break;
-                    case K.and_: templ = Neon.and16b; break;
-                    case K.orr: templ = Neon.orr16b; break;
-                    case K.eor: templ = Neon.eor16b; break;
-                    case K.smin, K.umin: templ = laneByLane(0x6C, uns, size); break;
-                    case K.smax, K.umax: templ = laneByLane(0x64, uns, size); break;
+                    case K.add: templ = vins(VOp.add, size); break;
+                    case K.and_: templ = VI.and16b; break;
+                    case K.orr: templ = VI.orr16b; break;
+                    case K.eor: templ = VI.eor16b; break;
+                    case K.smin, K.umin: templ = vins(uns ? VOp.umin : VOp.smin, size); break;
+                    case K.smax, K.umax: templ = vins(uns ? VOp.umax : VOp.smax, size); break;
                 }
                 LoopVec.emitTo(code, LOp.vq, 16, d, acc, vec[q], templ);
                 acc = d;
@@ -16776,11 +16900,11 @@ private bool vectorizeReductionChains()
             {
                 Reg x = newVreg(RC.gp, 8);
                 const LOp op = kind == K.and_ ? LOp.and_ : kind == K.orr ? LOp.orr : LOp.eor;
-                LoopVec.emitTo(code, LOp.vgq, 8, x, acc, noReg, Neon.fmovXD);
+                LoopVec.emitTo(code, LOp.vgq, 8, x, acc, noReg, VI.fmovXD);
                 if (q16)
                 {
                     Reg y = newVreg(RC.gp, 8), z = newVreg(RC.gp, 8);
-                    LoopVec.emitTo(code, LOp.vgq, 8, y, acc, noReg, Neon.umovXD1);
+                    LoopVec.emitTo(code, LOp.vgq, 8, y, acc, noReg, VI.umovXD1);
                     LoopVec.emitTo(code, op, 8, z, x, y);
                     x = z;
                 }
@@ -16800,17 +16924,17 @@ private bool vectorizeReductionChains()
                 {
                     if (sz < 4)
                     {
-                        templ = acrossLanes(0x03, !signedLoad, size, q16);
+                        templ = vins(signedLoad ? VOp.saddlv : VOp.uaddlv, size, 0, !q16);
                         resBits = sz * 16;
                     }
                     else
-                        templ = acrossLanes(0x1B, false, size, q16);
+                        templ = vins(VOp.addv, size, 0, !q16);
                 }
                 else
-                    templ = acrossLanes(kind == K.smin || kind == K.umin ? 0x1A : 0x0A, uns, size, q16);
+                    templ = vins(kind == K.smin || kind == K.umin ? (uns ? VOp.uminv : VOp.sminv) : (uns ? VOp.umaxv : VOp.smaxv), size, 0, !q16);
                 Reg r = newVreg(RC.fp, 16);
                 LoopVec.emitTo(code, LOp.vq, 16, r, acc, noReg, templ);
-                LoopVec.emitTo(code, LOp.vgq, 4, res, r, noReg, Neon.fmovWS);
+                LoopVec.emitTo(code, LOp.vgq, 4, res, r, noReg, VI.fmovWS);
             }
             if (resBits < 32)
             {
@@ -18858,6 +18982,123 @@ private bool pairable(ref const LIns i, bool isLoad)
     return !(i.flags & (F.toX | F.scaled)) && !(isLoad && i.flags & F.signed && i.sz == 4);
 }
 
+/******************************* x86 flags ******************************/
+
+/* x86 instructions set the flags far more than AArch64 ones do: most arithmetic
+ * does. A comparison whose flags are read after such an instruction is made
+ * again just before the reader, of the operands as they were at the comparison.
+ */
+
+/// Whether i sets the flags as a comparison, for instructions after it to read
+package(dmd.backend) bool x86SetsFlags(LOp op)
+{
+    return op == LOp.cmp || op == LOp.cmpi || op == LOp.tsti || op == LOp.fcmp || op == LOp.fcmpz ||
+           op == LOp.ccmp || op == LOp.ccmpi;
+}
+
+/// Whether i reads the flags
+package(dmd.backend) bool x86ReadsFlags(LOp op)
+{
+    return op == LOp.bcond || op == LOp.csel || op == LOp.cset || op == LOp.fcsel ||
+           op == LOp.ccmp || op == LOp.ccmpi;
+}
+
+/// Whether x86 code of i changes the flags, other than as a comparison
+package(dmd.backend) bool x86ClobbersFlags(ref const LIns i)
+{
+    switch (i.op)
+    {
+        case LOp.nop, LOp.label, LOp.copy, LOp.movi, LOp.fmovi, LOp.lea, LOp.ld, LOp.st, LOp.ldp, LOp.stp,
+             LOp.vld, LOp.vst, LOp.cset, LOp.csel, LOp.fcsel, LOp.br, LOp.bcond, LOp.fcvt, LOp.sext, LOp.zext,
+             LOp.fadd, LOp.fsub, LOp.fmul, LOp.fdiv, LOp.fneg, LOp.fabs, LOp.fsqrt, LOp.spsub, LOp.spadd,
+             LOp.vq, LOp.vqg, LOp.vgq, LOp.mvn:
+            return false;
+        case LOp.scvtf:
+            return false;
+        case LOp.ucvtf, LOp.fcvtzu:
+            return i.op == LOp.ucvtf ? i.imm == 8 : i.sz == 8;
+        case LOp.fcvtzs:
+            return false;
+        case LOp.rev:
+            return i.sz == 2;
+        default:
+            return true;
+    }
+}
+
+@trusted
+private void x86RepairFlags()
+{
+    Barray!Insert inserts;
+    scope (exit) inserts.dtor();
+    foreach (bi; 0 .. blocks.length)
+    {
+        int prod = -1;
+        bool clobbered;
+        Reg[2] opnd;            // the producer's operands as they are at the readers
+        foreach (n; blockStart[bi] .. blockStart[bi + 1])
+        {
+            LIns* i = &ins[n];
+            if (x86ReadsFlags(i.op) && prod >= 0 && clobbered)
+            {
+                LIns p = ins[prod];
+                if (p.op == LOp.ccmp || p.op == LOp.ccmpi)
+                {
+                    fail("x86 flags of a chain");
+                    return;
+                }
+                if (opnd[0] == noReg && opnd[1] == noReg)
+                {
+                    // copies of the operands redefined since, made at the producer
+                    const Reg[2] ops = [p.a, p.b];
+                    foreach (k; 0 .. 2)
+                    {
+                        Reg r = ops[k];
+                        opnd[k] = r;
+                        if (!r)
+                            continue;
+                        bool redefined;
+                        foreach (q; prod + 1 .. n)
+                            if (ins[q].d == r || ins[q].op == LOp.ldp && ins[q].c == r ||
+                                isPhys(r) && ins[q].op == LOp.call)
+                                redefined = true;
+                        if (!redefined)
+                            continue;
+                        if (isPhys(r))
+                        {
+                            fail("x86 flags of a physical register");
+                            return;
+                        }
+                        Reg t = newVreg(rcOf(r), vi(r).sz);
+                        LIns c;
+                        c.op = LOp.copy;
+                        c.sz = rcOf(r) == RC.gp ? 8 : (vi(r).sz > p.sz ? vi(r).sz : p.sz);
+                        c.d = t;
+                        c.a = r;
+                        c.loc = p.loc;
+                        inserts.push(Insert(prod, c, true));
+                        opnd[k] = t;
+                    }
+                }
+                p.a = opnd[0];
+                p.b = opnd[1];
+                p.loc = i.loc;
+                inserts.push(Insert(cast(uint)n, p, true));
+                clobbered = false;
+            }
+            if (x86SetsFlags(i.op))
+            {
+                prod = cast(int)n;
+                clobbered = false;
+                opnd[] = noReg;
+            }
+            else if (x86ClobbersFlags(*i))
+                clobbered = true;
+        }
+    }
+    applyInserts(inserts);
+}
+
 /******************************* Allocation ******************************/
 
 /* The registers allocated, in order of preference: the caller saved first,
@@ -18876,6 +19117,16 @@ private immutable ubyte[] fpOrderAll = [32+16,32+17,32+18,32+19,32+20,32+21,32+2
                                         32+29,32+30,32+31,
                                         32+0,32+1,32+2,32+3,32+4,32+5,32+6,32+7,
                                         32+8,32+9,32+10,32+11,32+12,32+13,32+14,32+15];
+
+/* x86-64: RAX, then the argument registers from the last, then the callee saved, and
+ * with the spill registers R10, R14 and R15, and XMM11 .. XMM13. R11, XMM14 and
+ * XMM15 are kept for the instructions that need registers of their own.
+ */
+private immutable ubyte[] x86GpOrder = [0,9,8,1,2,6,7, 3,12,13];
+private immutable ubyte[] x86GpOrderAll = [0,10,9,8,1,2,6,7, 3,12,13,14,15];
+private immutable ubyte[] x86FpOrder = [32+8,32+9,32+10,32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
+private immutable ubyte[] x86FpOrderAll = [32+8,32+9,32+10,32+11,32+12,32+13,
+                                           32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
 
 private __gshared bool[2] scratchAllocated;     // by RC: the spill registers are allocated as others
 private __gshared ulong[2] allocatableMask;     // by RC: the registers of regOrder()
@@ -18898,6 +19149,12 @@ private void setAllocatable()
 @trusted
 private const(ubyte)[] regOrder(RC rc)
 {
+    if (isX86)
+    {
+        if (rc == RC.fp)
+            return scratchAllocated[RC.fp] ? x86FpOrderAll : x86FpOrder;
+        return scratchAllocated[RC.gp] ? x86GpOrderAll : x86GpOrder;
+    }
     if (rc == RC.fp)
         return scratchAllocated[RC.fp] ? fpOrderAll : fpOrder;
     return scratchAllocated[RC.gp] ? gpOrderAll : gpOrder;
@@ -18906,16 +19163,20 @@ private const(ubyte)[] regOrder(RC rc)
 /* Whether physical register p may hold v: of its class, and for a 128 bit vector not
  * one of v8 .. v15, of which a call preserves only the low 64 bits
  */
-private bool allowedFor(uint p, const VInfo* v)
+@trusted private bool allowedFor(uint p, const VInfo* v)
 {
-    return allocatable(p, v.rc) && !(v.sz == 16 && p >= 32 + 8 && p < 32 + 16);
+    return allocatable(p, v.rc) && !(v.sz == 16 && p >= 32 + 8 && p < 32 + 16 && !isX86);
 }
 
 /* Registers reserved for loading and storing spilled values, unless none of their
  * class is spilled
  */
-private immutable ubyte[3] gpScratch = [14, 15, 17];
-private immutable ubyte[3] fpScratch = [32+29, 32+30, 32+31];     // no instruction has more FP operands
+private immutable ubyte[3] armGpScratch = [14, 15, 17];
+private immutable ubyte[3] armFpScratch = [32+29, 32+30, 32+31];  // no instruction has more FP operands
+private immutable ubyte[3] x86GpScratch = [10, 14, 15];
+private immutable ubyte[3] x86FpScratch = [32+11, 32+12, 32+13];
+@trusted private const(ubyte)[] gpScratch() { return isX86 ? x86GpScratch[] : armGpScratch[]; }
+@trusted private const(ubyte)[] fpScratch() { return isX86 ? x86FpScratch[] : armFpScratch[]; }
 
 private __gshared Barray!Range[64] occupied;   // sorted ranges allocated to each register
 private __gshared uint[64] occupiedMaxLen;      // the length of the longest of them
@@ -19052,7 +19313,7 @@ private bool reserveSpillRegisters(ref Barray!Reg order)
         if (!spilled)
             continue;
         scratchAllocated[rc] = false;
-        foreach (p; rc == RC.fp ? fpScratch[] : gpScratch[])
+        foreach (p; rc == RC.fp ? fpScratch : gpScratch)
         {
             auto occ = &occupied[p];
             size_t to;
@@ -19197,9 +19458,18 @@ private void allocate()
                         lastDef[p] = uint.max;
                     }
                 // the result registers
-                lastDef[0] = lastDef[1] = defPos(n);
+                lastDef[0] = lastDef[physOf(retHi())] = defPos(n);
                 lastDef[32] = lastDef[33] = defPos(n);
             }
+            if (isX86)
+                if (const m = x86Clobbers(*i))
+                    foreach (p; 0 .. 16)
+                        if (m & (1UL << p))
+                        {
+                            // as fixed as a physical register's use, unlike a call's clobber
+                            occupied[p].push(Range(defPos(n), defPos(n) + 1));
+                            lastDef[p] = uint.max;
+                        }
             if (isPhys(i.d))
                 lastDef[physOf(i.d)] = defPos(n);
         }
@@ -20535,7 +20805,7 @@ private bool movable(uint n, uint s, ref Barray!bool intact, const(uint)[] preds
 /******************************* Emission ******************************/
 
 @trusted
-private reg_t pr(Reg r)
+package(dmd.backend) reg_t pr(Reg r)
 {
     if (isPhys(r))
         return cast(reg_t)physOf(r);
@@ -21283,7 +21553,7 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i, ref Barray!(code*) labelCo
         {
             const d = pr(i.d);
             def(d);
-            uint w = cast(uint)i.imm | (d & 31);
+            uint w = neonEncode(cast(uint)i.imm) | (d & 31);
             if (i.a)
                 w |= (pr(i.a) & 31) << 5;
             if (i.b)
@@ -21485,7 +21755,7 @@ private void dump()
     fflush(stdout);
 }
 
-@trusted private const(char)* lopName(LOp op)
+@trusted package(dmd.backend) const(char)* lopName(LOp op)
 {
     static string cases()
     {

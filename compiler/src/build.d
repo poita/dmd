@@ -1454,11 +1454,12 @@ auto sourceFiles()
             gloop.d grange.d cgelem.d cgcs.d ee.d blockopt.d mem.d cg.d
             debugprint.d fp.d symbol.d dcode.d cgsched.d
             pdata.d util2.d backconfig.d rtlsym.d ptrntab.d
-            dvarstats.d cgen.d barray.d cgcse.d elpicpie.d
+            dvarstats.d cgen.d barray.d cgcse.d elpicpie.d vecop.d
             dwarfeh.d dwarfdbginf.d cv8.d
             machobj.d elfobj.d mscoffobj.d
             x86/nteh.d x86/cgreg.d x86/cg87.d x86/cgxmm.d x86/disasm86.d
             x86/cgcod.d x86/cod1.d x86/cod2.d x86/cod3.d x86/cod4.d x86/cod5.d
+            x86/lirx86.d
             arm/disasmarm.d arm/instr.d arm/cod1.d arm/cod2.d arm/cod3.d arm/cod4.d arm/lir.d arm/neon.d
         "),
     };

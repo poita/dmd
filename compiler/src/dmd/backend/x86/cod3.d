@@ -7145,14 +7145,16 @@ void jmpaddr(code* c)
             for (ci = cstart; ci != ctarg; ci = code_next(ci))
                 if (!ci || ci == c)
                     assert(0);
-            ad = 2;                 /* - IP displacement            */
+            // - IP displacement, from after the jump, which may be a long one
+            const jsize = calccodsize(c);
+            ad = jsize;
             while (ci != c)
             {
                 assert(ci);
                 ad += calccodsize(ci);
                 ci = code_next(ci);
             }
-            c.IEV2.Vpointer = (-ad) & 0xFF;
+            c.IEV2.Vpointer = jsize == 2 ? (-ad) & 0xFF : -ad;
             c.IFL2 = FL.const_;
         }
         c = code_next(c);
