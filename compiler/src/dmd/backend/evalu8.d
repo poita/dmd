@@ -1304,7 +1304,18 @@ static if (0)
                     e.Vcfloat.im = cast(float)d2;
                 }
                 else
-                    e.Vllong = (l2 << 32) | (l1 & 0xFFFFFFFF);
+                {
+                    /* a floating point half, as the scalar replacement of a struct of
+                     * an integer and a float makes, contributes its bits, not its value
+                     */
+                    static ulong bits(const elem* x, ulong l)
+                    {
+                        if (tybasic(x.Ety) == TYfloat || tybasic(x.Ety) == TYifloat)
+                            return *cast(const uint*)&x.Vfloat;
+                        return l;
+                    }
+                    e.Vllong = (bits(e2, l2) << 32) | (bits(e1, l1) & 0xFFFFFFFF);
+                }
                 break;
             case 16:
                 if (tyfloating(tym))
@@ -1314,8 +1325,16 @@ static if (0)
                 }
                 else
                 {
-                    e.Vcent.lo = l1;
-                    e.Vcent.hi = l2;
+                    // a double half contributes its bits, as for 8 bytes
+                    static ulong bits(const elem* x, ulong l)
+                    {
+                        if (tybasic(x.Ety) == TYdouble || tybasic(x.Ety) == TYidouble ||
+                            tybasic(x.Ety) == TYdouble_alias)
+                            return *cast(const ulong*)&x.Vdouble;
+                        return l;
+                    }
+                    e.Vcent.lo = bits(e1, l1);
+                    e.Vcent.hi = bits(e2, l2);
                 }
                 break;
 
