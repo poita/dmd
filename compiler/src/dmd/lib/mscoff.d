@@ -545,7 +545,10 @@ private:
         memset(&h, ' ', MSCoffLibHeader.sizeof);
         h.object_name[0] = '/';
         h.object_name[1] = '/';
-        size_t len = snprintf(h.file_size.ptr, MSCOFF_FILE_SIZE_SIZE, "%u", noffset);
+        // the same time as the other members, so it is SOURCE_DATE_EPOCH when that is set
+        size_t len = snprintf(h.file_time.ptr, MSCOFF_FILE_TIME_SIZE, "%llu", cast(long)memberStamp().time);
+        h.file_time[len] = ' ';
+        len = snprintf(h.file_size.ptr, MSCOFF_FILE_SIZE_SIZE, "%u", noffset);
         assert(len < 10);
         h.file_size[len] = ' ';
         h.trailer[0] = '`';
