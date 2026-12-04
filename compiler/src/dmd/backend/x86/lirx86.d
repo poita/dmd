@@ -150,6 +150,9 @@ private void rrByte(ref CodeBuilder cdb, opcode_t op, uint reg, uint rm, bool re
         code_orrex(cdb.last(), REX);
 }
 
+/// The /ext of the shifts by imm: LSL, LSR, ASR, ROR
+private immutable ubyte[4] shiftExt = [4, 5, 7, 1];
+
 /// op rm,imm32 (/ext), REX.W if w
 @trusted
 private void ri(ref CodeBuilder cdb, opcode_t op, uint ext, uint rm, long imm, bool w)
@@ -470,8 +473,7 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i)
             {
                 movGG(cdb, SCR, b);
                 // LSL, LSR, ASR, ROR: SHL, SHR, SAR, ROR
-                static immutable ubyte[4] ext = [4, 5, 7, 1];
-                ri(cdb, 0xC1, ext[i.cond & 3], SCR, i.imm, w);
+                ri(cdb, 0xC1, shiftExt[i.cond & 3], SCR, i.imm, w);
                 b = SCR;
             }
             const opcode_t op = i.op == LOp.add ? 0x01 : i.op == LOp.sub ? 0x29 :
@@ -689,8 +691,7 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i)
             if (i.flags & F.shifted && i.imm)
             {
                 movGG(cdb, SCR, b);
-                static immutable ubyte[4] ext = [4, 5, 7, 1];
-                ri(cdb, 0xC1, ext[i.cond & 3], SCR, i.imm, w);
+                ri(cdb, 0xC1, shiftExt[i.cond & 3], SCR, i.imm, w);
                 b = SCR;
             }
             rr(cdb, 0x39, b, G(i.a), w);                // CMP a,b
