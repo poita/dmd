@@ -1192,6 +1192,11 @@ bool mergeObjects(const(char)[] objfile, const(char)[][] parts, bool machoAArch6
         const(char)*[] argv;
         argv ~= "ld";
         argv ~= "-r";
+        if (const emulation = elfEmulation())
+        {
+            argv ~= "-m";
+            argv ~= emulation;
+        }
         const tmpfile = mergeTemporary(objfile);
         argv ~= "-o";
         argv ~= toCString(tmpfile);
@@ -1219,6 +1224,23 @@ bool mergeObjects(const(char)[] objfile, const(char)[][] parts, bool machoAArch6
     }
     else
         return false;
+}
+
+/* The `ld -m` emulation for the parts when it may not be the linker's default:
+ * 32-bit x86 ELF parts from a dmd that runs on x86-64.
+ * Returns: the emulation, or null to use the default
+ */
+private const(char)* elfEmulation()
+{
+    import dmd.target : target, Target;
+    if (!target.isX86)
+        return null;
+    switch (target.os)
+    {
+        case Target.OS.linux:   return "elf_i386";
+        case Target.OS.FreeBSD: return "elf_i386_fbsd";
+        default:                return null;
+    }
 }
 
 /* Merge the Mach-O object files `parts` into `objfile`.
