@@ -325,10 +325,20 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
         if (e.Eoper != OPstreq || e.Ecount || e.E1.Eoper != OPvar || e.E1.Voffset != 0)
             return null;
         // the data is read through its address, which position independent code
-        // loads from the GOT, or as a variable
+        // loads from the GOT (on 32-bit x86 at the GOT address plus the entry's
+        // offset, or computes as the GOT address plus the data's offset), or as a variable
+        static const(elem)* gotRelative(const(elem)* a)
+        {
+            return a.Eoper == OPadd && a.E1.Eoper == OPvar && a.E1.Vsym is localgot &&
+                   a.E2.Eoper == OPrelconst ? a.E2 : null;
+        }
         const(elem)* e2 = e.E2;
         if (e2.Eoper == OPind)
-            e2 = e2.E1.Eoper == OPrelconst || e2.E1.Eoper == OPvar && typtr(e2.E1.Ety) ? e2.E1 : null;
+        {
+            const a = e2.E1;
+            e2 = a.Eoper == OPrelconst || a.Eoper == OPvar && typtr(a.Ety) ? a :
+                 a.Eoper == OPind ? gotRelative(a.E1) : gotRelative(a);
+        }
         else if (e2.Eoper != OPvar)
             e2 = null;
         if (!e2 || e2.Voffset != 0 ||
