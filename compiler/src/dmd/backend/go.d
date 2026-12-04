@@ -519,6 +519,62 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
             s.Sflags |= SFLdead;
 }
 
+/* Two declarations of the one linker symbol, as pragma(mangle) or extern(C)
+ * declarations in different scopes make, are distinct Symbols for the same memory.
+ * The optimizer tells variables apart by Symbol, so refer to all of them by the
+ * first one seen.
+ */
+@trusted
+private void unifySameNameGlobals(ref BlockOpt bo)
+{
+    Barray!(Symbol*) seen;
+    scope (exit) seen.dtor();
+
+    static bool candidate(const Symbol* s)
+    {
+        return (s.Sclass == SC.global || s.Sclass == SC.extern_ || s.Sclass == SC.comdat) &&
+               s.Stype && !tyfunc(s.ty());
+    }
+    Symbol* canonical(Symbol* s)
+    {
+        foreach (t; seen[])
+        {
+            if (t is s)
+                return s;
+            if ((t.ty() & mTYthread) == (s.ty() & mTYthread) &&
+                type_size(t.Stype) == type_size(s.Stype) &&
+                strcmp(t.Sident.ptr, s.Sident.ptr) == 0)
+                return t;
+        }
+        seen.push(s);
+        return s;
+    }
+    void walk(elem* e)
+    {
+        while (1)
+        {
+            if (e.Eoper == OPvar || e.Eoper == OPrelconst)
+            {
+                if (candidate(e.Vsym))
+                    e.Vsym = canonical(e.Vsym);
+                return;
+            }
+            if (OTbinary(e.Eoper))
+            {
+                walk(e.E2);
+                e = e.E1;
+            }
+            else if (OTunary(e.Eoper))
+                e = e.E1;
+            else
+                return;
+        }
+    }
+    foreach (b; BlockRange(bo.startblock))
+        if (b.Belem)
+            walk(b.Belem);
+}
+
 /****************************
  * Optimize function.
  */
@@ -604,6 +660,7 @@ void optfunc(ref GlobalOptimizer go, ref BlockOpt bo)
         {
             scanForInlines(funcsym_p);
             forwardReadonlyCopies(bo);
+            unifySameNameGlobals(bo);
         }
 
         if (go.mfoptim & MFdc)
