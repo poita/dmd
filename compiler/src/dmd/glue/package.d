@@ -2022,6 +2022,45 @@ private __gshared Glue glue;
 /// may inline them into (see `obj_write_deferred`)
 private __gshared bool[void*] compiledAhead;
 
+/// Returns: the functions not yet generated that are written in the object file of `s`:
+/// a function, or an aggregate or template instance whose functions all go in it
+private FuncDeclaration[] functionsWrittenWith(Dsymbol s)
+{
+    import dmd.dsymbolsem : include;
+
+    FuncDeclaration[] fs;
+    void collect(Dsymbol d)
+    {
+        if (auto f = d.isFuncDeclaration())
+        {
+            if (f.semanticRun < PASS.obj)
+                fs ~= f;
+        }
+        else if (auto ad = d.isAttribDeclaration())
+            ad.include(null).foreachDsymbol(&collect);
+        else if (auto agg = d.isAggregateDeclaration())
+            agg.members.foreachDsymbol(&collect);
+        else if (auto ti = d.isTemplateInstance())
+        {
+            if (ti is s)
+                ti.members.foreachDsymbol(&collect);
+        }
+    }
+    collect(s);
+    return fs;
+}
+
+/// Returns: true if `g` is `s` or declared within it
+private bool isWithin(Dsymbol g, Dsymbol s)
+{
+    for (Dsymbol p = g; p; p = p.parent)
+    {
+        if (p is s)
+            return true;
+    }
+    return false;
+}
+
 /*******************************
  * Generating multiple object files, one per Dsymbol
  * in symbols_towrite[].
@@ -2040,21 +2079,25 @@ private void obj_write_deferred(ref OutBuffer objbuf, Library library, ref Dsymb
 
         /* The functions the backend may inline into a function are compiled before
          * it (see `inlineCallees`): each in an object file of its own, as when it is
-         * not inlined, and not in the object file of the function, which a program
-         * would otherwise link in wherever it needs one of them.
+         * not inlined, and not in the object file of the function (or of the aggregate or
+         * template instance it is a member of), which a program would otherwise link in
+         * wherever it needs one of them.
          */
         auto fd = s.isFuncDeclaration();
         if (fd && fd.semanticRun >= PASS.obj && cast(void*)fd in compiledAhead)
             continue;   // already written ahead
-        if (driverParams.optimize && fd && fd.semanticRun < PASS.obj)
+        if (driverParams.optimize && (fd ? fd.semanticRun < PASS.obj : s.isAggregateDeclaration() || s.isTemplateInstance()))
         {
             Dsymbols ahead;
-            foreach (g; inlineCallees(fd))
+            foreach (f; functionsWrittenWith(s))
             {
-                if (g.semanticRun < PASS.obj && !(cast(void*)g in compiledAhead))
+                foreach (g; inlineCallees(f))
                 {
-                    compiledAhead[cast(void*)g] = true;
-                    ahead.push(g);
+                    if (g.semanticRun < PASS.obj && !(cast(void*)g in compiledAhead) && !isWithin(g, s))
+                    {
+                        compiledAhead[cast(void*)g] = true;
+                        ahead.push(g);
+                    }
                 }
             }
             if (ahead.length)
