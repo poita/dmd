@@ -18,12 +18,13 @@ int main()
 {
     version (AArch64)
         enum checkNames = true;
-    else version (X86_64)
-        enum checkNames = false;
     else
-        return DISABLED;
-    version (linux) {} else static if (!checkNames)
-        return DISABLED;
+    {
+        enum checkNames = false;
+        version (linux) version (X86_64) enum x86Linux = true;
+        static if (!is(typeof(x86Linux)))
+            return DISABLED;
+    }
 
     const dir = shellExpand("$EXTRA_FILES/arm_newcg_loopvec");
     auto srcs = dirEntries(dir, "*.d", SpanMode.shallow).map!(e => e.name).array;
