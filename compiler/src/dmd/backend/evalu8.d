@@ -1308,13 +1308,13 @@ static if (0)
                     /* a floating point half, as the scalar replacement of a struct of
                      * an integer and a float makes, contributes its bits, not its value
                      */
-                    static ulong bits(const elem* x, ulong l)
+                    static ulong floatBits(const elem* x, targ_llong l)
                     {
                         if (tybasic(x.Ety) == TYfloat || tybasic(x.Ety) == TYifloat)
                             return *cast(const uint*)&x.Vfloat;
                         return l;
                     }
-                    e.Vllong = (bits(e2, l2) << 32) | (bits(e1, l1) & 0xFFFFFFFF);
+                    e.Vllong = (floatBits(e2, l2) << 32) | (floatBits(e1, l1) & 0xFFFFFFFF);
                 }
                 break;
             case 16:
@@ -1326,15 +1326,15 @@ static if (0)
                 else
                 {
                     // a double half contributes its bits, as for 8 bytes
-                    static ulong bits(const elem* x, ulong l)
+                    static ulong doubleBits(const elem* x, targ_llong l)
                     {
                         if (tybasic(x.Ety) == TYdouble || tybasic(x.Ety) == TYidouble ||
                             tybasic(x.Ety) == TYdouble_alias)
                             return *cast(const ulong*)&x.Vdouble;
                         return l;
                     }
-                    e.Vcent.lo = bits(e1, l1);
-                    e.Vcent.hi = bits(e2, l2);
+                    e.Vcent.lo = doubleBits(e1, l1);
+                    e.Vcent.hi = doubleBits(e2, l2);
                 }
                 break;
 
