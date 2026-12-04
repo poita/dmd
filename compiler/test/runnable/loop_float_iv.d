@@ -1,5 +1,7 @@
 /* PERMUTE_ARGS: -O -inline
+DISABLED: win32
  */
+// Not on 32-bit Windows, whose x87 code keeps float and double values in `real` precision.
 // A floating-point variable stepped by a constant is no induction variable:
 // `r * c` recomputed each pass and `t += step * c` carried along round
 // differently, so the product must be taken afresh every time.

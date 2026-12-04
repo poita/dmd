@@ -325,10 +325,20 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
         if (e.Eoper != OPstreq || e.Ecount || e.E1.Eoper != OPvar || e.E1.Voffset != 0)
             return null;
         // the data is read through its address, which position independent code
-        // loads from the GOT, or as a variable
+        // loads from the GOT (on 32-bit x86 at the GOT address plus the entry's
+        // offset, or computes as the GOT address plus the data's offset), or as a variable
+        static const(elem)* gotRelative(const(elem)* a)
+        {
+            return a.Eoper == OPadd && a.E1.Eoper == OPvar && a.E1.Vsym is localgot &&
+                   a.E2.Eoper == OPrelconst ? a.E2 : null;
+        }
         const(elem)* e2 = e.E2;
         if (e2.Eoper == OPind)
-            e2 = e2.E1.Eoper == OPrelconst || e2.E1.Eoper == OPvar && typtr(e2.E1.Ety) ? e2.E1 : null;
+        {
+            const a = e2.E1;
+            e2 = a.Eoper == OPrelconst || a.Eoper == OPvar && typtr(a.Ety) ? a :
+                 a.Eoper == OPind ? gotRelative(a.E1) : gotRelative(a);
+        }
         else if (e2.Eoper != OPvar)
             e2 = null;
         if (!e2 || e2.Voffset != 0 ||
@@ -509,6 +519,62 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
             s.Sflags |= SFLdead;
 }
 
+/* Two declarations of the one linker symbol, as pragma(mangle) or extern(C)
+ * declarations in different scopes make, are distinct Symbols for the same memory.
+ * The optimizer tells variables apart by Symbol, so refer to all of them by the
+ * first one seen.
+ */
+@trusted
+private void unifySameNameGlobals(ref BlockOpt bo)
+{
+    Barray!(Symbol*) seen;
+    scope (exit) seen.dtor();
+
+    static bool candidate(const Symbol* s)
+    {
+        return (s.Sclass == SC.global || s.Sclass == SC.extern_ || s.Sclass == SC.comdat) &&
+               s.Stype && !tyfunc(s.ty());
+    }
+    Symbol* canonical(Symbol* s)
+    {
+        foreach (t; seen[])
+        {
+            if (t is s)
+                return s;
+            if ((t.ty() & mTYthread) == (s.ty() & mTYthread) &&
+                type_size(t.Stype) == type_size(s.Stype) &&
+                strcmp(t.Sident.ptr, s.Sident.ptr) == 0)
+                return t;
+        }
+        seen.push(s);
+        return s;
+    }
+    void walk(elem* e)
+    {
+        while (1)
+        {
+            if (e.Eoper == OPvar || e.Eoper == OPrelconst)
+            {
+                if (candidate(e.Vsym))
+                    e.Vsym = canonical(e.Vsym);
+                return;
+            }
+            if (OTbinary(e.Eoper))
+            {
+                walk(e.E2);
+                e = e.E1;
+            }
+            else if (OTunary(e.Eoper))
+                e = e.E1;
+            else
+                return;
+        }
+    }
+    foreach (b; BlockRange(bo.startblock))
+        if (b.Belem)
+            walk(b.Belem);
+}
+
 /****************************
  * Optimize function.
  */
@@ -594,6 +660,7 @@ void optfunc(ref GlobalOptimizer go, ref BlockOpt bo)
         {
             scanForInlines(funcsym_p);
             forwardReadonlyCopies(bo);
+            unifySameNameGlobals(bo);
         }
 
         if (go.mfoptim & MFdc)

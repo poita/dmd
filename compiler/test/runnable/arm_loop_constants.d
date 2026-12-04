@@ -122,12 +122,16 @@ void main()
     float[3] f = [1, 2, 3];
     double[3] d = [1, 2, 3];
     const s = scale(f, d);
-    // computed at run time: constants fold in `real` precision, wider than double on x86
-    assert(f[0] == opaque(1.0f) * 0.7f + 1.3f && d[2] == opaque(3.0) * 1.1 - 0.3);
-    double es = 0;
-    foreach (k; 0 .. 3)
-        es += ((k + 1) * 0.7f + 1.3f) * 1e-6;
-    assert(s == es);
+    // computed at run time: constants fold in `real` precision, wider than double on x86;
+    // 32-bit Windows' x87 code keeps float and double values in `real` precision too
+    version (Win32) {} else
+    {
+        assert(f[0] == opaque(1.0f) * 0.7f + 1.3f && d[2] == opaque(3.0) * 1.1 - 0.3);
+        double es = 0;
+        foreach (k; 0 .. 3)
+            es += ((k + 1) * 0.7f + 1.3f) * 1e-6;
+        assert(s == es);
+    }
     assert(scale(null, null) == 0);
 
     long t = 0;

@@ -1,5 +1,7 @@
 /* REQUIRED_ARGS: -O
+DISABLED: win32
  */
+// Not on 32-bit Windows, whose x87 code keeps float and double values in `real` precision.
 // The same float operations on the two halves of a pair, as may be done on both at once
 
 import core.stdc.stdio;

@@ -380,6 +380,8 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
             case SC.fastpar:
                 if (s.Sfl == FL.reg)
                     break;
+                if (s.Sscope)           // it lives in a closure or an align section
+                    break;
 
                 const sz = type_alignsize(s.Stype);
                 if (sz > STACKALIGN && (I64 || config.exe == EX_OSX))

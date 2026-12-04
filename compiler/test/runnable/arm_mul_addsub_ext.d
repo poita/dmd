@@ -33,7 +33,7 @@ int main()
     assert(smul(int.min, int.min) == 0x4000_0000_0000_0000);
     assert(umulc(3) == 12_000_000_000);
     assert(smulc(-5) == 35);
-    assert(addShl(100, 0xFFFF_FFFF) == 100 + 0x7_FFFF_FFF8);
+    assert(addShl(100, 0xFFFF_FFFF) == 100 + (size_t(0xFFFF_FFFF) << 3));  // 0x8_0000_005C on 64-bit
     assert(addShlS(100, -1) == 96);
     assert(subShl(1000, 3) == 952);
     assert(shlAdd(5, 7) == 19);

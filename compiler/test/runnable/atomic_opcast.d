@@ -1,7 +1,7 @@
 // Atomic operations copy the bits of a struct; they never invoke its opCast.
 import core.atomic;
 
-align(16) struct Handle
+align(2 * size_t.sizeof) struct Handle  // as large as a double-width CAS
 {
     size_t value;
     uint counter;

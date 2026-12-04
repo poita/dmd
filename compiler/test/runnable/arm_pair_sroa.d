@@ -10,7 +10,7 @@ struct G { uint n; int[] h; }
 
 pragma(inline, false) int[] make(int n) { auto r = new int[](n); foreach (i, ref x; r) x = cast(int) i * 2; return r; }
 pragma(inline, false) size_t total(const(int)[] a) { size_t s; foreach (x; a) s += x; return s; }
-pragma(inline, false) P makeP(long a) { return P(a, a + 1); }
+pragma(inline, false) P makeP(long a) { return P(a, cast(size_t) (a + 1)); }
 
 size_t slices(ref const G g, int n)
 {

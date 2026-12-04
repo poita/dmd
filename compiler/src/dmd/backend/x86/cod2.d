@@ -4338,6 +4338,15 @@ private void cdmemsetn(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pr
     if (sz == 2 * REGSIZE)
         retregs3 &= ~(mBP | IDXREGS);  // BP cannot be used for register pair,
                                        // IDXREGS could deplete index regs - see sdtor.d test14815()
+    else
+    {
+        /* Leave an index register that is not a register variable for the
+         * destination, which the value would otherwise take on 32-bit x86
+         */
+        const freeidx = IDXREGS & ~(cg.regcon.mvar | mregcx);
+        if (freeidx && (retregs3 & ~freeidx))
+            retregs3 &= ~freeidx;
+    }
     scodelem(cg,cdb,evalue,retregs3,mregcx,false);
 
     /* Necessary because if evalue calls a function, and that function never returns,

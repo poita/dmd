@@ -41,6 +41,10 @@ $(ROOT)/profilegc.done: $(ROOT)/%.done: $(ROOT)/%$(DOTEXE)
 	@touch $@
 $(ROOT)/profilegc$(DOTEXE): extra_dflags += -profile=gc
 
+# With -release -O, which instances of the associative array druntime uses stay out
+# of line, and their size_t in mangled names, depend on the target
+# (blank lines are dropped too: with CRLF they sort elsewhere)
+TARGET_DEPENDENT := newaa\|_D4core8internal4hash\|^\s*$$
 $(ROOT)/both.done: $(ROOT)/%.done: $(ROOT)/%$(DOTEXE)
 	@echo Testing $*
 	@rm -f $(ROOT)/both.log $(ROOT)/both.def $(ROOT)/bothgc.log
@@ -49,7 +53,8 @@ $(ROOT)/both.done: $(ROOT)/%.done: $(ROOT)/%$(DOTEXE)
 	$(GREP) -q '1000 .*both.Num\* both.foo(uint)' $(ROOT)/both.log
 	cat $(ROOT)/both.def
 	sort $(ROOT)/both.def -o $(ROOT)/both.def
-	(sort bothnew.def.exp | $(DIFF) - $(ROOT)/both.def) || (sort bothnew.releaseopt.def.exp | $(DIFF) - $(ROOT)/both.def)
+	(sort bothnew.def.exp | $(DIFF) - $(ROOT)/both.def) || \
+		$(DIFF) <($(GREP) -v '$(TARGET_DEPENDENT)' bothnew.releaseopt.def.exp | sort) <($(GREP) -v '$(TARGET_DEPENDENT)' $(ROOT)/both.def)
 ifeq (windows,$(OS))
 	$(DIFF) \
 		<($(GREP) -vF 'core.' bothgc.log.exp) \

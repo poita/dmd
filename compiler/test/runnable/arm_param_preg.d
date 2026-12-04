@@ -37,7 +37,7 @@ int main()
 {
     assert(widen(0xFFFF_FFFF) == 0xFFFF_FFFF);
     assert(widenS(-5) == -5);
-    assert(index(16, 0x8000_0000) == 16 + 0x4_0000_0000);
+    assert(index(16, 0x8000_0000) == 16 + (size_t(0x8000_0000) << 3));  // 0x4_0000_0010 on 64-bit
     assert(afterCall(10, 20, 30) == 10 * 7 + 50);
     assert(modified(1, 5) == 8 + 15);
     assert(addressTaken(4, 6) == 16);
