@@ -166,3 +166,62 @@ uint neonEncode(uint v)
         case VOp.addp:   assert(lg == 3); return 0x5EF1B800;        // ADDP Dd,Vn.2D
     }
 }
+
+/***************************************
+ * Whether x86-64 does v with SSE2 (x86/lirx86.d), in a few instructions.
+ */
+bool sse2Has(uint v)
+{
+    const lg = vlg(v);
+    const imm = vimm(v);
+    const op = vopOf(v);
+    if (vhalf(v) && op != VOp.zip1)
+        return false;
+    final switch (op)
+    {
+        case VOp.none:
+            return false;
+        case VOp.add, VOp.sub, VOp.and_, VOp.orr, VOp.eor, VOp.not, VOp.neg, VOp.cmeq, VOp.cmtst,
+             VOp.zero, VOp.dupGp, VOp.zip1, VOp.zip2:
+            return true;
+        case VOp.mul:
+            return lg == 1 || lg == 2;
+        case VOp.smax, VOp.smin, VOp.cmgt, VOp.cmge, VOp.cmhi, VOp.cmhs:
+            return lg <= 2;
+        case VOp.umax, VOp.umin:
+            return lg <= 1;
+        case VOp.shl, VOp.ushr:
+            return lg >= 1;
+        case VOp.sshr:
+            return lg == 1 || lg == 2;
+        case VOp.ushl, VOp.sshl:
+            return false;
+        case VOp.fadd, VOp.fsub, VOp.fmul, VOp.fdiv, VOp.fneg, VOp.fabs, VOp.fsqrt,
+             VOp.fcmeq, VOp.fcmge, VOp.fcmgt:
+            return lg >= 2;
+        case VOp.scvtf, VOp.fcvtzs:
+            return lg == 2;
+        case VOp.ucvtf, VOp.fcvtzu, VOp.fcvtms:
+            return false;
+        case VOp.sxtl, VOp.uxtl, VOp.sxtl2, VOp.uxtl2:
+            return lg >= 1;
+        case VOp.xtn:
+            return lg <= 2;
+        case VOp.dupLane:
+            return lg >= 2 || imm == 0;
+        case VOp.insGp0, VOp.lane0Gp, VOp.laneGp:
+            return lg >= 2;
+        case VOp.uzp1:
+            return lg == 2;
+        case VOp.addv:
+            return lg <= 2;
+        case VOp.smaxv, VOp.sminv:
+            return lg == 1;
+        case VOp.umaxv, VOp.uminv:
+            return lg == 0;
+        case VOp.saddlv, VOp.uaddlv:
+            return false;
+        case VOp.addp:
+            return lg == 3;
+    }
+}

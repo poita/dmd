@@ -1,7 +1,8 @@
 // Each program in extra-files/arm_newcg_loopvec has the loops of its functions
 // named vec... vectorized by the new AArch64 code generator, those of its functions
 // named novec... not, and runs correctly; and runs correctly with loop vectorization
-// turned off.
+// turned off. On x86-64 Linux, where SSE2 has fewer of the operations, the programs
+// are only checked to run correctly.
 module test.dshell.arm_newcg_loopvec;
 
 import dshell;
@@ -15,7 +16,14 @@ import std.string : lineSplitter;
 
 int main()
 {
-    version (AArch64) {} else return DISABLED;
+    version (AArch64)
+        enum checkNames = true;
+    else version (X86_64)
+        enum checkNames = false;
+    else
+        return DISABLED;
+    version (linux) {} else static if (!checkNames)
+        return DISABLED;
 
     const dir = shellExpand("$EXTRA_FILES/arm_newcg_loopvec");
     auto srcs = dirEntries(dir, "*.d", SpanMode.shallow).map!(e => e.name).array;
@@ -33,6 +41,7 @@ int main()
         const text = readText(src);
         const vecLog = readText(log);
         // the functions named vec... and novec..., by the names their mangled names end in
+        if (checkNames)
         foreach (m; text.matchAll(regex(`\b(no)?vec[A-Z]\w*`)))
         {
             const fn = m.hit;

@@ -1185,10 +1185,490 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i)
             break;
         }
 
+        case LOp.vq, LOp.vqg, LOp.vgq:
+            emitVec(cdb, i);
+            break;
+
+        case LOp.vbsl:
+        {
+            // d = the bits of b where a has ones, else those of c
+            const d = X(i.d), a = X(i.a), b = X(i.b), c = X(i.c);
+            movXX(cdb, XSCR, a);
+            xx(cdb, 0x660FDB, XSCR, b);             // PAND
+            movXX(cdb, XSCR2, a);
+            xx(cdb, 0x660FDF, XSCR2, c);            // PANDN
+            xx(cdb, 0x660FEB, XSCR, XSCR2);         // POR
+            movXX(cdb, d, XSCR);
+            break;
+        }
+
+        case LOp.vld, LOp.vst:
+        {
+            // the sz (4, 8 or 16) bytes at [base + imm], or [base + index]
+            const isLoad = i.op == LOp.vld;
+            code cs;
+            LIns m = i;
+            m.flags = 0;
+            m.cond = 0;
+            m.sym = null;
+            eaOf(cdb, cs, m, isLoad ? i.a : i.b, isLoad ? i.b : i.c);
+            const t = isLoad ? X(i.d) : X(i.a);
+            cs.Iop = i.sz == 16 ? (isLoad ? 0x0F10 : 0x0F11) :          // MOVUPS
+                     i.sz == 8 ? (isLoad ? 0xF20F10 : 0xF20F11) :       // MOVSD
+                                 (isLoad ? 0xF30F10 : 0xF30F11);        // MOVSS
+            setReg(cs, t);
+            cdb.gen(&cs);
+            if (isLoad)
+                defX(t);
+            break;
+        }
+
         default:
             printf("lirx86: %s\n", lopName(i.op));
             assert(0);
     }
+}
+
+/******************************* SSE2 ******************************/
+
+private enum ubyte XSCR2 = 14;          // XMM14, the second vector register of the instructions here
+
+/// 66 0F op of the packed integer instructions
+private opcode_t p66(ubyte op) { return 0x660F00 | op; }
+
+/// op d,s (reg d, rm s)
+private void px(ref CodeBuilder cdb, ubyte op, uint d, uint s) { xx(cdb, p66(op), d, s); }
+
+/// PSHUFD/PSHUFLW/PSHUFHW d,s,imm
+@trusted
+private void pshuf(ref CodeBuilder cdb, opcode_t op, uint d, uint s, uint imm)
+{
+    cdb.genc2(op, modregxrmx(3, d, s), imm);
+    defX(d);
+}
+
+/// The shift by imm of 66 0F op /ext ib
+@trusted
+private void pshiftImm(ref CodeBuilder cdb, ubyte op, uint ext, uint d, uint imm)
+{
+    cdb.genc2(p66(op), modregrmx(3, ext, d), imm);
+}
+
+/// all ones
+private void ones(ref CodeBuilder cdb, uint d) { px(cdb, 0x76, d, d); }      // PCMPEQD d,d
+/// all zeros
+private void zeros(ref CodeBuilder cdb, uint d) { px(cdb, 0xEF, d, d); }     // PXOR d,d
+
+/// d = a op b, of op d,s; comm if a and b can be the other way around
+private void two(ref CodeBuilder cdb, opcode_t op, uint d, uint a, uint b, bool comm)
+{
+    if (d == a)
+        xx(cdb, op, d, b);
+    else if (d == b && comm)
+        xx(cdb, op, d, a);
+    else if (d == b)
+    {
+        movXX(cdb, XSCR, b);
+        movXX(cdb, d, a);
+        xx(cdb, op, d, XSCR);
+    }
+    else
+    {
+        movXX(cdb, d, a);
+        xx(cdb, op, d, b);
+    }
+    defX(d);
+}
+
+/* The SSE2 code of vector instruction i, of an operation sse2Has() accepts
+ */
+@trusted
+private void emitVec(ref CodeBuilder cdb, ref LIns i)
+{
+    const uint v = cast(uint)i.imm;
+    const lg = vlg(v);
+    const n = vimm(v);
+    const op = vopOf(v);
+    assert(sse2Has(v));
+    if (i.op == LOp.vgq)
+    {
+        const d = G(i.d), a = X(i.a);
+        if (op == VOp.laneGp && n)
+        {
+            pshuf(cdb, PSHUFD, XSCR, a, lg == 3 ? 0xEE : n);
+            xx(cdb, STOD, XSCR, d, lg == 3);
+        }
+        else
+            xx(cdb, STOD, a, d, lg == 3);                   // MOVD/MOVQ d,a
+        defG(d);
+        return;
+    }
+    const d = X(i.d);
+    if (i.op == LOp.vqg)
+    {
+        const a = G(i.a);
+        xx(cdb, LODD, d, a, lg == 3);                       // MOVD/MOVQ d,a: the rest zero
+        if (op == VOp.dupGp)
+        {
+            if (lg == 3)
+                px(cdb, 0x6C, d, d);                        // PUNPCKLQDQ
+            else
+            {
+                if (lg == 0)
+                    px(cdb, 0x60, d, d);                    // PUNPCKLBW
+                if (lg <= 1)
+                    pshuf(cdb, PSHUFLW, d, d, 0);
+                pshuf(cdb, PSHUFD, d, d, 0);
+            }
+        }
+        else
+            assert(op == VOp.insGp0);
+        defX(d);
+        return;
+    }
+    const a = i.a ? X(i.a) : 0, b = i.b ? X(i.b) : 0;
+    enum S1 = XSCR, S2 = XSCR2;
+    static immutable ubyte[4] padd = [0xFC, 0xFD, 0xFE, 0xD4], psub = [0xF8, 0xF9, 0xFA, 0xFB];
+    static immutable ubyte[4] pcmpeq = [0x74, 0x75, 0x76, 0], pcmpgt = [0x64, 0x65, 0x66, 0];
+    static immutable ubyte[2] psubus = [0xD8, 0xD9];
+    static immutable ubyte[4] unpackLo = [0x60, 0x61, 0x62, 0x6C], unpackHi = [0x68, 0x69, 0x6A, 0x6D];
+    static immutable ubyte[4] shiftOp = [0, 0x71, 0x72, 0x73];
+    const fpfx = lg == 3 ? 0x660F00 : 0x0F00;           // packed double or single
+    void result(uint s) { movXX(cdb, d, s); }
+    // S1 = a > b, signed, of lanes of lg <= 2
+    void gt(uint x, uint y) { movXX(cdb, S1, x); px(cdb, pcmpgt[lg], S1, y); }
+    // S1 = x >u y, of lanes of lg <= 2
+    void gtu(uint x, uint y)
+    {
+        if (lg <= 1)
+        {
+            // not (x -sat y == 0)
+            movXX(cdb, S1, x);
+            px(cdb, psubus[lg], S1, y);
+            zeros(cdb, S2);
+            px(cdb, pcmpeq[lg], S1, S2);
+            ones(cdb, S2);
+            px(cdb, 0xEF, S1, S2);
+        }
+        else
+        {
+            // with the sign bits flipped, signed
+            ones(cdb, S1);
+            pshiftImm(cdb, 0x72, 6, S1, 31);                // PSLLD S1,31
+            movXX(cdb, S2, x);
+            px(cdb, 0xEF, S2, S1);
+            px(cdb, 0xEF, S1, y);
+            px(cdb, 0x66, S2, S1);                          // PCMPGTD
+            movXX(cdb, S1, S2);
+        }
+    }
+    void invertS1() { ones(cdb, S2); px(cdb, 0xEF, S1, S2); }
+    // S1 = max (or min) of x and y by the mask of x > y in S1
+    void blend(uint x, uint y, bool max)
+    {
+        // S1 is the mask where x > y: max takes x there, min y
+        movXX(cdb, S2, max ? x : y);
+        px(cdb, 0xDB, S2, S1);                              // PAND S2,S1
+        px(cdb, 0xDF, S1, max ? y : x);                     // PANDN S1,other
+        px(cdb, 0xEB, S1, S2);                              // POR
+    }
+
+    final switch (op)
+    {
+        case VOp.add:  two(cdb, p66(padd[lg]), d, a, b, true); break;
+        case VOp.sub:  two(cdb, p66(psub[lg]), d, a, b, false); break;
+        case VOp.and_: two(cdb, p66(0xDB), d, a, b, true); break;
+        case VOp.orr:  two(cdb, p66(0xEB), d, a, b, true); break;
+        case VOp.eor:  two(cdb, p66(0xEF), d, a, b, true); break;
+        case VOp.not:
+            ones(cdb, S1);
+            px(cdb, 0xEF, S1, a);
+            result(S1);
+            break;
+        case VOp.neg:
+            zeros(cdb, S1);
+            px(cdb, psub[lg], S1, a);
+            result(S1);
+            break;
+        case VOp.mul:
+            if (lg == 1)
+            {
+                two(cdb, p66(0xD5), d, a, b, true);         // PMULLW
+                break;
+            }
+            // of the odd lanes and of the even ones, by PMULUDQ, joined
+            pshuf(cdb, PSHUFD, S2, a, 0xF5);
+            pshuf(cdb, PSHUFD, S1, b, 0xF5);
+            px(cdb, 0xF4, S2, S1);                          // PMULUDQ: lanes 1 and 3
+            movXX(cdb, S1, a);
+            px(cdb, 0xF4, S1, b);                           // lanes 0 and 2
+            pshuf(cdb, PSHUFD, S1, S1, 0x08);
+            pshuf(cdb, PSHUFD, S2, S2, 0x08);
+            px(cdb, 0x62, S1, S2);                          // PUNPCKLDQ
+            result(S1);
+            break;
+        case VOp.smax, VOp.smin:
+            if (lg == 1)
+            {
+                two(cdb, p66(op == VOp.smax ? 0xEE : 0xEA), d, a, b, true);     // PMAXSW/PMINSW
+                break;
+            }
+            gt(a, b);
+            blend(a, b, op == VOp.smax);
+            result(S1);
+            break;
+        case VOp.umax, VOp.umin:
+            if (lg == 0)
+            {
+                two(cdb, p66(op == VOp.umax ? 0xDE : 0xDA), d, a, b, true);     // PMAXUB/PMINUB
+                break;
+            }
+            // a -sat b, then + b for the maximum, or a less it for the minimum
+            movXX(cdb, S1, a);
+            px(cdb, psubus[lg], S1, b);
+            if (op == VOp.umax)
+            {
+                px(cdb, padd[lg], S1, b);
+                result(S1);
+            }
+            else
+            {
+                movXX(cdb, S2, a);
+                px(cdb, psub[lg], S2, S1);
+                result(S2);
+            }
+            break;
+        case VOp.cmeq:
+            if (lg == 3)
+            {
+                movXX(cdb, S1, a);
+                px(cdb, 0x76, S1, b);
+                pshuf(cdb, PSHUFD, S2, S1, 0xB1);
+                px(cdb, 0xDB, S1, S2);
+                result(S1);
+            }
+            else
+                two(cdb, p66(pcmpeq[lg]), d, a, b, true);
+            break;
+        case VOp.cmgt:
+            gt(a, b);
+            result(S1);
+            break;
+        case VOp.cmge:
+            gt(b, a);
+            invertS1();
+            result(S1);
+            break;
+        case VOp.cmhi:
+            gtu(a, b);
+            result(S1);
+            break;
+        case VOp.cmhs:
+            gtu(b, a);
+            invertS1();
+            result(S1);
+            break;
+        case VOp.cmtst:
+            movXX(cdb, S1, a);
+            px(cdb, 0xDB, S1, b);
+            zeros(cdb, S2);
+            px(cdb, lg == 3 ? 0x76 : pcmpeq[lg], S1, S2);
+            if (lg == 3)
+            {
+                pshuf(cdb, PSHUFD, S2, S1, 0xB1);
+                px(cdb, 0xDB, S1, S2);
+            }
+            invertS1();
+            result(S1);
+            break;
+        case VOp.shl, VOp.ushr, VOp.sshr:
+            movXX(cdb, d, a);
+            pshiftImm(cdb, shiftOp[lg], op == VOp.shl ? 6 : op == VOp.ushr ? 2 : 4, d, n);
+            break;
+        case VOp.ushl, VOp.sshl:
+            assert(0);
+        case VOp.fadd: two(cdb, fpfx | 0x58, d, a, b, true); break;
+        case VOp.fsub: two(cdb, fpfx | 0x5C, d, a, b, false); break;
+        case VOp.fmul: two(cdb, fpfx | 0x59, d, a, b, true); break;
+        case VOp.fdiv: two(cdb, fpfx | 0x5E, d, a, b, false); break;
+        case VOp.fsqrt:
+            xx(cdb, fpfx | 0x51, d, a);
+            defX(d);
+            break;
+        case VOp.fneg, VOp.fabs:
+            ones(cdb, S1);
+            if (op == VOp.fneg)
+                pshiftImm(cdb, lg == 3 ? 0x73 : 0x72, 6, S1, lg == 3 ? 63 : 31);   // the sign bits
+            else
+                pshiftImm(cdb, lg == 3 ? 0x73 : 0x72, 2, S1, 1);                   // all but them
+            movXX(cdb, d, a);
+            xx(cdb, op == VOp.fneg ? 0x0F57 : 0x0F54, d, S1);                     // XORPS/ANDPS
+            break;
+        case VOp.fcmeq, VOp.fcmge, VOp.fcmgt:
+        {
+            // CMPPS/CMPPD x,y,pred: EQ 0, LT 1, LE 2; a >= b as b <= a, a > b as b < a
+            const swap = op != VOp.fcmeq;
+            movXX(cdb, S1, swap ? b : a);
+            cdb.genc2(fpfx | 0xC2, modregxrmx(3, S1, swap ? a : b), op == VOp.fcmeq ? 0 : op == VOp.fcmge ? 2 : 1);
+            result(S1);
+            break;
+        }
+        case VOp.scvtf:
+            xx(cdb, 0x0F5B, d, a);                          // CVTDQ2PS
+            defX(d);
+            break;
+        case VOp.fcvtzs:
+            xx(cdb, 0xF30F5B, d, a);                        // CVTTPS2DQ
+            defX(d);
+            break;
+        case VOp.ucvtf, VOp.fcvtzu, VOp.fcvtms:
+            assert(0);
+        case VOp.uxtl, VOp.uxtl2:
+            zeros(cdb, S1);
+            movXX(cdb, S2, a);
+            px(cdb, (op == VOp.uxtl ? unpackLo : unpackHi)[lg - 1], S2, S1);
+            result(S2);
+            break;
+        case VOp.sxtl, VOp.sxtl2:
+        {
+            const unpack = (op == VOp.sxtl ? unpackLo : unpackHi)[lg - 1];
+            if (lg == 3)
+            {
+                // the sign of each lane, as its high half
+                movXX(cdb, S1, a);
+                pshiftImm(cdb, 0x72, 4, S1, 31);            // PSRAD S1,31
+                movXX(cdb, S2, a);
+                px(cdb, unpack, S2, S1);
+                result(S2);
+            }
+            else
+            {
+                // each lane twice, shifted down by its size, signed
+                movXX(cdb, S1, a);
+                px(cdb, unpack, S1, S1);
+                pshiftImm(cdb, lg == 1 ? 0x71 : 0x72, 4, S1, lg == 1 ? 8 : 16);
+                result(S1);
+            }
+            break;
+        }
+        case VOp.xtn:
+            if (lg == 2)
+                pshuf(cdb, PSHUFD, S1, a, 0x08);
+            else
+            {
+                movXX(cdb, S1, a);
+                if (lg == 0)
+                {
+                    // the low bytes of the words, packed unsigned
+                    ones(cdb, S2);
+                    pshiftImm(cdb, 0x71, 2, S2, 8);         // PSRLW S2,8
+                    px(cdb, 0xDB, S1, S2);
+                }
+                else
+                {
+                    // the low halves of the words, sign extended, packed signed
+                    pshiftImm(cdb, 0x72, 6, S1, 16);
+                    pshiftImm(cdb, 0x72, 4, S1, 16);
+                }
+                zeros(cdb, S2);
+                px(cdb, lg == 0 ? 0x67 : 0x6B, S1, S2);     // PACKUSWB/PACKSSDW
+            }
+            xx(cdb, 0xF30F7E, d, S1);                       // MOVQ d,S1: the rest zero
+            defX(d);
+            break;
+        case VOp.zero:
+            zeros(cdb, d);
+            defX(d);
+            break;
+        case VOp.dupLane:
+            if (lg == 2)
+                pshuf(cdb, PSHUFD, d, a, n * 0x55);
+            else if (lg == 3)
+                pshuf(cdb, PSHUFD, d, a, n ? 0xEE : 0x44);
+            else
+            {
+                movXX(cdb, d, a);
+                if (lg == 0)
+                    px(cdb, 0x60, d, d);
+                pshuf(cdb, PSHUFLW, d, d, 0);
+                pshuf(cdb, PSHUFD, d, d, 0);
+            }
+            break;
+        case VOp.dupGp, VOp.insGp0, VOp.lane0Gp, VOp.laneGp:
+            assert(0);
+        case VOp.zip1, VOp.zip2:
+            two(cdb, p66((op == VOp.zip1 ? unpackLo : unpackHi)[lg]), d, a, b, false);
+            if (vhalf(v))
+                xx(cdb, 0xF30F7E, d, d);                    // MOVQ d,d: the high half zero
+            break;
+        case VOp.uzp1:
+            if (d == b)
+            {
+                movXX(cdb, S1, a);
+                cdb.genc2(0x0FC6, modregxrmx(3, S1, b), 0x88);     // SHUFPS
+                result(S1);
+            }
+            else
+            {
+                movXX(cdb, d, a);
+                cdb.genc2(0x0FC6, modregxrmx(3, d, b), 0x88);
+            }
+            break;
+        case VOp.addv:
+            movXX(cdb, S1, a);
+            if (lg == 0)
+            {
+                zeros(cdb, S2);
+                px(cdb, 0xF6, S1, S2);                      // PSADBW: the sums of each 8
+                pshuf(cdb, PSHUFD, S2, S1, 0x4E);
+                px(cdb, 0xD4, S1, S2);                      // PADDQ
+                result(S1);
+                break;
+            }
+            if (lg == 1)
+            {
+                // the sums of pairs as 32 bits
+                ones(cdb, S2);
+                pshiftImm(cdb, 0x71, 2, S2, 15);            // the words 1
+                px(cdb, 0xF5, S1, S2);                      // PMADDWD
+            }
+            pshuf(cdb, PSHUFD, S2, S1, 0x4E);
+            px(cdb, 0xFE, S1, S2);
+            pshuf(cdb, PSHUFD, S2, S1, 0xB1);
+            px(cdb, 0xFE, S1, S2);
+            result(S1);
+            break;
+        case VOp.smaxv, VOp.sminv, VOp.umaxv, VOp.uminv:
+        {
+            // halves combined: 64, 32, 16 bits (and 8)
+            const ubyte o = op == VOp.smaxv ? 0xEE : op == VOp.sminv ? 0xEA : op == VOp.umaxv ? 0xDE : 0xDA;
+            movXX(cdb, S1, a);
+            pshuf(cdb, PSHUFD, S2, S1, 0x4E);
+            px(cdb, o, S1, S2);
+            pshuf(cdb, PSHUFD, S2, S1, 0xB1);
+            px(cdb, o, S1, S2);
+            pshuf(cdb, PSHUFLW, S2, S1, 0xB1);
+            px(cdb, o, S1, S2);
+            if (lg == 0)
+            {
+                movXX(cdb, S2, S1);
+                pshiftImm(cdb, 0x71, 2, S2, 8);             // PSRLW S2,8
+                px(cdb, o, S1, S2);
+            }
+            result(S1);
+            break;
+        }
+        case VOp.saddlv, VOp.uaddlv:
+            assert(0);
+        case VOp.addp:
+            pshuf(cdb, PSHUFD, S1, a, 0x4E);
+            px(cdb, 0xD4, S1, a);
+            result(S1);
+            break;
+        case VOp.none:
+            assert(0);
+    }
+    defX(d);
 }
 
 /* d = a op b, op being of the form op rm,reg, commutative if comm

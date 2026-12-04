@@ -39,10 +39,35 @@ import dmd.backend.ty;
 import dmd.backend.debugprint : tym_str;
 import dmd.backend.type;
 import dmd.backend.x86.code_x86;
-import dmd.backend.arm.cod1 : loadFromEA, storeToEA, AggregateABI, aarch64Aggregate;
+import dmd.backend.arm.cod1 : loadFromEA, storeToEA, AggregateABI;
+import cod1 = dmd.backend.arm.cod1;
 import dmd.backend.arm.cod3 : COND, genBranch, movregconstant;
 import dmd.backend.arm.instr;
 import dmd.backend.vecop;
+
+/* How an aggregate is split into registers. On x86-64, whose aggregates are not
+ * yet passed or returned in registers, in eightbytes held in general registers
+ */
+@trusted
+private AggregateABI aarch64Aggregate(type* t) nothrow
+{
+    if (!isX86)
+        return cod1.aarch64Aggregate(t);
+    AggregateABI a;
+    if (!t || !tyaggregate(t.Tty))
+        return a;
+    a.size = cast(uint)type_size(t);
+    if (a.size == 0)
+        return a;
+    if (a.size <= 16)
+    {
+        a.kind = AggregateABI.Kind.gpr;
+        a.nregs = cast(ubyte)((a.size + 7) / 8);
+    }
+    else
+        a.kind = AggregateABI.Kind.byRef;
+    return a;
+}
 
 nothrow:
 @safe:
@@ -430,7 +455,7 @@ bool lirCodegen(ref CGstate cg)
         if (!env!"DMD_NEWCG_NOCOPYPROP")
             propagateCopies();
         // the vectors made may be of values the same throughout a loop
-        const loopsDone = !isX86 && !env!"DMD_NEWCG_NOLOOPVEC" && vectorizeLoops();
+        const loopsDone = !env!"DMD_NEWCG_NOLOOPVEC" && vectorizeLoops();
         const pairsDone = !isX86 && !env!"DMD_NEWCG_NOSLP" && vectorize();
         const chainsDone = !isX86 && !env!"DMD_NEWCG_NOSLPRED" && vectorizeReductionChains();
         if ((loopsDone || pairsDone || chainsDone) && !env!"DMD_NEWCG_NOLICM")
@@ -731,7 +756,9 @@ private bool supportedElem(const(elem)* e)
             return false;
         }
         // not yet done for x86-64
-        if (isX86 && (op == OPframeptr || op == OPbsf || op == OPbsr || op == OPpopcnt))
+        if (isX86 && (op == OPframeptr || op == OPbsf || op == OPbsr || op == OPpopcnt ||
+                      op == OPdctor || op == OPddtor ||
+                      (op == OPmod || op == OPmodass) && tyfloating(e.Ety)))
         {
             whyNot = "x86 operator";
             return false;
@@ -5682,9 +5709,11 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
     if (pair)
         *pair = Pair(newVreg(RC.gp, 8), newVreg(RC.gp, 8));     // also the result if this fails
-    if (isX86 && (agg || hidden || e.Nflags & NFLhidden || e.numParams ||
-                  e.E1.Eoper == OPvar && variadic(e.E1.Vsym.Stype)))
+    if (isX86 && (agg || hidden || e.Nflags & NFLhidden || e.numParams))
     {
+        if (env!"DMD_NEWCG_WHY")
+            fprintf(stderr, "newcg-x86call: agg %d hidden %d nflhidden %d numParams %d\n", agg !is null,
+                hidden !is null, (e.Nflags & NFLhidden) != 0, e.numParams);
         fail("x86 call form");
         return newVreg(RC.gp, 8);
     }
@@ -5880,6 +5909,13 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             alignsize = 16;
         if (p.isVariadic)
             alignsize = 8;
+        if (isX86)
+        {
+            // each argument in eightbytes of its own
+            if (alignsize < 8)
+                alignsize = 8;
+            sz = (sz + 7) & ~7;
+        }
         numpara = (numpara + (alignsize - 1)) & ~(alignsize - 1);
         p.offset = numpara;
         numpara += sz;
@@ -6028,6 +6064,15 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
     }
 
+    // a variadic function is told in AL how many XMM registers hold arguments
+    if (isX86 && e.Eflags & EFLAGS_variadic)
+    {
+        uint nxmm;
+        foreach (ref p; params)
+            nxmm += (p.reg >= XMM0 && p.reg != NOREG) + (p.reg2 >= XMM0 && p.reg2 != NOREG);
+        emitIns(LOp.movi, 4, phys(0), noReg, noReg, nxmm);
+        argRegs |= pbit(0);
+    }
     auto c = emitIns(LOp.call, 0, noReg, target, noReg, cast(long)argRegs);
     c.sym = sf;
     c.target = callPad();
@@ -6725,7 +6770,7 @@ private void forUses(ref LIns i, scope void delegate(Reg) nothrow dg)
 private enum regm_t armCallClobbers = (0x7_FFFF | (1UL << 30)) |       // x0 .. x18, x30
                                       (0xFFUL << 32) | (0xFFFF_0000UL << 32);   // v0 .. v7, v16 .. v31
 /// x86-64 System V: RAX, RCX, RDX, RSI, RDI, R8 .. R11, XMM0 .. XMM15
-package(dmd.backend) enum regm_t x86CallClobberMask = 0b1111_0000_1100_0111 | (0xFFFFUL << 32);
+package(dmd.backend) enum regm_t x86CallClobberMask = 0b0000_1111_1100_0111 | (0xFFFFUL << 32);
 @trusted private regm_t callClobbers() { return isX86 ? x86CallClobberMask : armCallClobbers; }
 
 /* The registers an x86 instruction destroys that are not its operands: those of
@@ -12233,6 +12278,15 @@ private bool versionLoops()
                 foreach (j; 0 .. a.n)
                     if (a.cs[j] < 0)
                         return fails("store address");
+                // a load hoisted of what the loop stores is of the value before it, and
+                // what it points to is read before the checks of the copy taken
+                if (!i.c && !definedIn(i.b))
+                    foreach (ref ld; loads[])
+                    {
+                        const li = &ins[ld.at];
+                        if (ld.hoisted && li.a == i.b && li.imm < i.imm + i.sz && i.imm < li.imm + li.sz)
+                            return fails("store to a load hoisted");
+                    }
                 stores.push(VStore(cast(uint)n, a, i.imm, i.imm + i.sz));
             }
 
@@ -15716,6 +15770,13 @@ private bool vectorizeLoops()
                 branch(code, notCond, exitTarget, exitToLabel);
             }
 
+            // what the target does not do with a few instructions
+            if (isX86)
+                foreach (ref i; code[])
+                    if ((i.op == LOp.vq || i.op == LOp.vqg || i.op == LOp.vgq) && !sse2Has(cast(uint)i.imm) ||
+                        i.op >= LOp.vfadd && i.op <= LOp.vzip2)
+                        return fails("x86 vector operation");
+
             // commit
             foreach (ref i; code[])
                 inserts.push(Insert(start, i, false));
@@ -19058,13 +19119,13 @@ private immutable ubyte[] fpOrderAll = [32+16,32+17,32+18,32+19,32+20,32+21,32+2
                                         32+8,32+9,32+10,32+11,32+12,32+13,32+14,32+15];
 
 /* x86-64: RAX, then the argument registers from the last, then the callee saved, and
- * with the spill registers R10, R14 and R15. R11 and XMM15 are kept for the
- * instructions that need a register of their own.
+ * with the spill registers R10, R14 and R15, and XMM11 .. XMM13. R11, XMM14 and
+ * XMM15 are kept for the instructions that need registers of their own.
  */
 private immutable ubyte[] x86GpOrder = [0,9,8,1,2,6,7, 3,12,13];
 private immutable ubyte[] x86GpOrderAll = [0,10,9,8,1,2,6,7, 3,12,13,14,15];
-private immutable ubyte[] x86FpOrder = [32+8,32+9,32+10,32+11,32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
-private immutable ubyte[] x86FpOrderAll = [32+8,32+9,32+10,32+11,32+12,32+13,32+14,
+private immutable ubyte[] x86FpOrder = [32+8,32+9,32+10,32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
+private immutable ubyte[] x86FpOrderAll = [32+8,32+9,32+10,32+11,32+12,32+13,
                                            32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
 
 private __gshared bool[2] scratchAllocated;     // by RC: the spill registers are allocated as others
@@ -19088,7 +19149,6 @@ private void setAllocatable()
 @trusted
 private const(ubyte)[] regOrder(RC rc)
 {
-    if (rc == RC.fp)
     if (isX86)
     {
         if (rc == RC.fp)
@@ -19114,7 +19174,7 @@ private const(ubyte)[] regOrder(RC rc)
 private immutable ubyte[3] armGpScratch = [14, 15, 17];
 private immutable ubyte[3] armFpScratch = [32+29, 32+30, 32+31];  // no instruction has more FP operands
 private immutable ubyte[3] x86GpScratch = [10, 14, 15];
-private immutable ubyte[3] x86FpScratch = [32+12, 32+13, 32+14];
+private immutable ubyte[3] x86FpScratch = [32+11, 32+12, 32+13];
 @trusted private const(ubyte)[] gpScratch() { return isX86 ? x86GpScratch[] : armGpScratch[]; }
 @trusted private const(ubyte)[] fpScratch() { return isX86 ? x86FpScratch[] : armFpScratch[]; }
 
