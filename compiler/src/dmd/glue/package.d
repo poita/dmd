@@ -2039,7 +2039,19 @@ private FuncDeclaration[] functionsWrittenWith(Dsymbol s)
         else if (auto ad = d.isAttribDeclaration())
             ad.include(null).foreachDsymbol(&collect);
         else if (auto agg = d.isAggregateDeclaration())
+        {
             agg.members.foreachDsymbol(&collect);
+            // the functions for its TypeInfo, which are not among its members
+            if (auto sd = agg.isStructDeclaration())
+            {
+                if (sd.xeq && sd.xeq != StructDeclaration.xerreq)
+                    collect(sd.xeq);
+                if (sd.xcmp && sd.xcmp != StructDeclaration.xerrcmp)
+                    collect(sd.xcmp);
+                if (sd.xhash)
+                    collect(sd.xhash);
+            }
+        }
         else if (auto ti = d.isTemplateInstance())
         {
             if (ti is s)
