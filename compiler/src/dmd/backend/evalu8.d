@@ -1298,7 +1298,7 @@ static if (0)
                 e.Vlong = (i2 << 16) | (i1 & 0xFFFF);
                 break;
             case 8:
-                if (tyfloating(tym))
+                if (tyfloating(e.Ety))     // a complex, not a pair whose first half is a float
                 {
                     e.Vcfloat.re = cast(float)d1;
                     e.Vcfloat.im = cast(float)d2;
@@ -1318,7 +1318,7 @@ static if (0)
                 }
                 break;
             case 16:
-                if (tyfloating(tym))
+                if (tyfloating(e.Ety))
                 {
                     e.Vcdouble.re = cast(double)d1;
                     e.Vcdouble.im = cast(double)d2;
