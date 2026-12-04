@@ -119,9 +119,22 @@ else version (MARS)
     {
         void doAlign()
         {
-            if (!dsym.alignment.isDefault() && sc.func &&
-                dsym.alignment.get() > target.stackAlign() &&
-                sc.func && !dsym.isDataseg() && !dsym.isParameter() && !dsym.isField())
+            if (!sc.func || dsym.isDataseg() || dsym.isParameter() || dsym.isField())
+                return;
+            bool overaligned = !dsym.alignment.isDefault() && dsym.alignment.get() > target.stackAlign();
+            /* A local whose type is aligned beyond 16 bytes goes in the align section
+             * too where the x86 code generator cannot realign the stack for it: 32-bit
+             * code other than on macOS, and Win64, where nested functions reach the
+             * parameters homed above the return address through the realigned frame
+             */
+            const x86NoRealign = target.isX86 ? target.os != Target.OS.OSX :
+                                 target.isX86_64 && target.os == Target.OS.Windows;
+            if (!overaligned && x86NoRealign &&
+                !dsym.isReference() && !(dsym.storage_class & (STC.manifest | STC.lazy_ | STC.temp)) &&
+                dsym.type && !dsym.type.toBasetype().isTypeVector() &&     // vectors stay enregisterable
+                dsym.type.size(dsym.loc) != SIZE_INVALID)
+                overaligned = dsym.type.alignsize() > 16;     // beyond what the ABIs keep
+            if (overaligned)
             {
                 auto fd = sc.func;
                 if (!fd.alignSectionVars)

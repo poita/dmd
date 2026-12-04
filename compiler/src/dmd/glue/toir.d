@@ -1025,6 +1025,13 @@ void buildClosure(FuncDeclaration fd, ref IRState irs)
  *      https://github.com/dlang/dmd/pull/9143 was an incomplete attempt to solve this problem
  *      that was merged. It should probably be removed.
  */
+/* Returns: true if v is stored in fd's return storage instead of a place of its own
+ */
+private bool isNRVOVar(FuncDeclaration fd, VarDeclaration v)
+{
+    return fd.isNRVO && fd.nrvo_var is v;
+}
+
 package(dmd.glue)
 void buildAlignSection(FuncDeclaration fd, ref IRState irs)
 {
@@ -1034,11 +1041,12 @@ void buildAlignSection(FuncDeclaration fd, ref IRState irs)
         return;
     auto alignSectionVars = (*fd.alignSectionVars)[];
 
-    /* If they're all in a closure, don't need to build an align section
+    /* If they're all in a closure or the return storage, don't need to build an
+     * align section
      */
     foreach (v; alignSectionVars)
     {
-        if (!v.inClosure)
+        if (!v.inClosure && !isNRVOVar(fd, v))
             goto L1;
     }
     return;
@@ -1068,7 +1076,7 @@ void buildAlignSection(FuncDeclaration fd, ref IRState irs)
 
     foreach (v; alignSectionVars)
     {
-        if (v.inClosure)
+        if (v.inClosure || isNRVOVar(fd, v))
             continue;
 
         if (log) printf("align section var %s\n", v.toChars());
@@ -1083,13 +1091,16 @@ void buildAlignSection(FuncDeclaration fd, ref IRState irs)
         if (log) printf("align section field %s: offset: %i\n", &vsym.Sident[0], v.offset);
     }
 
-    // Calculate the size of the align section
-    VarDeclaration  vlast = alignSectionVars[$ - 1];
-    typeof(size(vlast.type)) lastsize;
-    lastsize = vlast.type.size();
-    bool overflow;
-    auto structsize = addu(vlast.offset, lastsize, overflow);
-    assert(!overflow && structsize <= uint.max);
+    // Calculate the size of the align section, which ends with the last variable in it
+    ulong structsize;
+    foreach (v; alignSectionVars)
+    {
+        if (v.inClosure || isNRVOVar(fd, v))
+            continue;
+        bool overflow;
+        structsize = addu(v.offset, v.type.size(), overflow);
+        assert(!overflow && structsize <= uint.max);
+    }
     if (log) printf("structsize = %d\n", cast(uint)structsize);
 
     // Add extra size so we can align it
@@ -1217,7 +1228,7 @@ uint setAlignSectionVarOffset(FuncDeclaration fd)
     // first go through and find overall alignment for the entire section
     foreach (v; (*fd.alignSectionVars)[])
     {
-        if (v.inClosure)
+        if (v.inClosure || isNRVOVar(fd, v))
             continue;
 
         /* Align and allocate space for v in the align closure

@@ -3698,9 +3698,13 @@ extern (D) bool checkNRVO(FuncDeclaration fd)
                 if (v.nestedrefs.length && fd.needsClosure())
                     return false;
 
-                // don't know if the return storage is aligned
+                /* don't know if the return storage is aligned as an explicit alignment
+                 * asks; a local in the align section for its type's alignment is
+                 * stored in the return storage instead, as the caller's storage for a
+                 * value of its type is aligned as well as the caller can
+                 */
                 mixin alignSectionVarsContains;
-                if (isAlignSectionVar(v))
+                if (isAlignSectionVar(v) && !v.alignment.isDefault())
                     return false;
 
                 // The variable type needs to be equivalent to the return type.
