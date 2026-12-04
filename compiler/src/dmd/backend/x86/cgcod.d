@@ -102,7 +102,10 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
     /* On AArch64 with optimization the code may be generated through virtual registers
      * without the register candidates cgreg_init() works out, so it is done once that fails
      */
-    const tryLir = config.target_cpu == TARGET_AArch64 && config.flags4 & CFG4optimized;
+    import dmd.backend.arm.lir : newCodegenEnabled;
+    const tryLir = (config.target_cpu == TARGET_AArch64 ||
+                    I64 && config.objfmt == OBJ_ELF && newCodegenEnabled()) &&
+                   config.flags4 & CFG4optimized;
     if (!tryLir)
         cgreg_init();
     foreach (s; globsym[])

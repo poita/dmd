@@ -58,6 +58,23 @@ Reg phys(uint r) { return r + 1; }
 bool isPhys(Reg r) { return r && r < firstVreg; }
 uint physOf(Reg r) { assert(isPhys(r)); return r - 1; }
 
+/* The code is for x86-64 rather than AArch64. There the physical registers are
+ * RAX .. R15 as 0 .. 15 and XMM0 .. XMM15 as 32 .. 47, the backend's register
+ * numbers but for the XMM registers, which the backend has as 16 .. 31.
+ */
+package(dmd.backend) __gshared bool isX86;
+
+/// The physical register of the backend's register number r
+@trusted Reg bphys(uint r) { return isX86 && r >= 16 ? phys(r + 16) : phys(r); }
+/// The bit of the backend's register r in a mask of physical registers
+@trusted ulong pbit(uint r) { return 1UL << physOf(bphys(r)); }
+/// The backend's register number of physical register p
+@trusted ubyte breg(uint p) { return cast(ubyte)(isX86 && p >= 32 ? p - 16 : p); }
+/// The register the high half of a pair is returned in: x1, or RDX
+@trusted Reg retHi() { return isX86 ? phys(2) : phys(1); }
+/// The stack pointer
+@trusted Reg spPhys() { return isX86 ? phys(4) : phys(31); }
+
 /// Register classes
 enum RC : ubyte { gp, fp }
 
@@ -201,7 +218,7 @@ struct VInfo
     bool callSaved;             // in a caller saved register, stored before and loaded after the calls it is live across
 }
 
-private __gshared
+package(dmd.backend) __gshared
 {
     Barray!LIns ins;
     Barray!VInfo vinfo;         // indexed by Reg - firstVreg
@@ -239,7 +256,7 @@ private __gshared
 
 /// The value of the environment variable `name`, looked up once
 @trusted
-private const(char)* env(string name)()
+package(dmd.backend) const(char)* env(string name)()
 {
     __gshared bool looked;
     __gshared const(char)* value;
@@ -303,6 +320,7 @@ bool lirCodegen(ref CGstate cg)
 {
     if (!enabledFor(funcsym_p.Sident.ptr))
         return false;
+    isX86 = config.target_cpu != TARGET_AArch64;
     if (!supported(cg))
     {
         if (env!"DMD_NEWCG_WHY")
@@ -376,7 +394,8 @@ bool lirCodegen(ref CGstate cg)
     if (!failed)
     {
         insertHoisted();
-        fuseFloorConverts();
+        if (!isX86)
+            fuseFloorConverts();
         if (!env!"DMD_NEWCG_NOVERSION")
         {
             versionedBlocks.setLength(0);
@@ -411,9 +430,9 @@ bool lirCodegen(ref CGstate cg)
         if (!env!"DMD_NEWCG_NOCOPYPROP")
             propagateCopies();
         // the vectors made may be of values the same throughout a loop
-        const loopsDone = !env!"DMD_NEWCG_NOLOOPVEC" && vectorizeLoops();
-        const pairsDone = !env!"DMD_NEWCG_NOSLP" && vectorize();
-        const chainsDone = !env!"DMD_NEWCG_NOSLPRED" && vectorizeReductionChains();
+        const loopsDone = !isX86 && !env!"DMD_NEWCG_NOLOOPVEC" && vectorizeLoops();
+        const pairsDone = !isX86 && !env!"DMD_NEWCG_NOSLP" && vectorize();
+        const chainsDone = !isX86 && !env!"DMD_NEWCG_NOSLPRED" && vectorizeReductionChains();
         if ((loopsDone || pairsDone || chainsDone) && !env!"DMD_NEWCG_NOLICM")
             hoistInvariants();
         if (!env!"DMD_NEWCG_NOTHREAD")
@@ -423,8 +442,11 @@ bool lirCodegen(ref CGstate cg)
         removeUnreachable();
         removeDead();
         fuseSignTests();
-        fuseMultiplyAdds();
-        fuseCompareChains();
+        if (!isX86)
+        {
+            fuseMultiplyAdds();
+            fuseCompareChains();
+        }
         foldSelectOperations();
         if (!env!"DMD_NEWCG_NODOMTEST")
         {
@@ -432,6 +454,8 @@ bool lirCodegen(ref CGstate cg)
             removeUnreachable();
             removeDead();
         }
+        if (isX86)
+            x86RepairFlags();
     }
     if (failed)
     {
@@ -459,11 +483,20 @@ bool lirCodegen(ref CGstate cg)
         dump();
     splitSpilled();
     rewriteSpills();
-    pairMemoryOps();
+    if (!isX86)
+    {
+        pairMemoryOps();
+        shrinkWrap();
+    }
     if (env!"DMD_NEWCG_RASTATS")
         printAllocationStats();
-    shrinkWrap();
-    emit(cg);
+    if (isX86)
+    {
+        import dmd.backend.x86.lirx86 : emitX86;
+        emitX86(cg);
+    }
+    else
+        emit(cg);
     finishVariables();
     if (hasTry)
     {
@@ -531,6 +564,24 @@ private bool supported(ref CGstate cg)
         return false;
     }
     whyNot = "other";
+
+    if (isX86)
+    {
+        // for now: ELF, values in registers, no exception handling
+        whyNot = "x86 return type";
+        if (tyaggregate(tyr) || config.objfmt != OBJ_ELF)
+            return false;
+        whyNot = "x86 aggregate parameter";
+        foreach (s; globsym[])
+            if ((s.Sclass == SC.fastpar || s.Sclass == SC.parameter) && tyaggregate(s.Stype.Tty))
+                return false;
+        whyNot = "x86 exception handling";
+        for (block* b = bo.startblock; b; b = b.Bnext)
+            if (b.bc == BC.try_ || b.bc == BC.finally_ || b.bc == BC.finRet || b.bc == BC.jcatch ||
+                b.bc == BC.lpad || b.Btry)
+                return false;
+        whyNot = "other";
+    }
 
     foreach (s; globsym[])
     {
@@ -677,6 +728,12 @@ private bool supportedElem(const(elem)* e)
                 import dmd.backend.debugprint : oper_str;
                 fprintf(stderr, "newcg-type: %s %s %d\n", oper_str(op), tym_str(e.Ety), cast(int)tysize(e.Ety));
             }
+            return false;
+        }
+        // not yet done for x86-64
+        if (isX86 && (op == OPframeptr || op == OPbsf || op == OPbsr || op == OPpopcnt))
+        {
+            whyNot = "x86 operator";
             return false;
         }
         switch (op)
@@ -837,7 +894,7 @@ private bool varSupported(const Symbol* s)
 
 /* Whether s is in static memory
  */
-private bool isStatic(const Symbol* s)
+package(dmd.backend) bool isStatic(const Symbol* s)
 {
     switch (s.Sclass)
     {
@@ -1429,7 +1486,7 @@ private Reg newVreg(RC rc, uint sz)
 }
 
 @trusted
-private VInfo* vi(Reg r) { return &vinfo[r - firstVreg]; }
+package(dmd.backend) VInfo* vi(Reg r) { return &vinfo[r - firstVreg]; }
 
 @trusted
 private RC rcOf(Reg r)
@@ -1551,7 +1608,7 @@ private __gshared
 }
 
 /// What a label instruction marks in its cond, besides its place
-private enum LabelMark : ubyte
+package(dmd.backend) enum LabelMark : ubyte
 {
     none,
     rangeStart,     // the start of a range of the exception table
@@ -1991,8 +2048,8 @@ private void select()
             continue;
         if (s.Sclass == SC.fastpar)
         {
-            emitIns(LOp.copy, rcOf(r) == RC.fp ? tysize(s.Stype.Tty) : 8, r, phys(s.Spreg));
-            vi(r).hint = phys(s.Spreg);
+            emitIns(LOp.copy, rcOf(r) == RC.fp ? tysize(s.Stype.Tty) : 8, r, bphys(s.Spreg));
+            vi(r).hint = bphys(s.Spreg);
         }
         else if (s.Sclass == SC.parameter)
         {
@@ -2007,12 +2064,12 @@ private void select()
         Symbol* s = av.sym;
         if (s.Sclass != SC.fastpar)
             continue;
-        emitIns(LOp.copy, 8, av.slots[0], phys(s.Spreg));
-        vi(av.slots[0]).hint = phys(s.Spreg);
+        emitIns(LOp.copy, 8, av.slots[0], bphys(s.Spreg));
+        vi(av.slots[0]).hint = bphys(s.Spreg);
         if (s.Spreg2 != NOREG)
         {
-            emitIns(LOp.copy, 8, av.slots[1], phys(s.Spreg2));
-            vi(av.slots[1]).hint = phys(s.Spreg2);
+            emitIns(LOp.copy, 8, av.slots[1], bphys(s.Spreg2));
+            vi(av.slots[1]).hint = bphys(s.Spreg2);
         }
     }
     paramEnd = cast(uint)ins.length;
@@ -2123,7 +2180,7 @@ private void select()
                 {
                     Pair p = genPair(e);
                     emitIns(LOp.copy, 8, phys(0), p.lo);
-                    emitIns(LOp.copy, 8, phys(1), p.hi);
+                    emitIns(LOp.copy, 8, retHi(), p.hi);
                     break;
                 }
                 if (tyaggregate(ty))
@@ -4691,7 +4748,7 @@ private void returnCallsInPlace()
 @trusted
 private bool tailCallable(block* b, elem* e, bool isVoid)
 {
-    if (!noLocalAddress[b.Bdfoidx] || takesLocalAddress(e) || b.Btry)
+    if (isX86 || !noLocalAddress[b.Bdfoidx] || takesLocalAddress(e) || b.Btry)
         return false;
     while (e.Eoper == OPcomma)
         e = e.E2;
@@ -5395,7 +5452,7 @@ private Reg genx(elem* e)
                 // an integer 0 is the zero register
                 Reg arm(elem* x)
                 {
-                    if (rc == RC.gp && x.Eoper == OPconst && el_tolong(x) == 0)
+                    if (rc == RC.gp && x.Eoper == OPconst && el_tolong(x) == 0 && !isX86)
                         return phys(31);
                     return gen(x);
                 }
@@ -5625,6 +5682,12 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
     if (pair)
         *pair = Pair(newVreg(RC.gp, 8), newVreg(RC.gp, 8));     // also the result if this fails
+    if (isX86 && (agg || hidden || e.Nflags & NFLhidden || e.numParams ||
+                  e.E1.Eoper == OPvar && variadic(e.E1.Vsym.Stype)))
+    {
+        fail("x86 call form");
+        return newVreg(RC.gp, 8);
+    }
     AggregateABI resAbi;
     if (agg)
     {
@@ -5732,6 +5795,11 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             continue;
         }
         const isPair = pairType(ep.Ety);
+        if (holdsAggregate(ep.Ety, ep.ET) && isX86)
+        {
+            fail("x86 aggregate argument");
+            return newVreg(RC.gp, 8);
+        }
         if (holdsAggregate(ep.Ety, ep.ET))
         {
             // in consecutive registers from p.reg
@@ -5898,7 +5966,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             if (p.reg != NOREG || i == hiddenIdx)
                 continue;
             Mem m;
-            m.base = phys(31);
+            m.base = spPhys();
             m.offset = p.offset;
             const ty = tybasic(p.e.Ety);
             if (holdsAggregate(p.e.Ety, p.e.ET))
@@ -5949,14 +6017,14 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             continue;
         }
         const ty = tybasic(p.e.Ety);
-        emitIns(LOp.copy, tyfloating(ty) ? tysize(ty) : 8, phys(p.reg), vals[i]);
-        hintCopy(vals[i], phys(p.reg));
-        argRegs |= mask(p.reg);
+        emitIns(LOp.copy, tyfloating(ty) ? tysize(ty) : 8, bphys(p.reg), vals[i]);
+        hintCopy(vals[i], bphys(p.reg));
+        argRegs |= pbit(p.reg);
         if (p.reg2 != NOREG)
         {
-            emitIns(LOp.copy, 8, phys(p.reg2), his[i]);
-            hintCopy(his[i], phys(p.reg2));
-            argRegs |= mask(p.reg2);
+            emitIns(LOp.copy, 8, bphys(p.reg2), his[i]);
+            hintCopy(his[i], bphys(p.reg2));
+            argRegs |= pbit(p.reg2);
         }
     }
 
@@ -6000,9 +6068,9 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
     if (pair)
     {
         emitIns(LOp.copy, 8, pair.lo, phys(0));
-        emitIns(LOp.copy, 8, pair.hi, phys(1));
+        emitIns(LOp.copy, 8, pair.hi, retHi());
         hintCopy(pair.lo, phys(0));
-        hintCopy(pair.hi, phys(1));
+        hintCopy(pair.hi, retHi());
         return pair.lo;
     }
     if (tyr == TYvoid || tyr == TYnoreturn || pairType(tyr) || tyaggregate(tyr))
@@ -6654,8 +6722,28 @@ private void forUses(ref LIns i, scope void delegate(Reg) nothrow dg)
 
 /* The registers a call destroys
  */
-private enum regm_t callClobbers = (0x7_FFFF | (1UL << 30)) |       // x0 .. x18, x30
-                                   (0xFFUL << 32) | (0xFFFF_0000UL << 32);   // v0 .. v7, v16 .. v31
+private enum regm_t armCallClobbers = (0x7_FFFF | (1UL << 30)) |       // x0 .. x18, x30
+                                      (0xFFUL << 32) | (0xFFFF_0000UL << 32);   // v0 .. v7, v16 .. v31
+/// x86-64 System V: RAX, RCX, RDX, RSI, RDI, R8 .. R11, XMM0 .. XMM15
+package(dmd.backend) enum regm_t x86CallClobberMask = 0b1111_0000_1100_0111 | (0xFFFFUL << 32);
+@trusted private regm_t callClobbers() { return isX86 ? x86CallClobberMask : armCallClobbers; }
+
+/* The registers an x86 instruction destroys that are not its operands: those of
+ * the fixed registers of division, the high half of a multiplication, and shifts
+ * by a register
+ */
+private regm_t x86Clobbers(ref const LIns i)
+{
+    switch (i.op)
+    {
+        case LOp.sdiv, LOp.udiv, LOp.umulh, LOp.smulh:
+            return 1 << 0 | 1 << 2;     // RAX, RDX
+        case LOp.lslv, LOp.lsrv, LOp.asrv, LOp.rorv:
+            return 1 << 1;              // RCX
+        default:
+            return 0;
+    }
+}
 
 @trusted
 private void addRange(Reg r, uint from, uint to)
@@ -18833,6 +18921,123 @@ private bool pairable(ref const LIns i, bool isLoad)
     return !(i.flags & (F.toX | F.scaled)) && !(isLoad && i.flags & F.signed && i.sz == 4);
 }
 
+/******************************* x86 flags ******************************/
+
+/* x86 instructions set the flags far more than AArch64 ones do: most arithmetic
+ * does. A comparison whose flags are read after such an instruction is made
+ * again just before the reader, of the operands as they were at the comparison.
+ */
+
+/// Whether i sets the flags as a comparison, for instructions after it to read
+package(dmd.backend) bool x86SetsFlags(LOp op)
+{
+    return op == LOp.cmp || op == LOp.cmpi || op == LOp.tsti || op == LOp.fcmp || op == LOp.fcmpz ||
+           op == LOp.ccmp || op == LOp.ccmpi;
+}
+
+/// Whether i reads the flags
+package(dmd.backend) bool x86ReadsFlags(LOp op)
+{
+    return op == LOp.bcond || op == LOp.csel || op == LOp.cset || op == LOp.fcsel ||
+           op == LOp.ccmp || op == LOp.ccmpi;
+}
+
+/// Whether x86 code of i changes the flags, other than as a comparison
+package(dmd.backend) bool x86ClobbersFlags(ref const LIns i)
+{
+    switch (i.op)
+    {
+        case LOp.nop, LOp.label, LOp.copy, LOp.movi, LOp.fmovi, LOp.lea, LOp.ld, LOp.st, LOp.ldp, LOp.stp,
+             LOp.vld, LOp.vst, LOp.cset, LOp.csel, LOp.fcsel, LOp.br, LOp.bcond, LOp.fcvt, LOp.sext, LOp.zext,
+             LOp.fadd, LOp.fsub, LOp.fmul, LOp.fdiv, LOp.fneg, LOp.fabs, LOp.fsqrt, LOp.spsub, LOp.spadd,
+             LOp.vq, LOp.vqg, LOp.vgq, LOp.mvn:
+            return false;
+        case LOp.scvtf:
+            return false;
+        case LOp.ucvtf, LOp.fcvtzu:
+            return i.op == LOp.ucvtf ? i.imm == 8 : i.sz == 8;
+        case LOp.fcvtzs:
+            return false;
+        case LOp.rev:
+            return i.sz == 2;
+        default:
+            return true;
+    }
+}
+
+@trusted
+private void x86RepairFlags()
+{
+    Barray!Insert inserts;
+    scope (exit) inserts.dtor();
+    foreach (bi; 0 .. blocks.length)
+    {
+        int prod = -1;
+        bool clobbered;
+        Reg[2] opnd;            // the producer's operands as they are at the readers
+        foreach (n; blockStart[bi] .. blockStart[bi + 1])
+        {
+            LIns* i = &ins[n];
+            if (x86ReadsFlags(i.op) && prod >= 0 && clobbered)
+            {
+                LIns p = ins[prod];
+                if (p.op == LOp.ccmp || p.op == LOp.ccmpi)
+                {
+                    fail("x86 flags of a chain");
+                    return;
+                }
+                if (opnd[0] == noReg && opnd[1] == noReg)
+                {
+                    // copies of the operands redefined since, made at the producer
+                    const Reg[2] ops = [p.a, p.b];
+                    foreach (k; 0 .. 2)
+                    {
+                        Reg r = ops[k];
+                        opnd[k] = r;
+                        if (!r)
+                            continue;
+                        bool redefined;
+                        foreach (q; prod + 1 .. n)
+                            if (ins[q].d == r || ins[q].op == LOp.ldp && ins[q].c == r ||
+                                isPhys(r) && ins[q].op == LOp.call)
+                                redefined = true;
+                        if (!redefined)
+                            continue;
+                        if (isPhys(r))
+                        {
+                            fail("x86 flags of a physical register");
+                            return;
+                        }
+                        Reg t = newVreg(rcOf(r), vi(r).sz);
+                        LIns c;
+                        c.op = LOp.copy;
+                        c.sz = rcOf(r) == RC.gp ? 8 : (vi(r).sz > p.sz ? vi(r).sz : p.sz);
+                        c.d = t;
+                        c.a = r;
+                        c.loc = p.loc;
+                        inserts.push(Insert(prod, c, true));
+                        opnd[k] = t;
+                    }
+                }
+                p.a = opnd[0];
+                p.b = opnd[1];
+                p.loc = i.loc;
+                inserts.push(Insert(cast(uint)n, p, true));
+                clobbered = false;
+            }
+            if (x86SetsFlags(i.op))
+            {
+                prod = cast(int)n;
+                clobbered = false;
+                opnd[] = noReg;
+            }
+            else if (x86ClobbersFlags(*i))
+                clobbered = true;
+        }
+    }
+    applyInserts(inserts);
+}
+
 /******************************* Allocation ******************************/
 
 /* The registers allocated, in order of preference: the caller saved first,
@@ -18851,6 +19056,16 @@ private immutable ubyte[] fpOrderAll = [32+16,32+17,32+18,32+19,32+20,32+21,32+2
                                         32+29,32+30,32+31,
                                         32+0,32+1,32+2,32+3,32+4,32+5,32+6,32+7,
                                         32+8,32+9,32+10,32+11,32+12,32+13,32+14,32+15];
+
+/* x86-64: RAX, then the argument registers from the last, then the callee saved, and
+ * with the spill registers R10, R14 and R15. R11 and XMM15 are kept for the
+ * instructions that need a register of their own.
+ */
+private immutable ubyte[] x86GpOrder = [0,9,8,1,2,6,7, 3,12,13];
+private immutable ubyte[] x86GpOrderAll = [0,10,9,8,1,2,6,7, 3,12,13,14,15];
+private immutable ubyte[] x86FpOrder = [32+8,32+9,32+10,32+11,32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
+private immutable ubyte[] x86FpOrderAll = [32+8,32+9,32+10,32+11,32+12,32+13,32+14,
+                                           32+7,32+6,32+5,32+4,32+3,32+2,32+1,32+0];
 
 private __gshared bool[2] scratchAllocated;     // by RC: the spill registers are allocated as others
 private __gshared ulong[2] allocatableMask;     // by RC: the registers of regOrder()
@@ -18874,6 +19089,13 @@ private void setAllocatable()
 private const(ubyte)[] regOrder(RC rc)
 {
     if (rc == RC.fp)
+    if (isX86)
+    {
+        if (rc == RC.fp)
+            return scratchAllocated[RC.fp] ? x86FpOrderAll : x86FpOrder;
+        return scratchAllocated[RC.gp] ? x86GpOrderAll : x86GpOrder;
+    }
+    if (rc == RC.fp)
         return scratchAllocated[RC.fp] ? fpOrderAll : fpOrder;
     return scratchAllocated[RC.gp] ? gpOrderAll : gpOrder;
 }
@@ -18881,16 +19103,20 @@ private const(ubyte)[] regOrder(RC rc)
 /* Whether physical register p may hold v: of its class, and for a 128 bit vector not
  * one of v8 .. v15, of which a call preserves only the low 64 bits
  */
-private bool allowedFor(uint p, const VInfo* v)
+@trusted private bool allowedFor(uint p, const VInfo* v)
 {
-    return allocatable(p, v.rc) && !(v.sz == 16 && p >= 32 + 8 && p < 32 + 16);
+    return allocatable(p, v.rc) && !(v.sz == 16 && p >= 32 + 8 && p < 32 + 16 && !isX86);
 }
 
 /* Registers reserved for loading and storing spilled values, unless none of their
  * class is spilled
  */
-private immutable ubyte[3] gpScratch = [14, 15, 17];
-private immutable ubyte[3] fpScratch = [32+29, 32+30, 32+31];     // no instruction has more FP operands
+private immutable ubyte[3] armGpScratch = [14, 15, 17];
+private immutable ubyte[3] armFpScratch = [32+29, 32+30, 32+31];  // no instruction has more FP operands
+private immutable ubyte[3] x86GpScratch = [10, 14, 15];
+private immutable ubyte[3] x86FpScratch = [32+12, 32+13, 32+14];
+@trusted private const(ubyte)[] gpScratch() { return isX86 ? x86GpScratch[] : armGpScratch[]; }
+@trusted private const(ubyte)[] fpScratch() { return isX86 ? x86FpScratch[] : armFpScratch[]; }
 
 private __gshared Barray!Range[64] occupied;   // sorted ranges allocated to each register
 private __gshared uint[64] occupiedMaxLen;      // the length of the longest of them
@@ -19027,7 +19253,7 @@ private bool reserveSpillRegisters(ref Barray!Reg order)
         if (!spilled)
             continue;
         scratchAllocated[rc] = false;
-        foreach (p; rc == RC.fp ? fpScratch[] : gpScratch[])
+        foreach (p; rc == RC.fp ? fpScratch : gpScratch)
         {
             auto occ = &occupied[p];
             size_t to;
@@ -19172,9 +19398,18 @@ private void allocate()
                         lastDef[p] = uint.max;
                     }
                 // the result registers
-                lastDef[0] = lastDef[1] = defPos(n);
+                lastDef[0] = lastDef[physOf(retHi())] = defPos(n);
                 lastDef[32] = lastDef[33] = defPos(n);
             }
+            if (isX86)
+                if (const m = x86Clobbers(*i))
+                    foreach (p; 0 .. 16)
+                        if (m & (1UL << p))
+                        {
+                            // as fixed as a physical register's use, unlike a call's clobber
+                            occupied[p].push(Range(defPos(n), defPos(n) + 1));
+                            lastDef[p] = uint.max;
+                        }
             if (isPhys(i.d))
                 lastDef[physOf(i.d)] = defPos(n);
         }
@@ -20510,7 +20745,7 @@ private bool movable(uint n, uint s, ref Barray!bool intact, const(uint)[] preds
 /******************************* Emission ******************************/
 
 @trusted
-private reg_t pr(Reg r)
+package(dmd.backend) reg_t pr(Reg r)
 {
     if (isPhys(r))
         return cast(reg_t)physOf(r);
@@ -21460,7 +21695,7 @@ private void dump()
     fflush(stdout);
 }
 
-@trusted private const(char)* lopName(LOp op)
+@trusted package(dmd.backend) const(char)* lopName(LOp op)
 {
     static string cases()
     {
