@@ -43,7 +43,8 @@ $(ROOT)/profilegc$(DOTEXE): extra_dflags += -profile=gc
 
 # With -release -O, which instances of the associative array druntime uses stay out
 # of line, and their size_t in mangled names, depend on the target
-TARGET_DEPENDENT := newaa\|_D4core8internal4hash
+# (blank lines are dropped too: with CRLF they sort elsewhere)
+TARGET_DEPENDENT := newaa\|_D4core8internal4hash\|^\s*$$
 $(ROOT)/both.done: $(ROOT)/%.done: $(ROOT)/%$(DOTEXE)
 	@echo Testing $*
 	@rm -f $(ROOT)/both.log $(ROOT)/both.def $(ROOT)/bothgc.log
