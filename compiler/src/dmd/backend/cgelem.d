@@ -2933,9 +2933,8 @@ private elem* eloror(elem* e, Goal goal)
         {
             if (tybasic(e.E2.Ety) == TYvoid)
             {
-                assert(!goal);
-                el_free(e);
-                return null;
+                // the value is unused, and x can have side effects
+                return optelem(el_selecte1(e), goal);
             }
             else
             {
@@ -3298,9 +3297,8 @@ private elem* elandand(elem* e, Goal goal)
         {
             if (tybasic(e.E2.Ety) == TYvoid)
             {
-                assert(!goal);
-                el_free(e);
-                return null;
+                // the value is unused, and x can have side effects
+                return optelem(el_selecte1(e), goal);
             }
             else
             {
