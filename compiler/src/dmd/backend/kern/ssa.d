@@ -271,6 +271,9 @@ private uint bsfU(ulong v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } retu
 uint binop(Op op, ubyte ty, uint a, uint b)
 {
     const bits = 8u << (ty & 3);
+    // constants take the type of the operation
+    if (isConst(a) && ins[a].ty != ty) a = konst(ty, constVal(a));
+    if (isConst(b) && ins[b].ty != ty) b = konst(ty, constVal(b));
     if (isConst(a) && isConst(b))
     {
         const x = constVal(a), y = constVal(b); const sx = sconstVal(a), sy = sconstVal(b);
@@ -351,6 +354,8 @@ uint binop(Op op, ubyte ty, uint a, uint b)
 
 uint cmpop(Cond c, ubyte ty, uint a, uint b)
 {
+    if (isConst(a) && ins[a].ty != ty) a = konst(ty, constVal(a));
+    if (isConst(b) && ins[b].ty != ty) b = konst(ty, constVal(b));
     if (isConst(a) && isConst(b))
     {
         const x = constVal(a), y = constVal(b); const sx = sconstVal(a), sy = sconstVal(b);
