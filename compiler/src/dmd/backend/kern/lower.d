@@ -978,6 +978,15 @@ private V lowerCall(elem* e)
     }
     invokeSplit();
     clobberMemory();
+    if (sf && (sf.Sflags & SFLexit) && !ehHandlers.n && !bailed)
+    {   // the call does not return: what follows is not reached
+        if (cast(ulong)B.n * nvar > (1 << 24)) { bail("too many variables"); return r; }
+        const nb = newBlock();
+        endBlock();
+        B[cur].term = Term.exit;
+        B[nb].ghost = cur;
+        sealBlock(nb); startBlock(nb);
+    }
     return r;
 }
 

@@ -80,6 +80,7 @@ enum Term : ubyte { none, jmp, br, ret, retv, sw, exit, inv }   // inv: jump aft
 
 struct Blk
 {
+    uint ghost;         // an unreachable block after a call that does not return: the block of the call, else none
     uint first, last;       // instructions [first, last) created while this block was current
     uint phiHead;           // phis, linked through phiNext
     uint predHead;          // predecessor edges, linked through edges[].next
@@ -315,6 +316,11 @@ uint binop(Op op, ubyte ty, uint a, uint b)
     if (isConst(b))
     {
         const y = constVal(b);
+        if (op == Op.xor && y == 1)
+        {   // !(a < b) => a >= b
+            if (ins[a].op == Op.cmp) return pure_(Op.cmp, ins[a].ty, ins[a].a, ins[a].b, condNot(cast(Cond)ins[a].c));
+            if (ins[a].op == Op.fcmp) return pure_(Op.fcmp, ins[a].ty, ins[a].a, ins[a].b, ins[a].c ^ condNeg);
+        }
         switch (op)
         {
             case Op.add: case Op.sub: case Op.or: case Op.xor: case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
@@ -338,6 +344,8 @@ uint binop(Op op, ubyte ty, uint a, uint b)
             case Op.and:
                 if (y == 0) return b;
                 if (y == (bits == 64 ? ulong.max : (1UL << bits) - 1)) return a;
+                // the result of a comparison is 0 or 1
+                if ((y & 1) && (ins[a].op == Op.cmp || ins[a].op == Op.fcmp)) return a;
                 break;
             default: break;
         }
@@ -415,6 +423,8 @@ uint ext(Op op, ubyte ty, uint a, uint fromBits)
         // an extension of an extension from no more bits: extend the original value once
         if ((j.op == Op.zext || (j.op == Op.sext && op == Op.sext)) && j.c <= fromBits)
             return pure_(j.op, ty, j.a, 0, j.c);
+        // the bits are clear already
+        if (op == Op.zext && j.op == Op.and && isConst(j.b) && fromBits < 64 && (constVal(j.b) >> fromBits) == 0) return a;
         // narrow loads are zero-extended to the full register by the emitter
         if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) == fromBits && fromBits < 64) return a;
         // so are the results of comparisons
@@ -427,7 +437,7 @@ uint ext(Op op, ubyte ty, uint a, uint fromBits)
 
 uint newBlock()
 {
-    Blk b; b.phiHead = none; b.predHead = none; b.hoistHead = none; b.hoistTail = none; b.loop = none; b.idom = none; b.rpo = none; b.retHi = none;
+    Blk b; b.phiHead = none; b.predHead = none; b.hoistHead = none; b.hoistTail = none; b.loop = none; b.idom = none; b.rpo = none; b.retHi = none; b.ghost = none;
     const id = B.push(b);
     const need = (id + 1) * nvar;
     if (curdef.cap < need) curdef.grow(need);
@@ -466,7 +476,8 @@ private uint readVarRec(uint var, uint blk)
     else if (B[blk].npred == 1)
         val = readVar(var, edges[B[blk].predHead].from);
     else if (B[blk].npred == 0)
-        val = konst(varTy[var], 0);                     // read of an uninitialised variable
+        val = B[blk].ghost != none ? readVar(var, B[blk].ghost)     // not reached: as where it would have come from
+                                   : konst(varTy[var], 0);          // read of an uninitialised variable
     else
     {
         const phi = newPhi(blk, var);

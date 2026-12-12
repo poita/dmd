@@ -188,6 +188,13 @@ void liveness()
     {
         const bi = rpoList[ri];
         auto blk = &B[bi];
+        /* Nothing follows the last call of a block that does not continue (a failed check, a throw
+         * out of the function): what is live around it in the layout need not survive it
+         */
+        uint lastCall = none;
+        if (blk.term == Term.exit || blk.term == Term.none)
+            foreach_reverse (p; bStart[bi] .. bEnd[bi])
+                if (ins[order[p]].op == Op.call) { lastCall = p; break; }
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             callsBefore[p] = ncalls;
@@ -210,7 +217,7 @@ void liveness()
                 case Op.call:
                     for (uint k = 0; k < i.b; k += 2) useAt(args[i.a + k], p, bi);
                     if (!calls[i.c].sym) useAt(calls[i.c].target, p, bi);
-                    ncalls++;
+                    if (p != lastCall) ncalls++;
                     break;
                 case Op.load: useAt(i.a, p, bi); break;
                 default:
