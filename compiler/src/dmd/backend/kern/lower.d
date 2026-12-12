@@ -702,6 +702,21 @@ private bool hasSideEffects(elem* e)
     }
 }
 
+/// Mach-O: the descriptor of the thread local variable whose address e is, as the call (*desc.thunk)(&desc), or null
+private Symbol* tlvCall(elem* e)
+{
+    if (e.Eoper != OPcall || e.E1.Eoper != OPind) return null;
+    // the function is the thunk read from the start of the descriptor
+    elem* f = e.E1.E1;
+    if (f.Eoper == OPind) f = f.E1;
+    if (f.Eoper == OPadd && f.E2.Eoper == OPconst && el_tolong(f.E2) == 0) f = f.E1;
+    elem* a = e.E2;
+    if (f.Eoper != OPrelconst || f.Voffset || a.Eoper != OPrelconst || a.Voffset || a.Vsym !is f.Vsym) return null;
+    Symbol* s = f.Vsym;
+    if ((s.ty() & mTYLINK) != mTYthread || isStackClass(s.Sclass)) return null;
+    return s;
+}
+
 private V lowerCall(elem* e)
 {
     V r;
@@ -717,6 +732,16 @@ private V lowerCall(elem* e)
     }
     else if (ef.Eoper != OPind) { bail("call target"); return r; }
 
+    if (a64 && config.objfmt == OBJ_MACH && !unary)
+    {
+        if (Symbol* s = tlvCall(e))
+        {   // the address of a thread local: its descriptor's thunk is called with the descriptor
+            const ps = cast(size_t)cast(void*)s;
+            r.lo = emitRaw(Op.tlsaddr, Ty.i64, 0, cast(uint)ps, cast(uint)(cast(ulong)ps >> 32), Fpinned);
+            hasCalls = true;
+            return r;
+        }
+    }
     const pbase = paramTmp.n;
     if (!unary)
     {   // the arguments, in the order they are evaluated
@@ -747,9 +772,11 @@ private V lowerCall(elem* e)
     auto fpr = FuncParamRegs_create(tyf);
     uint numpara = 0;
     int hiddenIdx = -1;
+    uint nvariadic = 0;
     if (a64)
     {
-        if ((e.Eflags & EFLAGS_variadic) || e.numParams) { paramTmp.n = pbase; argTmp.n = abase; bail("variadic call"); return r; }
+        // macOS: the variadic arguments, which come first here, all go on the stack (numParams shares its place with Eflags)
+        if (config.exe == EX_OSX64 && e.numParams && np > e.numParams - 1) nvariadic = cast(uint)np - (e.numParams - 1);
         // an aggregate returned in memory has its address passed as the last argument, in x8
         if (e.Nflags & NFLhidden) hiddenIdx = cast(int)np - 1;
         /* An aggregate argument the optimizer replaced with a plain value gets its type back
@@ -776,11 +803,19 @@ private V lowerCall(elem* e)
         reg_t r1, r2;
         if (cast(int)i == hiddenIdx)
         {
-            if (ti.kind != K.int_) { bail("hidden argument"); break; }
+            if (ti.kind != K.int_ || unary) { bail("hidden argument"); break; }
             argTmp[abase + i * 3] = 8; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = 0;
             continue;
         }
         if (a64 && !a64RegsOk(ep.Ety, ep.ET)) { bail("aggregate argument"); break; }
+        if (i < nvariadic)
+        {
+            if (ti.kind == K.agg && !tyaggregate(ep.Ety)) { bail("variadic aggregate"); break; }
+            numpara = (numpara + 7) & ~7;
+            argTmp[abase + i * 3] = NOREG; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = numpara;
+            numpara += ti.kind == K.agg ? ti.size : ti.kind == K.pair ? 16 : 8;
+            continue;
+        }
         if (FuncParamRegs_alloc(cgstate, fpr, ep.ET, ep.Ety, r1, r2))
         {
             if (r1 >= regLim || (r2 != NOREG && r2 >= regLim)) { bail("argument register"); break; }
@@ -803,6 +838,7 @@ private V lowerCall(elem* e)
     const rbase = pendTmp.n;        // (value, register) ..., then from sbase (kind, value, offset, size)
     Vec!uint* pend = &pendTmp;
     uint nreg = 0;
+    uint hiddenVal = none;          // AArch64: the address the result is written to
     // stack stores are kept apart so that they follow all evaluation
     enum : uint { PSTORE, PCOPY }
     static struct Pend { uint kind, v, off, size; ubyte ty; }
@@ -820,7 +856,10 @@ private V lowerCall(elem* e)
         {
             final switch (ti.kind)
             {
-                case K.int_: pend.push(widen(val(v.lo), ep.Ety, ti.ty)); pend.push(r1); nreg++; break;
+                case K.int_:
+                    pend.push(widen(val(v.lo), ep.Ety, ti.ty)); pend.push(r1); nreg++;
+                    if (cast(int)i == hiddenIdx) hiddenVal = pend.p[pend.n - 2];
+                    break;
                 case K.flt: pend.push(val(v.lo)); pend.push(r1); nreg++; break;
                 case K.pair:
                     if (r2 == NOREG) { bail("pair in one register"); break; }
@@ -890,13 +929,24 @@ private V lowerCall(elem* e)
         if (pendTmp[rbase + 2 * k + 1] >= fpBase) nxmm++;
     }
     pendTmp.n = rbase;
-    ci.variadic = (e.Eflags & EFLAGS_variadic) != 0;
+    ci.variadic = !a64 && (e.Eflags & EFLAGS_variadic) != 0;
     ci.nxmm = cast(ubyte)nxmm;
 
     // the result
     const ti = tinfo(e);
     reg_t q1 = NOREG, q2 = NOREG;
     if (ti.kind == K.bad) { bail("result type"); return r; }
+    if (hiddenVal != none)
+    {   // the callee need not return the address
+        if (ti.kind != K.agg && ti.kind != K.int_ && ti.kind != K.void_) { bail("result type"); return r; }
+        ci.reg1 = ci.reg2 = noReg;
+        emitRaw(Op.call, Ty.none, first, nreg * 2, calls.push(ci), Fpinned);
+        hasCalls = true;
+        if (ti.kind != K.void_) { r.lo = hiddenVal; r.addr = ti.kind == K.agg; }
+        invokeSplit();
+        clobberMemory();
+        return r;
+    }
     if (ti.kind != K.void_)
     {
         if (!a64) allocretregs(cgstate, e.Ety, e.ET, tyf, q1, q2);

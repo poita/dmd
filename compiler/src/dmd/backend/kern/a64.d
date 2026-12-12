@@ -128,7 +128,7 @@ void addImm(uint d, uint n, long imm, bool w = true)
 }
 
 /// d = the address of the symbol + off
-void symAddr(uint d, void* sym, long off)
+void symAddr(uint d, void* sym, long off, bool descriptor = false)
 {
     import dmd.backend.machobj : MachObj_isGOTRef;
     Symbol* s = cast(Symbol*)sym;
@@ -136,7 +136,7 @@ void symAddr(uint d, void* sym, long off)
     w32(0x90000000 | d);                                    // adrp d, sym@PAGE
     const isFunc = tyfunc(s.ty()) && (s.Sclass == SC.global || s.Sclass == SC.extern_ || s.Sclass == SC.comdat);
     relocs.push(Reloc(code.n, sym, 2));
-    if (config.objfmt == OBJ_MACH && (MachObj_isGOTRef(s) || isFunc))
+    if (config.objfmt == OBJ_MACH && (MachObj_isGOTRef(s) || isFunc || descriptor))
         w32(0xF9400000 | (d << 5) | d);                     // ldr d, [d, sym@GOTPAGEOFF]
     else
         w32(0x91000000 | (d << 5) | d);                     // add d, d, sym@PAGEOFF
@@ -672,6 +672,13 @@ void emitIns(uint v)
         return;
     }
     case Op.callhi: resultFrom(v, i.c >= V0 ? V31 : TB); return;
+    case Op.tlsaddr:
+        // the thunk of the descriptor gives the address in x0, and changes x16, x17 and x30 besides
+        symAddr(X0, symOf(*i), 0, true);
+        w32(0xF9400000 | (X0 << 5) | TB);               // ldr x16, [x0]
+        w32(0xD63F0000 | (TB << 5));                    // blr x16
+        resultFrom(v, X0);
+        return;
     case Op.memcpy:
     {
         const s = gp(i.b, TBASE), d = gp(i.a, TIDX);
