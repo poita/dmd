@@ -28,6 +28,7 @@ enum Op : ubyte
     nop, copy,          // copy: a = the value this one was replaced with
     konst,              // a,b = low/high 32 bits
     param,              // c = incoming physical register
+    ehreg,              // c = physical register holding a value of the unwinder at a landing pad
     phi,                // a = first operand index in phiops, b = count, c = variable (while incomplete)
     frameaddr,          // c = frame object, a = offset
     globaddr,           // b,c = Symbol*, a = offset
@@ -75,7 +76,7 @@ enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16 
 
 struct Ins { Op op; ubyte ty; ushort fl; uint a, b, c; }   // 16 bytes
 
-enum Term : ubyte { none, jmp, br, ret, retv, sw, exit }
+enum Term : ubyte { none, jmp, br, ret, retv, sw, exit, inv }   // inv: jump after a call that may unwind
 
 struct Blk
 {
@@ -86,7 +87,9 @@ struct Blk
     uint hoistHead, hoistTail;  // instructions hoisted into this block, linked through hoistNext
     Term term; bool sealed; bool reach;
     uint cond;              // br: condition; retv: value; sw: value
-    uint s0, s1;            // successors; sw: s0 = first index in swsucc, s1 = count
+    uint s0, s1;            // successors; sw, inv: s0 = first index in swsucc, s1 = count
+                            // inv: the first is where the call returns to, the others are the
+                            // handlers, innermost first, with the catch block (block*) or 0 in swval
     uint retHi;
     uint rpo, idom, loop;   // loop: innermost loop header (block id) or none
     uint memEpoch;
@@ -577,10 +580,10 @@ uint nsuccs(ref Blk b)
         case Term.none: case Term.ret: case Term.retv: case Term.exit: return 0;
         case Term.jmp: return 1;
         case Term.br: return 2;
-        case Term.sw: return b.s1;
+        case Term.sw: case Term.inv: return b.s1;
     }
 }
-uint succ(ref Blk b, uint k) { if (b.term == Term.sw) return swsucc[b.s0 + k]; return k ? b.s1 : b.s0; }
+uint succ(ref Blk b, uint k) { if (b.term == Term.sw || b.term == Term.inv) return swsucc[b.s0 + k]; return k ? b.s1 : b.s0; }
 
 bool dominates(uint a, uint b)
 {
@@ -865,7 +868,7 @@ void dce()
         const i = &ins[v];
         switch (i.op)
         {
-            case Op.konst: case Op.param: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
             case Op.phi: foreach (k; 0 .. i.b) mark(phiops[i.a + k]); break;
             case Op.call:
                 for (uint k = 0; k < i.b; k += 2) mark(args[i.a + k]);

@@ -146,7 +146,7 @@ static if (1)
         return Obj.getsegment(name, suffix, SHT_PROGBITS, SHF_ALLOC, align_ * 4);
     }
 
-    int dwarf_except_table_alloc(Symbol* s)
+    public int dwarf_except_table_alloc(Symbol* s)
     {
         //printf("dwarf_except_table_alloc('%s')\n", s.Sident.ptr);
         if (config.objfmt == OBJ_ELF)

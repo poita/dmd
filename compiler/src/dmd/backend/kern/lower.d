@@ -70,6 +70,51 @@ __gshared
     private Vec!uint inblk;          // SSA block of each input block
     private Vec!uint predsLeft;      // input predecessors not yet lowered
     private Vec!uint saveWeight;
+    private Vec!uint ehHandlers;     // SSA blocks of the handlers around the input block being lowered, innermost first
+    private Vec!long ehCatch;        // their catch blocks (block*), 0 for a finally
+    private uint ehA, ehD;           // at a landing pad: the exception object and the handler number
+    private Vec!uint ehIn;           // per input block, two each: ehA and ehD passed on by its only predecessor
+    private bool hasTry;
+}
+
+/// The block an exception enters the handler of try block t by; null if it is none the kernel knows
+private block* handlerEntry(block* t, out bool isCatch)
+{
+    if (t.bc != BC.try_ || t.Bsucc.length < 2) return null;
+    block* h = t.Bsucc[1];
+    if (h.bc == BC.jcatch) { isCatch = true; return h; }
+    if (h.bc == BC.finally_ && h.Bsucc.length >= 2 && h.Bsucc[0].bc == BC.lpad) return h.Bsucc[0];
+    return null;
+}
+
+/// The successors control really flows to from input block b
+private uint realSuccs(block* b, ref block*[2] two)
+{
+    const n = cast(uint)b.Bsucc.length;
+    switch (b.bc)
+    {
+        case BC.iftrue: if (n != 2) return 0; two[0] = b.Bsucc[0]; two[1] = b.Bsucc[1]; return 2;
+        case BC.goto_: case BC.try_: case BC.jcatch: case BC.lpad: if (n < 1) return 0; two[0] = b.Bsucc[0]; return 1;
+        case BC.finally_: if (n < 2) return 0; two[0] = b.Bsucc[1]; return 1;
+        case BC.finRet: if (!b.Bnext) return 0; two[0] = b.Bnext; return 1;
+        default: return 0;
+    }
+}
+
+/// After a call in a try block: the call ends its block, which the handlers are successors of
+private void invokeSplit()
+{
+    if (!ehHandlers.n || bailed) return;
+    if (cast(ulong)B.n * nvar > (1 << 24)) { bail("too many variables"); return; }
+    const nb = newBlock();
+    endBlock();
+    B[cur].term = Term.inv; B[cur].s0 = swsucc.n; B[cur].s1 = 1 + ehHandlers.n;
+    swsucc.push(nb); swval.push(0); addEdge(cur, nb);
+    foreach (k; 0 .. ehHandlers.n)
+    {
+        swsucc.push(ehHandlers[k]); swval.push(ehCatch[k]); addEdge(cur, ehHandlers[k]);
+    }
+    sealBlock(nb); startBlock(nb);
 }
 
 void bail(const(char)* why)
@@ -241,6 +286,8 @@ private uint classifySymbols(block* startblock)
         }
         else if (cls == SC.static_ || cls == SC.locstat || cls == SC.global || cls == SC.extern_ || cls == SC.comdat || cls == SC.comdef)
         { }
+        else if (cls == SC.pseudo && hasTry)
+        { }     // a register as the unwinder leaves it at a landing pad
         else
             bail("symbol class");
         frameObjs[i] = fo;
@@ -388,8 +435,9 @@ private uint libCall(RTLSYM id, uint a0, uint a1, uint a2, ubyte rty)
     ci.sym = cast(void*)getRtlsym(id);
     ci.reg1 = rty == Ty.none ? noReg : AX; ci.reg2 = noReg;
     const r = emitRaw(Op.call, rty, first, 6, calls.push(ci), Fpinned);
-    clobberMemory();
     hasCalls = true;
+    invokeSplit();
+    clobberMemory();
     return r;
 }
 
@@ -802,6 +850,7 @@ private V lowerCall(elem* e)
     {   // nothing is returned for an empty aggregate
         r.lo = frameAddr(newTemp(8), 0); r.addr = true;
     }
+    invokeSplit();
     clobberMemory();
     return r;
 }
@@ -888,6 +937,14 @@ private V lower(elem* e)
     case OPrelconst: r.lo = symValue(e.Vsym, e.Voffset); return r;
     case OPvar:
         if (tyfunc(tybasic(e.Ety))) { r.lo = symValue(e.Vsym, e.Voffset); return r; }
+        if (e.Vsym.Sclass == SC.pseudo)
+        {
+            const ti = tinfo(e);
+            const v = e.Vsym.Sreglsw == 0 ? ehA : e.Vsym.Sreglsw == 2 ? ehD : none;
+            if (v == none || ti.kind != K.int_ || ti.ty != ins[v].ty || e.Voffset) { bail("pseudo register"); return r; }
+            r.lo = v;
+            return r;
+        }
         goto case OPind;
     case OPind:
     {
@@ -1172,6 +1229,8 @@ private V lower(elem* e)
 /// Build SSA for the function whose blocks start at startblock. Sets `bailed` if it cannot.
 private void buildSsa(Symbol* sfunc, block* startblock)
 {
+    hasTry = false;
+    for (block* b = startblock; b; b = b.Bnext) if (b.bc == BC.try_) { hasTry = true; break; }
     const nv = classifySymbols(startblock);
     if (bailed) return;
     uint nblk = 0;
@@ -1181,6 +1240,9 @@ private void buildSsa(Symbol* sfunc, block* startblock)
         switch (b.bc)
         {
             case BC.goto_: case BC.iftrue: case BC.ret: case BC.retexp: case BC.exit: case BC.switch_: break;
+            case BC.try_: case BC.jcatch: case BC.finally_: case BC.lpad: case BC.finRet:
+                if (config.ehmethod != EHmethod.EH_DWARF) { bail("block kind"); return; }
+                break;
             default: bail("block kind"); return;
         }
     }
@@ -1190,6 +1252,7 @@ private void buildSsa(Symbol* sfunc, block* startblock)
     retReg1 = retReg2 = noReg;
     paramTmp.n = 0; argTmp.n = 0; pendTmp.n = 0;
     inblk.setLen(nblk); predsLeft.setLen(nblk); saveWeight.setLen(nblk);
+    if (hasTry) { ehIn.setLen(nblk * 2); foreach (k; 0 .. nblk * 2) ehIn[k] = none; }
     {
         uint i = 0;
         for (block* b = startblock; b; b = b.Bnext, i++)
@@ -1204,8 +1267,21 @@ private void buildSsa(Symbol* sfunc, block* startblock)
         for (block* b = startblock; b; b = b.Bnext, i++) b.Bweight = saveWeight[i];
     }
     entry = newBlock();
+    block*[2] two;
     for (block* b = startblock; b; b = b.Bnext)
-        foreach (sb; b.Bsucc[]) predsLeft[sb.Bweight]++;
+    {
+        if (!hasTry) { foreach (sb; b.Bsucc[]) predsLeft[sb.Bweight]++; continue; }
+        if (b.bc == BC.switch_) foreach (sb; b.Bsucc[]) predsLeft[sb.Bweight]++;
+        else foreach (k; 0 .. realSuccs(b, two)) predsLeft[two[k].Bweight]++;
+        // any block of a try may end up with calls that unwind to its handlers
+        for (block* t = b.Btry; t; t = t.Btry)
+        {
+            bool isCatch;
+            block* h = handlerEntry(t, isCatch);
+            if (!h) { bail("try shape"); return; }
+            predsLeft[h.Bweight]++;
+        }
+    }
 
     // entry: parameters
     sealBlock(entry); startBlock(entry);
@@ -1284,11 +1360,47 @@ private void buildSsa(Symbol* sfunc, block* startblock)
         const s0 = nsucc > 0 ? inblk[b.Bsucc[0].Bweight] : none;
         const s1 = nsucc > 1 ? inblk[b.Bsucc[1].Bweight] : none;
         elem* e = b.Belem;
+        ehHandlers.n = 0; ehCatch.n = 0; ehA = ehD = none;
+        if (hasTry) { ehA = ehIn[bi * 2]; ehD = ehIn[bi * 2 + 1]; }
+        for (block* t = b.Btry; t; t = t.Btry)
+        {
+            bool isCatch;
+            block* h = handlerEntry(t, isCatch);
+            ehHandlers.push(inblk[h.Bweight]);
+            ehCatch.push(isCatch ? cast(long)cast(size_t)cast(void*)h : 0);
+        }
         switch (b.bc)
         {
+            case BC.jcatch: case BC.lpad:
+                ehA = emitRaw(Op.ehreg, Ty.i64, 0, 0, AX, Fpinned);
+                ehD = emitRaw(Op.ehreg, Ty.i32, 0, 0, DX, Fpinned);
+                goto case BC.try_;
+            case BC.try_:
+                if (e) lower(e);
+                if (nsucc < 1) { bail("goto successors"); return; }
+                if (ehA != none && !e)
+                {   // the registers are read by the block behind an empty landing pad
+                    block* sb = b.Bsucc[0];
+                    uint np = 0;
+                    for (block* q = startblock; q; q = q.Bnext)
+                        foreach (k; 0 .. realSuccs(q, two)) if (two[k] is sb) np++;
+                    if (np == 1 && sb.bc != BC.jcatch && sb.bc != BC.lpad) { ehIn[sb.Bweight * 2] = ehA; ehIn[sb.Bweight * 2 + 1] = ehD; }
+                }
+                jumpTo(s0);
+                break;
+            case BC.finally_:
+                if (e) lower(e);
+                if (nsucc < 2) { bail("goto successors"); return; }
+                jumpTo(s1);
+                break;
+            case BC.finRet:
+                if (e) lower(e);
+                if (b.Bnext) jumpTo(inblk[b.Bnext.Bweight]);
+                else { endBlock(); B[cur].term = Term.exit; }
+                break;
             case BC.goto_:
                 if (e) lower(e);
-                if (nsucc != 1) { bail("goto successors"); return; }
+                if (nsucc != 1 && !(hasTry && nsucc == 2)) { bail("goto successors"); return; }
                 jumpTo(s0);
                 break;
             case BC.iftrue:
@@ -1365,7 +1477,16 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 return;
         }
         if (bailed) return;
-        foreach (sb; b.Bsucc[]) lowered(cast(uint)sb.Bweight);
+        if (!hasTry || b.bc == BC.switch_) foreach (sb; b.Bsucc[]) lowered(cast(uint)sb.Bweight);
+        else
+        {
+            foreach (k; 0 .. realSuccs(b, two)) lowered(cast(uint)two[k].Bweight);
+            for (block* t = b.Btry; t; t = t.Btry)
+            {
+                bool isCatch;
+                lowered(cast(uint)handlerEntry(t, isCatch).Bweight);
+            }
+        }
     }
     foreach (i; 0 .. B.n) if (!B[i].sealed) sealBlock(i);   // unreachable cycles
     phiNext.setLen(ins.n);

@@ -42,6 +42,8 @@ struct Reloc { uint at; void* sym; int addend; ubyte kind; ubyte trail; }   // k
 struct Fix { uint at; uint tgt; ubyte kind; }
 enum : ubyte { FixJmp = 1, FixLocal = 2, FixJpSkip = 4, FixShort = 8 }    // jmp not jcc; tgt is a code position, not a block; follows a `jp` over it
 struct Move { uint d; uint s; }     // d: destination register or 0x100 + slot; s: source value, or 0x8000_0000 + physical register
+/// A range of code and where the unwinder continues when a call in it throws
+struct EhSite { uint start, end; uint lpad; uint blk, handler; long bcatch; }
 struct Cfa { uint at; ubyte reg; }  // after the instruction ending at `at`: reg pushed, or (NOREG) the frame allocated
 
 __gshared
@@ -62,6 +64,7 @@ __gshared
     Vec!Reloc relocs;
     Vec!Move moves;
     Vec!Cfa cfas;
+    Vec!EhSite ehSites;      // in the order of the code, outer handlers before inner ones
     uint frameSize, usedCallee, spillBase, nSpill, npush;
 }
 
@@ -212,7 +215,7 @@ void liveness()
             auto i = &ins[v];
             switch (i.op)
             {
-                case Op.param: case Op.trap: break;
+                case Op.param: case Op.ehreg: case Op.trap: break;
                 case Op.tlsaddr: ncalls++; break;
                 case Op.phi:
                 {
@@ -599,6 +602,9 @@ JC emitCmp(uint v)
     return jc;
 }
 
+/// The scratch register of parallelMoves(): rax, but r11 where rax and rdx hold values (at landing pads)
+__gshared ubyte mvTmp = RAX;
+
 /// Emit a set of moves that conceptually happen at once
 void parallelMoves(uint first)
 {
@@ -611,7 +617,7 @@ void parallelMoves(uint first)
         if (mv[k].d < 0x100) continue;
         const slot = mv[k].d - 0x100; const s = mv[k].s;
         if (!(s & 0x8000_0000) && isFloatVal(s)) fstore(slotMem(slot), fp(s, X15), ins[s].ty);
-        else { const r = (s & 0x8000_0000) ? s & 0xFF : gp(s, RAX); if (r >= 16) fstore(slotMem(slot), r, Ty.f64); else rm(0, 0x89, true, r, slotMem(slot)); }
+        else { const r = (s & 0x8000_0000) ? s & 0xFF : gp(s, mvTmp); if (r >= 16) fstore(slotMem(slot), r, Ty.f64); else rm(0, 0x89, true, r, slotMem(slot)); }
         mv[k].d = NOREG;
     }
     // 2. register to register
@@ -641,7 +647,7 @@ void parallelMoves(uint first)
             {
                 if (mv[k].d == NOREG || srcReg(mv[k].s) == NOREG) continue;
                 const sr = srcReg(mv[k].s);
-                const tmp = sr >= 16 ? X15 : RAX;
+                const tmp = sr >= 16 ? X15 : mvTmp;
                 if (sr >= 16) fmovRR(tmp, sr); else movRR(tmp, sr);
                 foreach (j; 0 .. n) if (mv[j].d != NOREG && srcReg(mv[j].s) == sr) mv[j].s = 0x8000_0000 | tmp;
                 break;
@@ -658,7 +664,7 @@ void parallelMoves(uint first)
         if (d >= 16)
         {
             if (sflt) { const r = fp(s, d); fmovRR(d, r); }
-            else fFromGp(d, gp(s, RAX), Ty.f64);
+            else fFromGp(d, gp(s, mvTmp), Ty.f64);
         }
         else if (sflt) gpFromF(d, fp(s, X15));
         else { const r = gp(s, d); movRR(d, r); }
@@ -800,6 +806,7 @@ void resolveJumps()
     }
     foreach (ref r; relocs[]) r.at = adj(r.at);
     foreach (ref c; cfas[]) c.at = adj(c.at);
+    foreach (ref es; ehSites[]) { es.start = adj(es.start); es.end = adj(es.end); es.lpad = adj(es.lpad); }
     uint dst = 0, src = 0;
     foreach (k; 0 .. n)
     {
@@ -835,6 +842,9 @@ void emitIns(uint v)
     switch (i.op)
     {
     case Op.param: case Op.phi: return;
+    case Op.ehreg:
+        if (regOf[v] != NOREG) movRR(regOf[v], cast(ubyte)i.c); else if (slotOf[v] >= 0) rm(0, 0x89, true, cast(ubyte)i.c, slotMem(slotOf[v]));
+        return;
     case Op.add: case Op.sub: case Op.and: case Op.or: case Op.xor:
     {
         static immutable ubyte[6] opcRM = [0x01, 0x29, 0, 0x21, 0x09, 0x31];
@@ -1160,7 +1170,7 @@ void emit()
         if (!fo.local || fo.offset < 0) continue;
         globsym[s].Soffset = fo.stackParam ? frameSize + 8 * npush + 8 + fo.offset : fo.offset;
     }
-    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0;
+    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; ehSites.n = 0;
     if (code.cap < 4096) code.grow(4096);
     foreach (r; 0 .. 16) if ((usedCallee >> r) & 1) { if (r & 8) b8(0x41); b8(0x50 | (r & 7)); cfas.push(Cfa(code.n, cast(ubyte)r)); }
     if (frameSize) { addSp(frameSize, true); cfas.push(Cfa(code.n, NOREG)); }
@@ -1203,6 +1213,15 @@ void emit()
                 if (blk.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, blk.retHi));
                 parallelMoves(m0);
                 epilogue();
+                break;
+            }
+            case Term.inv:
+            {
+                const s0 = swsucc[blk.s0];
+                for (uint k = blk.s1 - 1; k >= 1; k--)
+                    ehSites.push(EhSite(blockLabel[bi], code.n, 0, bi, swsucc[blk.s0 + k], swval[blk.s0 + k]));
+                phiMoves(bi, s0);
+                if (thread(s0) != next) jmpTo(s0);
                 break;
             }
             case Term.jmp:
@@ -1281,6 +1300,17 @@ void emit()
             }
         }
     }
+    // the moves on the way from a throwing call to a handler: the unwinder leaves rax and rdx set
+    foreach (ref es; ehSites[])
+    {
+        if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
+        if (!hasPhiMoves(es.blk, es.handler)) { es.lpad = blockLabel[thread(es.handler)]; continue; }
+        es.lpad = code.n;
+        mvTmp = R11;
+        phiMoves(es.blk, es.handler);
+        mvTmp = RAX;
+        jmpTo(es.handler);
+    }
     resolveJumps();
 }
 
@@ -1332,6 +1362,42 @@ public void kernWrite(Symbol* sfunc)
         if (c.reg != NOREG) dwarf_CFA_offset(c.reg, -cast(int)cfa);
     }
     cgstate.usednteh = 0;
+    if (ehSites.n)
+    {
+        import dmd.backend.dwarfeh : dwehtable, DwEhTableEntry, actionTableInsert, writeDwarfEh;
+        import dmd.backend.dwarfdbginf : dwarf_except_table_alloc;
+        import dmd.common.outbuffer : OutBuffer;
+        cgstate.usednteh = EHtry;
+        const eseg = dwarf_except_table_alloc(sfunc);
+        OutBuffer* buf = SegData[eseg].SDbuf;
+        buf.reserve(100);
+        sfunc.Sfunc.LSDAoffset = cast(uint)buf.length();
+        dwehtable.reset();
+        OutBuffer atbuf;
+        {
+            DwEhTableEntry* d = dwehtable.push();
+            *d = DwEhTableEntry.init;
+            d.start = 0; d.end = code.n; d.prev = -1;
+        }
+        foreach (ref es; ehSites[])
+        {
+            if (es.start >= es.end) continue;
+            DwEhTableEntry* d = dwehtable.push();
+            *d = DwEhTableEntry.init;
+            d.start = es.start; d.end = es.end; d.lpad = es.lpad; d.prev = -1;
+            if (es.bcatch)
+            {
+                block* bf = cast(block*)cast(size_t)es.bcatch;
+                d.bcatch = bf;
+                uint[] pat = (*bf.actionTable)[];
+                uint offset = -1;
+                for (size_t u = pat.length; u; --u)
+                    offset = actionTableInsert(&atbuf, pat[u - 1], offset);
+                d.action = offset + 1;
+            }
+        }
+        writeDwarfEh(sfunc, eseg, buf, 0, dwehtable, atbuf);
+    }
     sfunc.Sfunc.Fflags &= ~Fnothrow;
     if (!hasCalls) sfunc.Sfunc.Fflags |= Fnothrow;
 }
