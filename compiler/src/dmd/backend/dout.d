@@ -858,9 +858,143 @@ bool exceedsElemCount(const(block)* startblock, size_t limit)
     return false;
 }
 
+
+// --- temporary IR dump for the backend kernel prototype (DMD_IRDUMP=file) ---
+import core.stdc.stdio : FILE, fopen, fwrite, fclose;
+__gshared FILE* irdumpFile; __gshared int irdumpOn = -1;
+__gshared uint[void*] irdumpGlob;
+@trusted void irW(T)(T v) nothrow { fwrite(&v, T.sizeof, 1, irdumpFile); }
+@trusted void irStr(const(char)* p) nothrow { import core.stdc.string : strlen; ushort n = cast(ushort)strlen(p); irW(n); fwrite(p, 1, n, irdumpFile); }
+@trusted void irElem(elem* e) nothrow
+{
+    const op = e.Eoper;
+    irW!ubyte(op);
+    const tyb = tybasic(e.Ety);
+    irW!ubyte(cast(ubyte)tyb);
+    uint sz = (tyb == TYstruct || tyb == TYarray) ? (e.ET ? cast(uint)type_size(e.ET) : 0) : cast(uint)(tysize(tyb) < 0 ? 0 : tysize(tyb));
+    ubyte fl = (tyfloating(tyb) ? 1 : 0) | (tyuns(tyb) ? 2 : 0) | (tyvector(tyb) ? 4 : 0);
+    irW!ubyte(fl);
+    irW!uint(sz);
+    if (op == OPvar || op == OPrelconst)
+    {
+        Symbol* sy = e.Vsym;
+        int idx;
+        if (sy.Ssymnum != SYMIDX.max && sy.Ssymnum < globsym.length && globsym[sy.Ssymnum] is sy)
+            idx = cast(int)sy.Ssymnum;
+        else
+        {
+            auto pp = cast(void*)sy in irdumpGlob;
+            if (pp) idx = -cast(int)(*pp) - 1;
+            else
+            {
+                uint id;
+                try { id = cast(uint)irdumpGlob.length; irdumpGlob[cast(void*)sy] = id; } catch (Exception) {}
+                idx = int.min + cast(int)id;     // first appearance: name follows
+            }
+        }
+        irW!int(idx);
+        irW!long(cast(long)e.Voffset);
+        if (idx < -0x4000_0000)
+        {
+            irStr(sy.Sident.ptr);
+            irW!ubyte(tyfunc(sy.ty()) ? 1 : 0);
+        }
+    }
+    else if (op == OPconst)
+    {
+        ulong[2] v = 0;
+        import core.stdc.string : memcpy;
+        memcpy(v.ptr, &e.EV, sz <= 16 ? sz : 16);
+        irW!ulong(v[0]); irW!ulong(v[1]);
+    }
+    else if (OTbinary(op)) { irElem(e.E1); irElem(e.E2); }
+    else if (OTunary(op)) irElem(e.E1);
+}
+@trusted void irDumpFunc(Symbol* sfunc, block* startblock) nothrow
+{
+    import core.stdc.stdlib : getenv;
+    if (irdumpOn < 0)
+    {
+        auto p = getenv("DMD_IRDUMP");
+        irdumpOn = p !is null;
+        if (!irdumpOn) return;
+        irdumpFile = fopen(p, "wb");
+        irW!uint(0x4B524449);
+        irW!uint(OPMAX);
+        foreach (op; 0 .. OPMAX)
+        {
+            irW!ubyte(cast(ubyte)debtab[op].length); fwrite(debtab[op].ptr, 1, debtab[op].length, irdumpFile);
+            irW!ubyte(OTbinary(op) ? 2 : OTunary(op) ? 1 : 0);
+            irW!ubyte(OTrtol(op) ? 1 : 0);
+        }
+        import core.stdc.stdlib : atexit;
+        atexit(&irDumpClose);
+    }
+    if (!irdumpOn) return;
+    irW!uint(0x434E5546);
+    irStr(sfunc.Sident.ptr);
+    irW!ubyte(cast(ubyte)tybasic(sfunc.Stype.Tnext.Tty));
+    irW!uint(cast(uint)globsym.length);
+    foreach (sy; globsym[])
+    {
+        irW!ubyte(cast(ubyte)sy.Sclass);
+        const tyb = tybasic(sy.ty());
+        irW!ubyte(cast(ubyte)tyb);
+        irW!ubyte((tyfloating(tyb) ? 1 : 0) | (tyuns(tyb) ? 2 : 0) | (tyvector(tyb) ? 4 : 0) | ((sy.Sflags & GTregcand) ? 8 : 0) | ((tyb == TYstruct || tyb == TYarray) ? 16 : 0));
+        irW!uint(cast(uint)type_size(sy.Stype));
+    }
+    uint nb = 0;
+    for (block* b = startblock; b; b = b.Bnext) b.Bweight = nb++;    // Bweight is recomputed by the optimizer
+    irW!uint(nb);
+    for (block* b = startblock; b; b = b.Bnext)
+    {
+        irW!ubyte(cast(ubyte)b.bc);
+        irW!uint(cast(uint)b.Bsucc.length);
+        foreach (sb; b.Bsucc[]) irW!uint(cast(uint)sb.Bweight);
+        if (b.bc == BC.switch_)
+        {
+            irW!uint(cast(uint)b.Bswitch.length);
+            foreach (v; b.Bswitch) irW!long(v);
+        }
+        irW!ubyte(b.Belem ? 1 : 0);
+        if (b.Belem) irElem(b.Belem);
+    }
+}
+extern (C) @trusted void irDumpClose() nothrow { if (irdumpFile) fclose(irdumpFile); }
+
+// --- temporary backend statistics (DMD_BSTAT=1) ---
+struct BStat { ulong tPre, tOpt, tCg, tPost, nFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, nOptFunc; ulong[8] hist; }
+__gshared BStat bstat; __gshared int bstatOn = -1;
+@trusted ulong bstatCountElems(const(elem)* e) nothrow
+{
+    ulong n = 0;
+    while (e) { n++; if (OTleaf(e.Eoper)) break; if (OTbinary(e.Eoper)) n += bstatCountElems(e.E2); e = e.E1; }
+    return n;
+}
+@trusted void bstatCount(block* b, ref ulong ne, ref ulong nb) nothrow
+{
+    for (; b; b = b.Bnext) { nb++; if (b.Belem) ne += bstatCountElems(b.Belem); }
+}
+@trusted extern (C) void bstatDump() nothrow
+{
+    import core.stdc.stdio;
+    with (bstat) fprintf(stderr, "BSTAT funcs %llu optfuncs %llu elemsPre %llu elemsPost %llu blkPre %llu blkPost %llu bytes %llu  cyc: pre %llu opt %llu cg %llu post %llu\n",
+        nFunc, nOptFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, tPre, tOpt, tCg, tPost);
+}
+@trusted ulong bstatTsc() nothrow { import core.sys.posix.time; timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1_000_000_000UL + ts.tv_nsec; }
+
 @trusted private
 void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
 {
+    if (bstatOn < 0)
+    {
+        import core.stdc.stdlib : getenv, atexit;
+        bstatOn = getenv("DMD_BSTAT") !is null;
+        if (bstatOn) atexit(&bstatDump);
+    }
+    ulong t0 = bstatOn ? bstatTsc() : 0;
+    ulong t1, t2, t3;
+    scope (exit) if (bstatOn) { const t4 = bstatTsc(); bstat.tPre += t1 - t0; bstat.tOpt += t2 - t1; bstat.tCg += t3 - t2; bstat.tPost += t4 - t3; bstat.nFunc++; }
     func_t* f = sfunc.Sfunc;
 
     debugb && printf("=========== writefunc %s ==================\n",sfunc.Sident.ptr);
@@ -1017,11 +1151,14 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
         config.flags4 &= ~CFG4optimized;
     }
 
+    if (irdumpOn) irDumpFunc(sfunc, bo.startblock);
+    if (bstatOn) { bstatCount(bo.startblock, bstat.nElemPre, bstat.nBlkPre); t1 = bstatTsc(); }
     if (go.mfoptim)
     {
         OPTIMIZER = 1;
         optfunc(go, bo);                    /* optimize function            */
         OPTIMIZER = 0;
+        bstat.nOptFunc++;
     }
     else
     {
@@ -1035,6 +1172,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
         }
     }
 
+    if (bstatOn) { bstatCount(bo.startblock, bstat.nElemPost, bstat.nBlkPost); t2 = bstatTsc(); }
     assert(funcsym_p == sfunc);
     const int CSEGSAVE_DEFAULT = int.max;        // some unlikely number
     int csegsave = CSEGSAVE_DEFAULT;
@@ -1057,6 +1195,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
 
     //printf("codgen()\n");
     codgen(sfunc);                  // generate code
+    if (bstatOn) { t3 = bstatTsc(); bstat.nBytes += sfunc.Ssize; }
     //printf("after codgen for %s Coffset %x\n",sfunc.Sident.ptr,Offset(cseg));
     {
         import dmd.backend.arm.lir : lirUndoBlockChanges;
