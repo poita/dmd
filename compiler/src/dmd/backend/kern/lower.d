@@ -57,6 +57,7 @@ enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoin
 __gshared
 {
     Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
+    uint frameAnchor;           // frame object the value of OPframeptr is the address of, or none
     uint nsym;                  // number of symbols in globsym
     uint maxOutArgs;            // size of the outgoing argument area
     ubyte retReg1, retReg2;     // registers of the function's result
@@ -208,7 +209,7 @@ private bool opSupported(uint op)
         case OPu64_128: case OPs64_128: case OP128_64: case OPmsw:
         case OPparam: case OPcall: case OPucall: case OPcallns: case OPucallns: case OPstrpar:
         case OPconst: case OPrelconst: case OPvar: case OPcolon: case OPstring: case OPnullptr: case OPhalt:
-        case OPpair: case OPrpair:
+        case OPpair: case OPrpair: case OPframeptr:
             return true;
         default:
             return false;
@@ -935,6 +936,11 @@ private V lower(elem* e)
         goto case OPrelconst;
     }
     case OPrelconst: r.lo = symValue(e.Vsym, e.Voffset); return r;
+    case OPframeptr:
+        // what the nested functions take the offsets (Soffset) of this function's variables from
+        if (frameAnchor == none) frameAnchor = newTemp(0);
+        r.lo = frameAddr(frameAnchor, 0);
+        return r;
     case OPvar:
         if (tyfunc(tybasic(e.Ety))) { r.lo = symValue(e.Vsym, e.Voffset); return r; }
         if (e.Vsym.Sclass == SC.pseudo)
@@ -962,7 +968,17 @@ private V lower(elem* e)
     {
         elem* lhs = e.E1;
         auto ti = tinfo(e);
-        if (ti.kind == K.void_) ti = tinfo(lhs);
+        if (ti.kind == K.void_ || ti.kind == K.bad) ti = tinfo(lhs);
+        if (ti.kind == K.agg && (lhs.Eoper == OPvar || lhs.Eoper == OPind))
+        {
+            V src = lower(e.E2);
+            if (bailed) return r;
+            const dst = joinAddr(lvalueAddr(lhs));
+            if (bailed) return r;
+            if (src.addr || src.lo != none) aggStore(dst, src, ti.size);
+            r.lo = dst; r.addr = true;
+            return r;
+        }
         if (ti.kind == K.agg || ti.kind == K.bad || ti.kind == K.void_) { bail("assignment type"); return r; }
         if (lhs.Eoper != OPvar && lhs.Eoper != OPind) { bail("assignment target"); return r; }
         V v = lower(e.E2);
@@ -1229,7 +1245,7 @@ private V lower(elem* e)
 /// Build SSA for the function whose blocks start at startblock. Sets `bailed` if it cannot.
 private void buildSsa(Symbol* sfunc, block* startblock)
 {
-    hasTry = false;
+    hasTry = false; frameAnchor = none;
     for (block* b = startblock; b; b = b.Bnext) if (b.bc == BC.try_) { hasTry = true; break; }
     const nv = classifySymbols(startblock);
     if (bailed) return;

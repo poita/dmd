@@ -1164,11 +1164,12 @@ void emit()
         off = (off + 7) & ~7;       // a leaf: the stack pointer need not be aligned
     frameSize = off;
     // nested functions find the variables by the differences of their offsets
+    const long anchor = frameAnchor != none && frameObjs[frameAnchor].offset >= 0 ? frameObjs[frameAnchor].offset : 0;
     foreach (s; 0 .. nsym)
     {
         auto fo = &frameObjs[s];
         if (!fo.local || fo.offset < 0) continue;
-        globsym[s].Soffset = fo.stackParam ? frameSize + 8 * npush + 8 + fo.offset : fo.offset;
+        globsym[s].Soffset = (fo.stackParam ? frameSize + 8 * npush + 8 + fo.offset : fo.offset) - anchor;
     }
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; ehSites.n = 0;
     if (code.cap < 4096) code.grow(4096);
