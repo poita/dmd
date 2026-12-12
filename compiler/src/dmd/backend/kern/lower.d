@@ -1405,6 +1405,7 @@ bool kernEnabled(bool optimizing)
             kernWhy = getenv("DMD_KERN_WHY") !is null;
             kernName = getenv("DMD_KERN_NAME");
             kernLog = getenv("DMD_KERN_LOG") !is null;
+            kernThenFirst = getenv("DMD_KERN_THENFIRST") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             if (kernWhy) atexit(&kernStats);

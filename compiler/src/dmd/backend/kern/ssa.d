@@ -146,6 +146,8 @@ __gshared
     Vec!uint loopEnd;        // per block: for loop headers, the largest rpo index of a block in the loop
     Vec!uint loopItems, itemNext, itemTail, loopMark;  // analyzeCfg: lists of the blocks and inner loops of each loop
     bool irreducibleCfg;
+    bool kernThenFirst;     // experiment: lay out the first successor of a branch right behind it
+    Vec!bool headerExitOnly;    // per block: for loop headers, no other block of the loop leaves it
     Vec!uint loopParent;     // per block: for loop headers, the enclosing loop header
     Vec!uint preheader;      // per block: for loop headers, the block to hoist into, or none
     Vec!uint work;
@@ -602,7 +604,7 @@ void analyzeCfg()
         const ns = nsuccs(B[b]);
         if (dfsIter[b] < ns)
         {
-            const s = succ(B[b], dfsIter[b]++);
+            const s = succ(B[b], kernThenFirst ? ns - 1 - dfsIter[b]++ : dfsIter[b]++);
             if (!dfsState[s]) { dfsState[s] = 1; dfsIter[s] = 0; dfsStack.push(s); }
         }
         else { dfsStack.n--; rpoList[npost++] = b; }
@@ -719,6 +721,23 @@ void analyzeCfg()
         else it = itemNext[it];
     }
     assert(n == npost);
+    // which loops are left only from their headers?
+    headerExitOnly.setLen(nb);
+    foreach (i; 0 .. npost)
+    {
+        const b = rpoList[i];
+        if (loopEnd[b] != none) headerExitOnly[b] = true;
+        const ns = nsuccs(B[b]);
+        for (uint L = B[b].loop; L != none; L = loopParent[L])
+        {
+            if (L == b) continue;
+            foreach (k; 0 .. ns)
+            {
+                const sr = B[succ(B[b], k)].rpo;
+                if (sr < B[L].rpo || sr > loopEnd[L]) { headerExitOnly[L] = false; break; }
+            }
+        }
+    }
 }
 
 /// Is there a cycle that is not a loop with a single entry? Then the rpo ranges do not describe the liveness.
@@ -760,6 +779,8 @@ void gvnLicm()
             }
             i.a = resolve(i.a);
             if (hasB(op)) i.b = resolve(i.b);
+            // a scaled index is the second operand of an address
+            if (op == Op.add && ins[i.a].op == Op.shl && ins[i.b].op != Op.shl) { const t = i.a; i.a = i.b; i.b = t; }
             if (!isPureOp(op)) continue;
             // value numbering
             if (hcount > (1 << (HBITS - 1))) hashReset();

@@ -9,6 +9,8 @@
 
 module dmd.backend.kern.x64;
 
+import core.stdc.string : memmove;
+
 import dmd.backend.cc;
 import dmd.backend.cdef;
 import dmd.backend.cg : tls_get_addr_sym, cseg;
@@ -36,7 +38,9 @@ enum uint xmmAlloc = 0x3FFF;
 enum X14 = 30, X15 = 31;
 
 struct Reloc { uint at; void* sym; int addend; ubyte kind; ubyte trail; }   // kind 0: call, 1: rip-relative data
-struct Fix { uint at; uint blk; }
+/// A jump to resolve: `at` is the position of its 32 bit displacement
+struct Fix { uint at; uint tgt; ubyte kind; }
+enum : ubyte { FixJmp = 1, FixLocal = 2, FixJpSkip = 4, FixShort = 8 }    // jmp not jcc; tgt is a code position, not a block; follows a `jp` over it
 struct Move { uint d; uint s; }     // d: destination register or 0x100 + slot; s: source value, or 0x8000_0000 + physical register
 struct Cfa { uint at; ubyte reg; }  // after the instruction ending at `at`: reg pushed, or (NOREG) the frame allocated
 
@@ -54,6 +58,7 @@ __gshared
     Vec!uint blockLabel;     // per block: code offset
     Vec!ubyte code;
     Vec!Fix fixups;
+    Vec!uint cutSum;         // resolveJumps: bytes cut before each jump
     Vec!Reloc relocs;
     Vec!Move moves;
     Vec!Cfa cfas;
@@ -90,7 +95,7 @@ void layout()
             return;
         }
         if (i.fl & Ffused) return;
-        pos[v] = order.n; iend[v] = order.n; regOf[v] = NOREG; slotOf[v] = -1;
+        pos[v] = order.n; iend[v] = order.n; rend[v] = order.n; regOf[v] = NOREG; slotOf[v] = -1;
         order.push(v);
     }
     bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op); }
@@ -182,6 +187,14 @@ void useAt(uint v, uint p, uint useBlk)
         if (le > e) e = le;
     }
     if (e > iend[v]) iend[v] = e;
+    /* What leaves a loop that only its header exits sees the values of the header's phis as
+     * they are at the header: such a use does not keep the phi's value of the iteration alive
+     */
+    if (i.op == Op.phi)
+    {
+        const h = blockOf[v];
+        if (!(loopEnd[h] != none && headerExitOnly[h] && B[useBlk].rpo > loopEnd[h]) && e > rend[v]) rend[v] = e;
+    }
 }
 
 void liveness()
@@ -296,7 +309,6 @@ void regalloc()
         const flt = isFloatVal(v);
         if (i.op == Op.phi)
         {   // a phi at a loop header keeps its register until the moves on the back edges
-            rend[v] = iend[v];
             for (uint e = B[blockOf[v]].predHead; e != none; e = edges[e].next)
             {
                 const pr = edges[e].from;
@@ -331,9 +343,13 @@ void regalloc()
         // the phi keeps the register reserved up to its back edges
         if (want[v] != none && !(i.fl & Ffused))
         {
-            const ph = want[v];
+            uint ph = want[v];
+            // on the way into a merge phi that is itself on the way into a loop phi
+            if (pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi) ph = want[ph];
             if (pos[ph] < p && regOf[ph] < 16 && rend[ph] <= p && takenUntil[ph] <= p && iend[v] <= iend[ph] && iend[ph] > p
-                && (i.op != Op.phi || phiTakeoverOk(v, ph, p)))
+                && (i.op != Op.phi || phiTakeoverOk(v, ph, p))
+                // a value computed in the header itself would overwrite what a use after the loop reads
+                && (blockOf[v] != blockOf[ph] || loopEnd[blockOf[ph]] == none || iend[ph] <= bEnd[rpoList[loopEnd[blockOf[ph]]]]))
             {
                 regOf[v] = regOf[ph]; ins[ph].fl |= Fnospill; takenUntil[ph] = iend[v];
                 if (i.op == Op.phi) rend[v] = iend[v];
@@ -703,29 +719,99 @@ bool testOnly(uint b)
 /// An empty block that only jumps on, with nothing to move on the way, is skipped
 bool isTrampoline(uint b) { return bStart[b] == bEnd[b] && B[b].term == Term.jmp && B[b].s0 != b && !hasPhiMoves(b, B[b].s0); }
 uint thread(uint b) { uint n = 0; while (isTrampoline(b) && n++ < 64) b = B[b].s0; return b; }
-void jmpTo(uint blk) { b8(0xE9); fixups.push(Fix(code.n, thread(blk))); b32(0); }
+void jmpTo(uint blk) { b8(0xE9); fixups.push(Fix(code.n, thread(blk), FixJmp)); b32(0); }
 
 /// Jump to blk if jc holds. With blk == none the target is the place patchHere() is called at next.
 __gshared uint[2] patchAt; __gshared uint npatch;
 void jcc(JC jc, uint blk)
 {
-    void one(uint cc)
+    void one(uint cc, ubyte kind)
     {
         b8(0x0F); b8(0x80 | cc);
-        if (blk == none) patchAt[npatch++] = code.n; else fixups.push(Fix(code.n, thread(blk)));
+        if (blk == none) patchAt[npatch++] = fixups.push(Fix(code.n, none, kind | FixLocal));
+        else fixups.push(Fix(code.n, thread(blk), kind));
         b32(0);
     }
     final switch (jc.kind)
     {
-        case 0: one(jc.cc); break;
-        case 1: b8(0x7A); b8(6); one(0x4); break;       // jp over; je
-        case 2: one(0xA); one(0x5); break;              // jp; jne
+        case 0: one(jc.cc, 0); break;
+        case 1: b8(0x7A); b8(6); one(0x4, FixJpSkip); break;    // jp over; je
+        case 2: one(0xA, 0); one(0x5, 0); break;                // jp; jne
     }
 }
 void patchHere()
 {
-    foreach (k; 0 .. npatch) *cast(int*)(code.p + patchAt[k]) = cast(int)(code.n - (patchAt[k] + 4));
+    foreach (k; 0 .. npatch) fixups[patchAt[k]].tgt = code.n;
     npatch = 0;
+}
+
+/// Resolve the jumps, in their short forms where the targets are near
+void resolveJumps()
+{
+    const n = fixups.n;
+    if (!n) return;
+    uint total = 0;
+    cutSum.setLen(n + 1);
+    foreach (k; 0 .. n)
+    {
+        auto f = &fixups[k];
+        cutSum[k] = total;
+        const t = (f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt];
+        const long d = cast(long)t - (f.at + 4);
+        const len = (f.kind & FixJmp) ? 3 : 4;
+        // other jumps getting shorter only brings the target nearer
+        if (d >= 0 ? d <= 127 : d + len >= -128) { f.kind |= FixShort; total += len; }
+    }
+    cutSum[n] = total;
+    if (!total)
+    {
+        foreach (k; 0 .. n)
+        {
+            const f = fixups[k];
+            *cast(int*)(code.p + f.at) = cast(int)(((f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt]) - (f.at + 4));
+        }
+        return;
+    }
+    // position x after the bytes cut before it are gone
+    uint adj(uint x)
+    {
+        uint lo = 0, hi = n;        // the number of jumps whose cuts start before x
+        while (lo < hi)
+        {
+            const mid = (lo + hi) / 2;
+            const cs = fixups[mid].at + ((fixups[mid].kind & FixJmp) ? 1 : 0);
+            if (cs < x) lo = mid + 1; else hi = mid;
+        }
+        return x - cutSum[lo];
+    }
+    foreach (k; 0 .. n)
+    {
+        const f = fixups[k];
+        const t = adj((f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt]);
+        const at = adj(f.at);
+        if (!(f.kind & FixShort)) *cast(int*)(code.p + f.at) = cast(int)(t - (at + 4));
+        else if (f.kind & FixJmp) { code[f.at - 1] = 0xEB; code[f.at] = cast(ubyte)(t - (at + 1)); }
+        else
+        {
+            code[f.at - 2] = 0x70 | (code[f.at - 1] & 0xF);
+            code[f.at - 1] = cast(ubyte)(t - at);
+            if (f.kind & FixJpSkip) code[f.at - 3] = 2;
+        }
+    }
+    foreach (ref r; relocs[]) r.at = adj(r.at);
+    foreach (ref c; cfas[]) c.at = adj(c.at);
+    uint dst = 0, src = 0;
+    foreach (k; 0 .. n)
+    {
+        const f = fixups[k];
+        if (!(f.kind & FixShort)) continue;
+        const cs = f.at + ((f.kind & FixJmp) ? 1 : 0);
+        if (dst != src) memmove(code.p + dst, code.p + src, cs - src);
+        dst += cs - src;
+        src = cs + ((f.kind & FixJmp) ? 3 : 4);
+    }
+    memmove(code.p + dst, code.p + src, code.n - src);
+    code.n -= total;
 }
 
 void addSp(uint n, bool sub)
@@ -1035,6 +1121,7 @@ void emit()
 {
     // frame: outgoing stack arguments, locals that live in memory, spill slots
     uint off = (maxOutArgs + 7) & ~7;
+    bool align16 = false;
     foreach (v; 0 .. ins.n)
     {
         auto i = &ins[v];
@@ -1049,6 +1136,7 @@ void emit()
         auto fo = &frameObjs[s];
         if (fo.stackParam || fo.offset != -2) continue;
         const al = fo.alignment >= 16 ? 16 : 8;
+        if (al == 16) align16 = true;
         off = (off + al - 1) & ~(al - 1);
         fo.offset = off;
         off += (fo.size + 7) & ~7;
@@ -1057,8 +1145,13 @@ void emit()
     spillBase = off;
     off += nSpill * 8;
     npush = popcntU(usedCallee);
-    off = (off + 15) & ~15;
-    if (((8 + 8 * npush + off) & 15) != 0) off += 8;
+    if (hasCalls || align16)
+    {
+        off = (off + 15) & ~15;
+        if (((8 + 8 * npush + off) & 15) != 0) off += 8;
+    }
+    else
+        off = (off + 7) & ~7;       // a leaf: the stack pointer need not be aligned
     frameSize = off;
     // nested functions find the variables by the differences of their offsets
     foreach (s; 0 .. nsym)
@@ -1172,14 +1265,14 @@ void emit()
                     const t = swsucc[blk.s0 + 1 + k];
                     if (hasPhiMoves(bi, t))
                     {   // jne over the moves and the jump
-                        b8(0x0F); b8(0x85); const at = code.n; b32(0);
+                        b8(0x0F); b8(0x85); const fx = fixups.push(Fix(code.n, none, FixLocal)); b32(0);
                         phiMoves(bi, t);
                         jmpTo(t);
-                        *cast(int*)(code.p + at) = cast(int)(code.n - (at + 4));
+                        fixups[fx].tgt = code.n;
                         // the moves may have used rax
                         movRR(RAX, gp(blk.cond, RAX));
                     }
-                    else { b8(0x0F); b8(0x84); fixups.push(Fix(code.n, thread(t))); b32(0); }
+                    else { b8(0x0F); b8(0x84); fixups.push(Fix(code.n, thread(t), 0)); b32(0); }
                 }
                 const dflt = swsucc[blk.s0];
                 phiMoves(bi, dflt);
@@ -1188,7 +1281,7 @@ void emit()
             }
         }
     }
-    foreach (k; 0 .. fixups.n) { const f = fixups[k]; *cast(int*)(code.p + f.at) = cast(int)(blockLabel[f.blk] - (f.at + 4)); }
+    resolveJumps();
 }
 
 /// Allocate registers and generate the code of the function in SSA form into this module's buffer
