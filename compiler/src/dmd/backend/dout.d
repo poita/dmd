@@ -1153,7 +1153,23 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
 
     if (irdumpOn) irDumpFunc(sfunc, bo.startblock);
     if (bstatOn) { bstatCount(bo.startblock, bstat.nElemPre, bstat.nBlkPre); t1 = bstatTsc(); }
-    if (go.mfoptim)
+    bool kern = false;
+    {
+        import dmd.backend.kern.lower : kernEnabled, kernBuild;
+        if (eecontext.EEcompile != 1 && kernEnabled(go.mfoptim != 0))
+        {
+            import dmd.backend.blockopt : bc_goal;
+            // canonicalize the trees
+            for (block* b = bo.startblock; b; b = b.Bnext)
+                if (b.Belem)
+                    b.Belem = doptelem(b.Belem, bc_goal(b.bc) | Goal.struct_);
+            kern = kernBuild(sfunc, bo.startblock);
+        }
+    }
+    if (kern)
+    {
+    }
+    else if (go.mfoptim)
     {
         OPTIMIZER = 1;
         optfunc(go, bo);                    /* optimize function            */
@@ -1194,7 +1210,13 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     }
 
     //printf("codgen()\n");
-    codgen(sfunc);                  // generate code
+    if (kern)
+    {
+        import dmd.backend.kern.x64 : kernWrite;
+        kernWrite(sfunc);
+    }
+    else
+        codgen(sfunc);                  // generate code
     if (bstatOn) { t3 = bstatTsc(); bstat.nBytes += sfunc.Ssize; }
     //printf("after codgen for %s Coffset %x\n",sfunc.Sident.ptr,Offset(cseg));
     {
@@ -1254,7 +1276,8 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
      * are relative to the frame pointer.
      * Necessary for nested function access to lexically enclosing frames.
      */
-     cod3_adjSymOffsets(cgstate);
+     if (!kern)
+        cod3_adjSymOffsets(cgstate);
 
     if (symbol_iscomdat2(sfunc))         // if generated a COMDAT
     {

@@ -1,0 +1,1478 @@
+/**
+ * Fast backend kernel: lowering of the elem trees of a function to SSA, and the
+ * driver that decides which functions the kernel compiles.
+ *
+ * A function using anything the kernel does not handle is left to the
+ * optimizer and the tree code generator: lowering reports it with `bail()` and
+ * has no effect outside this module's own tables.
+ *
+ * Copyright:   Copyright (C) 2026 by The D Language Foundation, All Rights Reserved
+ * License:     $(LINK2 https://www.boost.org/LICENSE_1_0.txt, Boost License 1.0)
+ * Source:      $(LINK2 https://github.com/dlang/dmd/blob/master/compiler/src/dmd/backend/kern/lower.d, backend/kern/lower.d)
+ */
+
+module dmd.backend.kern.lower;
+
+import core.stdc.stdio;
+import core.stdc.stdlib : getenv, atexit;
+import core.stdc.string : strcmp, strncmp, strlen;
+
+import dmd.backend.cc;
+import dmd.backend.cdef;
+import dmd.backend.cg : tls_get_addr_sym;
+import dmd.backend.code;
+import dmd.backend.el;
+import dmd.backend.global;
+import dmd.backend.oper;
+import dmd.backend.rtlsym;
+import dmd.backend.symbol;
+import dmd.backend.ty;
+import dmd.backend.type;
+import dmd.backend.x86.code_x86;
+import dmd.backend.x86.cod1 : FuncParamRegs_create, FuncParamRegs_alloc, paramsize;
+import dmd.backend.x86.cod3 : allocretregs;
+import dmd.backend.x86.cgcod : cgstate;
+import dmd.backend.ee : eecontext;
+import dmd.backend.debugprint : oper_str;
+
+import dmd.backend.kern.ssa;
+
+nothrow:
+
+/// What a local symbol or a temporary of the kernel is
+struct FrameObj
+{
+    ubyte state;        // 0 in memory, 1 SSA variable, 2 pair of SSA variables
+    ubyte ty;           // state 1: type of the variable
+    bool local;         // a stack variable of this function
+    bool stackParam;    // passed on the stack: lives in the caller's frame
+    uint var;           // first SSA variable
+    uint size;
+    uint alignment;
+    int offset;         // frame offset (set by the emitter); stack parameters: offset among the incoming arguments
+}
+
+enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoing argument area
+
+__gshared
+{
+    Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
+    uint nsym;                  // number of symbols in globsym
+    uint maxOutArgs;            // size of the outgoing argument area
+    ubyte retReg1, retReg2;     // registers of the function's result
+    bool hasCalls;
+    bool bailed;
+    const(char)* bailWhy;
+
+    private Vec!(elem*) paramTmp;
+    private Vec!uint argTmp;
+    private Vec!uint pendTmp;
+    private Vec!uint inblk;          // SSA block of each input block
+    private Vec!uint predsLeft;      // input predecessors not yet lowered
+    private Vec!uint saveWeight;
+}
+
+void bail(const(char)* why)
+{
+    if (!bailed) { bailed = true; bailWhy = why; }
+}
+
+// ---------------------------------------------------------------- types
+
+enum K : ubyte { void_, int_, flt, pair, agg, bad }
+struct TI { K kind; ubyte ty; uint size; }
+
+TI tinfo(tym_t ety, type* et)
+{
+    const tyb = tybasic(ety);
+    if (tyb == TYvoid || tyb == TYnoreturn) return TI(K.void_, Ty.none, 0);
+    if (tyb == TYstruct || tyb == TYarray)
+    {
+        if (!et) return TI(K.bad, Ty.none, 0);
+        return TI(K.agg, Ty.i64, cast(uint)type_size(et));
+    }
+    if (tyvector(tyb)) return TI(K.bad, Ty.none, 0);
+    const sz = tysize(tyb);
+    if (tyfloating(tyb))
+    {
+        if (tyb == TYfloat || tyb == TYifloat) return TI(K.flt, Ty.f32, 4);
+        if (tyb == TYdouble || tyb == TYidouble || tyb == TYdouble_alias) return TI(K.flt, Ty.f64, 8);
+        return TI(K.bad, Ty.none, 0);
+    }
+    switch (sz)
+    {
+        case 1: return TI(K.int_, Ty.i8, 1);
+        case 2: return TI(K.int_, Ty.i16, 2);
+        case 4: return TI(K.int_, Ty.i32, 4);
+        case 8: return TI(K.int_, Ty.i64, 8);
+        case 16: return TI(K.pair, Ty.i64, 16);
+        default: return TI(K.bad, Ty.none, 0);
+    }
+}
+TI tinfo(elem* e) { return tinfo(e.Ety, e.ET); }
+
+ubyte ityOfSize(uint sz) { switch (sz) { case 1: return Ty.i8; case 2: return Ty.i16; case 4: return Ty.i32; default: return Ty.i64; } }
+
+private bool isStackClass(SC c)
+{
+    return c == SC.auto_ || c == SC.register || c == SC.fastpar || c == SC.parameter || c == SC.regpar ||
+           c == SC.shadowreg || c == SC.bprel || c == SC.pseudo || c == SC.stack;
+}
+
+private uint localIndex(Symbol* s)
+{
+    const n = s.Ssymnum;
+    if (n < nsym && globsym[n] is s && frameObjs[cast(uint)n].local) return cast(uint)n;
+    return none;
+}
+
+// ---------------------------------------------------------------- which symbols become SSA variables
+
+private void access(Symbol* s, targ_size_t off, TI ti, bool write)
+{
+    const si = localIndex(s);
+    if (si == none) return;
+    auto fo = &frameObjs[si];
+    if (fo.state == 1)
+    {
+        // an integer may be read in part (its low bytes)
+        const partial = !write && ti.kind == K.int_ && !isFloat(fo.ty) && ti.size < fo.size;
+        if (off != 0 || (ti.kind != K.int_ && ti.kind != K.flt) || (ti.size != fo.size && !partial) || isFloat(ti.ty) != isFloat(fo.ty))
+            fo.state = 0;
+    }
+    else if (fo.state == 2)
+    {
+        if (!((off == 0 && ti.kind == K.pair) || ((off == 0 || off == 8) && ti.kind == K.int_ && (ti.size == 8 || !write))))
+            fo.state = 0;
+    }
+}
+
+private bool opSupported(uint op)
+{
+    switch (op)
+    {
+        case OPadd: case OPmin: case OPmul: case OPdiv: case OPmod: case OPshr: case OPshl: case OPand: case OPxor: case OPor: case OPashr:
+        case OPnot: case OPbool: case OPcom: case OPcond: case OPcomma: case OPoror: case OPandand: case OPind: case OPaddr: case OPneg: case OPuadd:
+        case OPvoid: case OPabs: case OPsqrt: case OPmemcpy: case OPmemcmp: case OPmemset:
+        case OPbsf: case OPbsr: case OPbswap: case OProl: case OPror: case OPbtst:
+        case OPstreq: case OPnegass: case OPpostinc: case OPpostdec: case OPeq:
+        case OPaddass: case OPminass: case OPmulass: case OPdivass: case OPmodass: case OPshrass: case OPshlass: case OPandass: case OPxorass: case OPorass: case OPashrass:
+        case OPle: case OPgt: case OPlt: case OPge: case OPeqeq: case OPne:
+        case OPd_s32: case OPs32_d: case OPd_u32: case OPu32_d: case OPd_s64: case OPs64_d: case OPd_u64: case OPu64_d: case OPd_f: case OPf_d:
+        case OPs16_32: case OPu16_32: case OP32_16: case OPu8_16: case OPs8_16: case OP16_8: case OPu32_64: case OPs32_64: case OP64_32:
+        case OPu64_128: case OPs64_128: case OP128_64: case OPmsw:
+        case OPparam: case OPcall: case OPucall: case OPcallns: case OPucallns: case OPstrpar:
+        case OPconst: case OPrelconst: case OPvar: case OPcolon: case OPstring: case OPnullptr: case OPhalt:
+        case OPpair: case OPrpair:
+            return true;
+        default:
+            return false;
+    }
+}
+
+private void scan(elem* e, bool write = false)
+{
+    for (;;)
+    {
+        const op = e.Eoper;
+        if (!opSupported(op)) { bail(oper_str(op)); return; }
+        if (OTbinary(op))
+        {
+            scan(e.E1, OTassign(op) != 0);
+            e = e.E2;
+            write = false;
+            continue;
+        }
+        if (OTunary(op))
+        {
+            elem* e1 = e.E1;
+            if (op == OPind && e1.Eoper == OPrelconst && localIndex(e1.Vsym) != none)
+            {   // *(&local): an access of the local
+                access(e1.Vsym, e1.Voffset, tinfo(e), write || OTassign(op));
+                return;
+            }
+            if (OTassign(op)) { scan(e1, true); return; }
+            e = e1;
+            write = false;
+            continue;
+        }
+        if (op == OPrelconst)
+        {
+            const si = localIndex(e.Vsym);
+            if (si != none) frameObjs[si].state = 0;
+        }
+        else if (op == OPvar)
+            access(e.Vsym, e.Voffset, tinfo(e), write);
+        return;
+    }
+}
+
+/// Fill frameObjs for the symbols of globsym. Returns the number of SSA variables.
+private uint classifySymbols(block* startblock)
+{
+    nsym = cast(uint)globsym.length;
+    frameObjs.setLen(nsym);
+    foreach (i; 0 .. nsym)
+    {
+        Symbol* s = globsym[i];
+        FrameObj fo;
+        const cls = s.Sclass;
+        fo.offset = -1;
+        if (cls == SC.auto_ || cls == SC.register || cls == SC.fastpar || cls == SC.parameter)
+        {
+            fo.local = true;
+            fo.stackParam = cls == SC.parameter;
+            const ti = tinfo(s.ty(), s.Stype);
+            fo.size = cast(uint)type_size(s.Stype);
+            fo.alignment = Symbol_Salignsize(*s);
+            if (fo.alignment > 16) bail("alignment");
+            if (tyvector(tybasic(s.ty()))) bail("vector variable");
+            if (s.ty() & mTYvolatile) fo.state = 0;
+            else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
+            else if (ti.kind == K.pair) fo.state = 2;
+            if (cls == SC.fastpar)
+            {
+                const r1 = s.Spreg, r2 = s.Spreg2;
+                if (r1 >= 32) bail("fastpar register");
+                if (fo.state == 1 && (r2 != NOREG || (r1 >= XMM0) != isFloat(fo.ty))) fo.state = 0;
+                if (fo.state == 2 && (r2 >= XMM0 || r1 >= XMM0)) fo.state = 0;
+                if (r2 != NOREG && r2 >= 32) bail("fastpar register");
+            }
+        }
+        else if (cls == SC.static_ || cls == SC.locstat || cls == SC.global || cls == SC.extern_ || cls == SC.comdat || cls == SC.comdef)
+        { }
+        else
+            bail("symbol class");
+        frameObjs[i] = fo;
+    }
+    if (bailed) return 0;
+    for (block* b = startblock; b; b = b.Bnext)
+    {
+        if (b.Belem) scan(b.Belem);
+        if (bailed) return 0;
+    }
+    uint nv = 0;
+    varTy.n = 0;
+    foreach (i; 0 .. nsym)
+    {
+        auto fo = &frameObjs[i];
+        if (fo.state == 1) { fo.var = nv++; varTy.push(fo.ty); }
+        else if (fo.state == 2) { fo.var = nv; nv += 2; varTy.push(Ty.i64); varTy.push(Ty.i64); }
+    }
+    return nv;
+}
+
+private uint newTemp(uint size, uint alignment = 8)
+{
+    FrameObj fo;
+    fo.local = true; fo.size = size; fo.alignment = alignment; fo.offset = -1;
+    return frameObjs.push(fo);
+}
+
+// ---------------------------------------------------------------- values
+
+/// The value of a tree: one or two SSA values, or (addr) the address of an aggregate in memory
+struct V { uint lo = none, hi = none; bool addr; }
+
+private uint val(uint v) { return v == none ? konst(Ty.i64, 0) : v; }
+
+private uint frameAddr(uint obj, int off) { return pure_(Op.frameaddr, Ty.i64, cast(uint)off, 0, obj); }
+
+/// Address of symbol s as a base and an offset
+private Addr symAddr(Symbol* s, targ_size_t offset)
+{
+    const long off = cast(long)offset;
+    if (off != cast(int)off) { bail("symbol offset"); return Addr(konst(Ty.i64, 0), 0); }
+    const si = localIndex(s);
+    if (si != none) return Addr(frameAddr(si, 0), cast(int)off);
+    if (isStackClass(s.Sclass)) { bail("variable of another frame"); return Addr(konst(Ty.i64, 0), 0); }
+    if ((s.ty() & mTYthread) || s.Sfl == FL.tlsdata) { bail("thread local"); return Addr(konst(Ty.i64, 0), 0); }
+    const p = cast(size_t)cast(void*)s;
+    return Addr(pure_(Op.globaddr, Ty.i64, 0, cast(uint)p, cast(uint)(cast(ulong)p >> 32)), cast(int)off);
+}
+
+/// Address of symbol s as a value
+private uint symValue(Symbol* s, targ_size_t offset)
+{
+    const a = symAddr(s, offset);
+    if (bailed) return a.base;
+    const i = &ins[a.base];
+    return pure_(i.op, Ty.i64, cast(uint)a.off, i.b, i.c);
+}
+
+private bool safeToOverread(uint base)
+{
+    return ins[base].op == Op.frameaddr && ins[base].c != outObj && !frameObjs[ins[base].c].stackParam;
+}
+
+/// An aggregate held in registers, put in memory: gives its address
+private uint aggToMemory(V v)
+{
+    if (v.addr) return v.lo;
+    const t = newTemp(16);
+    const fa = frameAddr(t, 0);
+    if (v.lo != none) store(isFloat(ins[v.lo].ty) ? ins[v.lo].ty : Ty.i64, Addr(fa, 0), v.lo);
+    if (v.hi != none) store(isFloat(ins[v.hi].ty) ? ins[v.hi].ty : Ty.i64, Addr(fa, 8), v.hi);
+    return fa;
+}
+
+/// An aggregate of `size` bytes, as the one or two values that go in registers reg1 and reg2
+private V aggToRegs(V v, uint size, reg_t reg1, reg_t reg2)
+{
+    if (!v.addr) return v;
+    Addr a = splitAddr(v.lo);
+    const n1 = size < 8 ? size : 8;
+    const n2 = size > 8 ? size - 8 : 0;
+    bool exact(uint n, reg_t r) { return r >= XMM0 ? (n == 4 || n == 8) : (n == 1 || n == 2 || n == 4 || n == 8); }
+    if (!safeToOverread(a.base) && (!exact(n1, reg1) || (reg2 != NOREG && !exact(n2, reg2))))
+    {   // copy to a temporary that may be read in whole registers
+        const t = newTemp(16);
+        const fa = frameAddr(t, 0);
+        emitRaw(Op.memcpy, Ty.none, fa, joinAddr(a), size, Fpinned);
+        clobberMemory();
+        a = Addr(fa, 0);
+    }
+    ubyte pty(uint n, reg_t r) { return r >= XMM0 ? (n == 4 ? Ty.f32 : Ty.f64) : safeToOverread(a.base) ? Ty.i64 : ityOfSize(n); }
+    V r;
+    r.lo = load(pty(n1, reg1), a);
+    if (reg2 != NOREG) r.hi = load(pty(n2, reg2), Addr(a.base, a.off + 8));
+    return r;
+}
+
+/// Store the aggregate v of `size` bytes at dst
+private void aggStore(uint dst, V v, uint size)
+{
+    if (size == 0) return;
+    if (v.addr)
+    {
+        if (v.lo == dst) return;
+        aggCopy(dst, v.lo, size);
+        return;
+    }
+    const n1 = size < 8 ? size : 8;
+    const n2 = size > 8 ? size - 8 : 0;
+    bool exact(uint n, uint x) { return isFloat(ins[x].ty) ? n == (ins[x].ty == Ty.f32 ? 4 : 8) : (n == 1 || n == 2 || n == 4 || n == 8); }
+    if (v.lo == none || !exact(n1, v.lo) || (v.hi != none && !exact(n2, v.hi)) || (n2 && v.hi == none))
+    {
+        aggCopy(dst, aggToMemory(v), size);
+        return;
+    }
+    const a = splitAddr(dst);
+    store(isFloat(ins[v.lo].ty) ? ins[v.lo].ty : ityOfSize(n1), a, v.lo);
+    if (v.hi != none) store(isFloat(ins[v.hi].ty) ? ins[v.hi].ty : ityOfSize(n2), Addr(a.base, a.off + 8), v.hi);
+}
+
+enum inlineCopyMax = 64;
+
+/// Copy size bytes from src to dst
+private void aggCopy(uint dst, uint src, uint size)
+{
+    if (size == 0 || dst == src) return;
+    if (size <= inlineCopyMax)
+    {
+        emitRaw(Op.memcpy, Ty.none, dst, src, size, Fpinned);
+        clobberMemory();
+        return;
+    }
+    libCall(RTLSYM.MEMCPY, dst, src, konst(Ty.i64, size), Ty.none);
+}
+
+/// Call a C library function with up to three integer arguments
+private uint libCall(RTLSYM id, uint a0, uint a1, uint a2, ubyte rty)
+{
+    const first = args.n;
+    args.push(a0); args.push(DI);
+    args.push(a1); args.push(SI);
+    args.push(a2); args.push(DX);
+    CallInfo ci;
+    ci.sym = cast(void*)getRtlsym(id);
+    ci.reg1 = rty == Ty.none ? noReg : AX; ci.reg2 = noReg;
+    const r = emitRaw(Op.call, rty, first, 6, calls.push(ci), Fpinned);
+    clobberMemory();
+    hasCalls = true;
+    return r;
+}
+
+// ---------------------------------------------------------------- lvalues
+
+/// Is the lvalue tree e an SSA variable (a promoted local, directly or as *(&local))? Gives its (first) variable.
+private bool lvalueVar(elem* e, out uint var)
+{
+    elem* t = e.Eoper == OPvar ? e : (e.Eoper == OPind && e.E1.Eoper == OPrelconst) ? e.E1 : null;
+    if (!t) return false;
+    const si = localIndex(t.Vsym);
+    if (si == none || !frameObjs[si].state) return false;
+    var = frameObjs[si].var + (t.Voffset == 8);
+    return true;
+}
+
+/// Address of an lvalue tree
+private Addr lvalueAddr(elem* e)
+{
+    if (e.Eoper == OPvar) return symAddr(e.Vsym, e.Voffset);
+    if (e.Eoper == OPind) return splitAddr(val(lower(e.E1).lo));
+    if (e.Eoper == OPcomma) { lower(e.E1); return lvalueAddr(e.E2); }
+    const ti = tinfo(e);
+    if (ti.kind == K.agg) return Addr(aggToMemory(lower(e)), 0);
+    bail("lvalue");
+    return Addr(konst(Ty.i64, 0), 0);
+}
+
+private V readLvalue(elem* e, out Addr addr, out bool isVar)
+{
+    const ti = tinfo(e);
+    V r;
+    uint var;
+    if (lvalueVar(e, var))
+    {
+        isVar = true;
+        r.lo = readVar(var, cur);
+        if (ti.kind == K.pair) r.hi = readVar(var + 1, cur);
+        return r;
+    }
+    addr = lvalueAddr(e);
+    if (bailed) return r;
+    const vol = (e.Ety & mTYvolatile) != 0;
+    if (vol) clobberMemory();
+    final switch (ti.kind)
+    {
+        case K.int_: case K.flt: r.lo = load(ti.ty, addr); break;
+        case K.pair: r.lo = load(Ty.i64, addr); r.hi = load(Ty.i64, Addr(addr.base, addr.off + 8)); break;
+        case K.agg: r.lo = joinAddr(addr); r.addr = true; break;
+        case K.void_: case K.bad: bail("type of lvalue"); break;
+    }
+    if (vol) clobberMemory();
+    return r;
+}
+
+private void writeLvalue(elem* e, V v, Addr addr, bool isVar)
+{
+    const ti = tinfo(e);
+    uint var;
+    if (isVar && lvalueVar(e, var))
+    {
+        writeVar(var, cur, val(v.lo));
+        if (ti.kind == K.pair) writeVar(var + 1, cur, val(v.hi));
+        return;
+    }
+    switch (ti.kind)
+    {
+        case K.int_: case K.flt: store(ti.ty, addr, val(v.lo)); break;
+        case K.pair: store(Ty.i64, addr, val(v.lo)); store(Ty.i64, Addr(addr.base, addr.off + 8), val(v.hi)); break;
+        default: bail("type of store"); break;
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+private uint toBool(V v, TI ti)
+{
+    uint x = v.lo;
+    if (x == none) return konst(Ty.i32, 0);
+    if (ti.kind == K.pair) return cmpop(Cond.ne, Ty.i64, binop(Op.or, Ty.i64, v.lo, val(v.hi)), konst(Ty.i64, 0));
+    if (ti.kind == K.flt) return pure_(Op.fcmp, ti.ty, x, konst(ti.ty, 0), Cond.ne);
+    if (ti.kind != K.int_) { bail("condition type"); return konst(Ty.i32, 0); }
+    if (ins[x].op == Op.cmp || ins[x].op == Op.fcmp) return x;
+    return cmpop(Cond.ne, ti.ty, x, konst(ti.ty, 0));
+}
+
+private Op binOpOf(uint op, bool uns, bool flt)
+{
+    switch (op)
+    {
+        case OPadd: case OPaddass: case OPpostinc: return flt ? Op.fadd : Op.add;
+        case OPmin: case OPminass: case OPpostdec: return flt ? Op.fsub : Op.sub;
+        case OPmul: case OPmulass: return flt ? Op.fmul : Op.mul;
+        case OPdiv: case OPdivass: return flt ? Op.fdiv : uns ? Op.udiv : Op.sdiv;
+        case OPmod: case OPmodass: return uns ? Op.umod : Op.smod;
+        case OPshl: case OPshlass: return Op.shl;
+        case OPshr: case OPshrass: return Op.shr;
+        case OPashr: case OPashrass: return Op.sar;
+        case OPand: case OPandass: return Op.and;
+        case OPor: case OPorass: return Op.or;
+        case OPxor: case OPxorass: return Op.xor;
+        default: assert(0);
+    }
+}
+
+/// a op b in the type of tree e
+private uint arith(uint eop, elem* e, uint a, uint b)
+{
+    return arith(eop, tinfo(e), tyuns(e.E1.Ety) || tyuns(e.E2.Ety), a, b);
+}
+
+private uint arith(uint eop, TI ti, bool uns, uint a, uint b)
+{
+    const flt = ti.kind == K.flt;
+    if (ti.kind != K.int_ && !flt) { bail("arithmetic type"); return a; }
+    const op = binOpOf(eop, uns, flt);
+    if (flt)
+    {
+        if (op < Op.fadd || op > Op.fdiv) { bail("floating operator"); return a; }
+        return pure_(op, ti.ty, a, b, 0);
+    }
+    ubyte ty = ti.ty;
+    const shift = op == Op.shl || op == Op.shr || op == Op.sar;
+    if (ty < Ty.i32 && (op == Op.shr || op == Op.sar || op == Op.sdiv || op == Op.udiv || op == Op.smod || op == Op.umod))
+    {   // narrow operands carry garbage in their upper bits: widen first
+        const bits = 8u << ty;
+        const sx = op == Op.sar || op == Op.sdiv || op == Op.smod;
+        a = ext(sx ? Op.sext : Op.zext, Ty.i32, a, bits);
+        if (!shift) b = ext(sx ? Op.sext : Op.zext, Ty.i32, b, bits);
+        ty = Ty.i32;
+    }
+    if (shift && isConst(b))
+        b = konst(ty, constVal(b) & 0xFF);      // the count may have another type
+    return binop(op, ty, a, b);
+}
+
+private Cond condOf(uint op, bool uns)
+{
+    switch (op)
+    {
+        case OPeqeq: return Cond.eq; case OPne: return Cond.ne;
+        case OPlt: return uns ? Cond.ult : Cond.lt; case OPle: return uns ? Cond.ule : Cond.le;
+        case OPgt: return uns ? Cond.ugt : Cond.gt; case OPge: return uns ? Cond.uge : Cond.ge;
+        default: assert(0);
+    }
+}
+
+private uint lowerCompare(elem* e)
+{
+    const ti = tinfo(e.E1);
+    const a = lower(e.E1), b = lower(e.E2);
+    if (bailed) return konst(Ty.i32, 0);
+    final switch (ti.kind)
+    {
+        case K.flt:
+            return pure_(Op.fcmp, ti.ty, val(a.lo), val(b.lo), condOf(e.Eoper, false));
+        case K.pair:
+        {
+            if (e.Eoper != OPeqeq && e.Eoper != OPne) { bail("128 bit ordering"); return konst(Ty.i32, 0); }
+            const x = binop(Op.or, Ty.i64, binop(Op.xor, Ty.i64, val(a.lo), val(b.lo)), binop(Op.xor, Ty.i64, val(a.hi), val(b.hi)));
+            return cmpop(e.Eoper == OPeqeq ? Cond.eq : Cond.ne, Ty.i64, x, konst(Ty.i64, 0));
+        }
+        case K.int_:
+            return cmpop(condOf(e.Eoper, tyuns(e.E1.Ety) || tyuns(e.E2.Ety)), ti.ty, val(a.lo), val(b.lo));
+        case K.void_: case K.agg: case K.bad:
+            bail("comparison type");
+            return konst(Ty.i32, 0);
+    }
+}
+
+/// Lower a tree as a branch: control continues at t when it is true, at f when false
+private void lowerBranch(elem* e, uint t, uint f)
+{
+    switch (e.Eoper)
+    {
+        case OPandand: { const mid = newBlock(); lowerBranch(e.E1, mid, f); sealBlock(mid); startBlock(mid); lowerBranch(e.E2, t, f); return; }
+        case OPoror: { const mid = newBlock(); lowerBranch(e.E1, t, mid); sealBlock(mid); startBlock(mid); lowerBranch(e.E2, t, f); return; }
+        case OPnot: lowerBranch(e.E1, f, t); return;
+        case OPbool: lowerBranch(e.E1, t, f); return;
+        case OPcomma: lower(e.E1); lowerBranch(e.E2, t, f); return;
+        default: break;
+    }
+    uint c;
+    if (e.Eoper >= OPle && e.Eoper <= OPne && (e.Eoper == OPle || e.Eoper == OPgt || e.Eoper == OPlt || e.Eoper == OPge || e.Eoper == OPeqeq || e.Eoper == OPne))
+        c = lowerCompare(e);
+    else
+        c = toBool(lower(e), tinfo(e));
+    endBlock();
+    if (isConst(c))
+    {
+        const dst = constVal(c) ? t : f;
+        B[cur].term = Term.jmp; B[cur].s0 = dst; addEdge(cur, dst);
+    }
+    else
+    {
+        B[cur].term = Term.br; B[cur].cond = c; B[cur].s0 = t; B[cur].s1 = f;
+        addEdge(cur, t); addEdge(cur, f);
+    }
+}
+
+private void jumpTo(uint to) { endBlock(); B[cur].term = Term.jmp; B[cur].s0 = to; addEdge(cur, to); }
+
+/// Narrow integers are passed and returned extended to 32 bits
+private uint widen(uint v, tym_t ety, ubyte ty)
+{
+    if (ty >= Ty.i32) return v;
+    return ext(tyuns(ety) ? Op.zext : Op.sext, Ty.i32, v, 8u << ty);
+}
+
+private bool hasSideEffects(elem* e)
+{
+    for (;;)
+    {
+        const op = e.Eoper;
+        if (OTleaf(op)) return false;
+        if (OTsideff(op) || op == OPind) return true;       // conservatively: a load may see a later store
+        if (OTbinary(op) && hasSideEffects(e.E2)) return true;
+        e = e.E1;
+    }
+}
+
+private V lowerCall(elem* e)
+{
+    V r;
+    const unary = e.Eoper == OPucall || e.Eoper == OPucallns;
+    elem* ef = e.E1;
+    const tyf = tybasic(ef.Ety);
+    if (!tyfunc(tyf)) { bail("call of a non-function"); return r; }
+    Symbol* sf = null;
+    if (ef.Eoper == OPvar)
+    {
+        sf = ef.Vsym;
+        if (localIndex(sf) != none || isStackClass(sf.Sclass)) { bail("call through a variable"); return r; }
+    }
+    else if (ef.Eoper != OPind) { bail("call target"); return r; }
+
+    const pbase = paramTmp.n;
+    if (!unary)
+    {   // the arguments, in the order they are evaluated
+        void collect(elem* p)
+        {
+            while (p.Eoper == OPparam) { collect(p.E1); p = p.E2; }
+            paramTmp.push(p);
+        }
+        collect(e.E2);
+    }
+    const np = paramTmp.n - pbase;
+
+    if (sf && strcmp(sf.Sident.ptr, "alloca") == 0) { paramTmp.n = pbase; bail("alloca"); return r; }
+    if (sf && sf == tls_get_addr_sym)
+    {   // the address of a thread local: the linker expects one fixed instruction sequence
+        elem* p = np == 1 ? paramTmp[pbase] : null;
+        paramTmp.n = pbase;
+        if (!p || p.Eoper != OPrelconst || p.Voffset != 0) { bail("__tls_get_addr"); return r; }
+        const ps = cast(size_t)cast(void*)p.Vsym;
+        r.lo = emitRaw(Op.tlsaddr, Ty.i64, 0, cast(uint)ps, cast(uint)(cast(ulong)ps >> 32), Fpinned);
+        hasCalls = true;
+        return r;
+    }
+
+    // where the arguments go: registers are handed out from the last argument to the first
+    const abase = argTmp.n;
+    argTmp.setLen(abase + np * 3);          // per argument: reg1, reg2, stack offset
+    auto fpr = FuncParamRegs_create(tyf);
+    uint numpara = 0;
+    foreach_reverse (i; 0 .. np)
+    {
+        elem* ep = paramTmp[pbase + i];
+        const ti = tinfo(ep);
+        if (ti.kind == K.bad || ti.kind == K.void_) { bail("argument type"); break; }
+        reg_t r1, r2;
+        if (FuncParamRegs_alloc(cgstate, fpr, ep.ET, ep.Ety, r1, r2))
+        {
+            if (r1 >= 32 || (r2 != NOREG && r2 >= 32)) { bail("argument register"); break; }
+            argTmp[abase + i * 3] = r1; argTmp[abase + i * 3 + 1] = r2; argTmp[abase + i * 3 + 2] = 0;
+            continue;
+        }
+        const psize = cast(uint)((paramsize(ep, tyf) + 7) & ~7);
+        const alignsize = el_alignsize(ep);
+        if (alignsize > 16) { bail("argument alignment"); break; }
+        if (alignsize > 8) numpara = (numpara + (alignsize - 1)) & ~(alignsize - 1);
+        argTmp[abase + i * 3] = NOREG; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = numpara;
+        numpara += psize;
+    }
+    if (bailed) { paramTmp.n = pbase; argTmp.n = abase; return r; }
+    if (numpara > maxOutArgs) maxOutArgs = numpara;
+
+    // evaluate; register arguments are collected as (value, register), stack arguments as pending stores
+    const rbase = pendTmp.n;        // (value, register) ..., then from sbase (kind, value, offset, size)
+    Vec!uint* pend = &pendTmp;
+    uint nreg = 0;
+    // stack stores are kept apart so that they follow all evaluation
+    enum : uint { PSTORE, PCOPY }
+    static struct Pend { uint kind, v, off, size; ubyte ty; }
+    Pend[16] pstack = void; uint npend = 0;
+    foreach (i; 0 .. np)
+    {
+        elem* ep = paramTmp[pbase + i];
+        const ti = tinfo(ep);
+        const reg_t r1 = cast(reg_t)argTmp[abase + i * 3], r2 = cast(reg_t)argTmp[abase + i * 3 + 1];
+        const off = argTmp[abase + i * 3 + 2];
+        V v = ep.Eoper == OPstrpar ? lower(ep.E1) : lower(ep);
+        if (bailed) break;
+        if (ti.kind == K.agg && !v.addr && v.lo == none && ti.size) { bail("aggregate argument"); break; }
+        if (r1 != NOREG)
+        {
+            final switch (ti.kind)
+            {
+                case K.int_: pend.push(widen(val(v.lo), ep.Ety, ti.ty)); pend.push(r1); nreg++; break;
+                case K.flt: pend.push(val(v.lo)); pend.push(r1); nreg++; break;
+                case K.pair:
+                    if (r2 == NOREG) { bail("pair in one register"); break; }
+                    pend.push(val(v.lo)); pend.push(r1); pend.push(val(v.hi)); pend.push(r2); nreg += 2;
+                    break;
+                case K.agg:
+                {
+                    const p = aggToRegs(v, ti.size, r1, r2);
+                    pend.push(val(p.lo)); pend.push(r1); nreg++;
+                    if (r2 != NOREG) { pend.push(val(p.hi)); pend.push(r2); nreg++; }
+                    break;
+                }
+                case K.void_: case K.bad: assert(0);
+            }
+        }
+        else
+        {
+            if (npend + 2 > pstack.length) { bail("many stack arguments"); break; }
+            final switch (ti.kind)
+            {
+                case K.int_: pstack[npend++] = Pend(PSTORE, widen(val(v.lo), ep.Ety, ti.ty), off, 0, Ty.i64); break;
+                case K.flt: pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, ti.ty); break;
+                case K.pair:
+                    pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, Ty.i64);
+                    pstack[npend++] = Pend(PSTORE, val(v.hi), off + 8, 0, Ty.i64);
+                    break;
+                case K.agg:
+                {
+                    if (ti.size == 0) break;
+                    uint src = aggToMemory(v);
+                    bool later = false;
+                    foreach (j; i + 1 .. np) if (hasSideEffects(paramTmp[pbase + j])) later = true;
+                    if (later || ef.Eoper == OPind)
+                    {   // what follows may change the source: take a copy now
+                        const t = frameAddr(newTemp((ti.size + 7) & ~7), 0);
+                        aggCopy(t, src, ti.size);
+                        src = t;
+                    }
+                    pstack[npend++] = Pend(PCOPY, src, off, ti.size, Ty.none);
+                    break;
+                }
+                case K.void_: case K.bad: assert(0);
+            }
+        }
+        if (bailed) break;
+    }
+    paramTmp.n = pbase; argTmp.n = abase;
+    if (bailed) { pendTmp.n = rbase; return r; }
+
+    CallInfo ci;
+    ci.sym = cast(void*)sf;
+    if (!sf) ci.target = val(lower(ef.E1).lo);
+    if (bailed) { pendTmp.n = rbase; return r; }
+
+    foreach (k; 0 .. npend)
+    {
+        const p = &pstack[k];
+        if (p.kind == PSTORE) store(p.ty, Addr(frameAddr(outObj, 0), cast(int)p.off), p.v);
+        else aggCopy(frameAddr(outObj, cast(int)p.off), p.v, p.size);
+    }
+
+    const first = args.n;
+    uint nxmm = 0;
+    foreach (k; 0 .. nreg)
+    {
+        args.push(pendTmp[rbase + 2 * k]); args.push(pendTmp[rbase + 2 * k + 1]);
+        if (pendTmp[rbase + 2 * k + 1] >= XMM0) nxmm++;
+    }
+    pendTmp.n = rbase;
+    ci.variadic = (e.Eflags & EFLAGS_variadic) != 0;
+    ci.nxmm = cast(ubyte)nxmm;
+
+    // the result
+    const ti = tinfo(e);
+    reg_t q1 = NOREG, q2 = NOREG;
+    if (ti.kind == K.bad) { bail("result type"); return r; }
+    if (ti.kind != K.void_)
+    {
+        allocretregs(cgstate, e.Ety, e.ET, tyf, q1, q2);
+        if ((q1 != NOREG && q1 >= 32) || (q2 != NOREG && q2 >= 32)) { bail("result register"); return r; }
+        if (q1 == NOREG && !(ti.kind == K.agg && ti.size == 0)) { bail("result in memory"); return r; }
+    }
+    ci.reg1 = q1 == NOREG ? noReg : cast(ubyte)q1;
+    ci.reg2 = q2 == NOREG ? noReg : cast(ubyte)q2;
+    ubyte rty(reg_t q, uint n) { return q >= XMM0 ? (n == 4 ? Ty.f32 : Ty.f64) : Ty.i64; }
+    ubyte ty1 = Ty.none;
+    final switch (ti.kind)
+    {
+        case K.void_: break;
+        case K.int_: case K.flt: ty1 = ti.ty; break;
+        case K.pair: ty1 = Ty.i64; break;
+        case K.agg: if (q1 != NOREG) ty1 = rty(q1, ti.size < 8 ? ti.size : 8); break;
+        case K.bad: assert(0);
+    }
+    const c = emitRaw(Op.call, ty1, first, nreg * 2, calls.push(ci), Fpinned);
+    hasCalls = true;
+    if (ty1 != Ty.none) r.lo = c;
+    if (q2 != NOREG)
+        r.hi = emitRaw(Op.callhi, ti.kind == K.agg ? rty(q2, ti.size - 8) : Ty.i64, c, 0, q2, Fpinned);
+    if (ti.kind == K.agg && q1 == NOREG)
+    {   // nothing is returned for an empty aggregate
+        r.lo = frameAddr(newTemp(8), 0); r.addr = true;
+    }
+    clobberMemory();
+    return r;
+}
+
+private V lowerMemOp(elem* e)
+{
+    V r;
+    elem* p = e.E2;
+    if (p.Eoper != OPparam) { bail("memory operation"); return r; }
+    if (e.Eoper == OPmemset)
+    {
+        // (s OPmemset (numbytes OPparam value))
+        if (tinfo(p.E2).kind != K.int_ || tysize(p.E2.Ety) != 1) { bail("memset of wide values"); return r; }
+        const s = val(lower(e.E1).lo);
+        const n = val(lower(p.E1).lo);
+        const v = val(lower(p.E2).lo);
+        if (bailed) return r;
+        if (isConst(n) && isConst(v) && constVal(n) <= inlineCopyMax)
+        {
+            ulong pat = constVal(v) & 0xFF; pat *= 0x0101_0101_0101_0101UL;
+            const a = splitAddr(s);
+            uint o = 0; const cnt = cast(uint)constVal(n);
+            for (; o + 8 <= cnt; o += 8) store(Ty.i64, Addr(a.base, a.off + o), konst(Ty.i64, pat));
+            for (; o + 4 <= cnt; o += 4) store(Ty.i32, Addr(a.base, a.off + o), konst(Ty.i32, pat));
+            for (; o + 2 <= cnt; o += 2) store(Ty.i16, Addr(a.base, a.off + o), konst(Ty.i16, pat));
+            for (; o < cnt; o++) store(Ty.i8, Addr(a.base, a.off + o), konst(Ty.i8, pat));
+        }
+        else
+            libCall(RTLSYM.MEMSET8, s, ext(Op.zext, Ty.i32, v, 8), ext(Op.zext, Ty.i64, n, tysize(p.E1.Ety) * 8), Ty.none);
+        r.lo = s;
+        return r;
+    }
+    // (s1 OPmemcpy/OPmemcmp (s2 OPparam n))
+    const s1 = val(lower(e.E1).lo);
+    const s2 = val(lower(p.E1).lo);
+    const n = val(lower(p.E2).lo);
+    if (bailed) return r;
+    if (e.Eoper == OPmemcpy)
+    {
+        if (isConst(n) && constVal(n) <= inlineCopyMax) aggCopy(s1, s2, cast(uint)constVal(n));
+        else libCall(RTLSYM.MEMCPY, s1, s2, ext(Op.zext, Ty.i64, n, tysize(p.E2.Ety) * 8), Ty.none);
+        r.lo = s1;
+    }
+    else
+        r.lo = libCall(RTLSYM.MEMCMP, s1, s2, ext(Op.zext, Ty.i64, n, tysize(p.E2.Ety) * 8), Ty.i32);
+    return r;
+}
+
+private V lower(elem* e)
+{
+    V r;
+    if (bailed) return r;
+    const op = e.Eoper;
+    switch (op)
+    {
+    case OPconst:
+    {
+        const ti = tinfo(e);
+        final switch (ti.kind)
+        {
+            case K.int_: r.lo = konst(ti.ty, cast(ulong)e.Vllong); break;
+            case K.flt: r.lo = konst(ti.ty, ti.ty == Ty.f32 ? *cast(uint*)&e.Vfloat : *cast(ulong*)&e.Vdouble); break;
+            case K.pair: r.lo = konst(Ty.i64, e.EV.Vullong2[0]); r.hi = konst(Ty.i64, e.EV.Vullong2[1]); break;
+            case K.void_: break;
+            case K.agg: case K.bad: bail("constant type"); break;
+        }
+        return r;
+    }
+    case OPnullptr: r.lo = konst(Ty.i64, 0); return r;
+    case OPstring:
+    {
+        // make it an OPrelconst of the string's symbol, in place
+        elem* ex = el_convstring(el_copytree(e));
+        if (ex.Eoper != OPrelconst) { el_free(ex); bail("string"); return r; }
+        import dmd.backend.mem : mem_free;
+        mem_free(e.Vstring);
+        e.Vstring = null;
+        e.Eoper = OPrelconst;
+        e.Vsym = ex.Vsym;
+        e.Voffset = ex.Voffset;
+        el_free(ex);
+        goto case OPrelconst;
+    }
+    case OPrelconst: r.lo = symValue(e.Vsym, e.Voffset); return r;
+    case OPvar:
+        if (tyfunc(tybasic(e.Ety))) { r.lo = symValue(e.Vsym, e.Voffset); return r; }
+        goto case OPind;
+    case OPind:
+    {
+        Addr a; bool isVar;
+        return readLvalue(e, a, isVar);
+    }
+    case OPaddr:
+    {
+        elem* e1 = e.E1;
+        if (e1.Eoper == OPind) return lower(e1.E1);
+        r.lo = joinAddr(lvalueAddr(e1));
+        return r;
+    }
+    case OPeq:
+    {
+        elem* lhs = e.E1;
+        auto ti = tinfo(e);
+        if (ti.kind == K.void_) ti = tinfo(lhs);
+        if (ti.kind == K.agg || ti.kind == K.bad || ti.kind == K.void_) { bail("assignment type"); return r; }
+        if (lhs.Eoper != OPvar && lhs.Eoper != OPind) { bail("assignment target"); return r; }
+        V v = lower(e.E2);
+        if (bailed) return r;
+        uint var;
+        if (lvalueVar(lhs, var)) { writeLvalue(lhs, v, Addr(), true); return v; }
+        const a = lvalueAddr(lhs);
+        if (bailed) return r;
+        writeLvalue(lhs, v, a, false);
+        if (lhs.Ety & mTYvolatile) clobberMemory();
+        return v;
+    }
+    case OPaddass: case OPminass: case OPmulass: case OPdivass: case OPmodass: case OPshrass: case OPshlass:
+    case OPandass: case OPxorass: case OPorass: case OPashrass: case OPpostinc: case OPpostdec:
+    {
+        elem* lhs = e.E1;
+        const ti = tinfo(e);
+        if ((ti.kind != K.int_ && ti.kind != K.flt) || (lhs.Eoper != OPvar && lhs.Eoper != OPind)) { bail("op-assignment"); return r; }
+        V rhs = lower(e.E2);
+        if (bailed) return r;
+        Addr a; bool isVar;
+        V old = readLvalue(lhs, a, isVar);
+        if (bailed) return r;
+        V nw;
+        const tl = tinfo(lhs);
+        if (tl.kind == K.int_ && ti.kind == K.int_ && tl.size < ti.size)
+        {
+            /* A narrow lvalue under a shift of its promoted type: the shift is in the
+             * lvalue's width, and the bits from the left are those of the operator
+             */
+            if (op != OPshlass && op != OPshrass && op != OPashrass) { bail("op-assignment types"); return r; }
+            nw.lo = arith(op, tl, tyuns(lhs.Ety) != 0, val(old.lo), val(rhs.lo));
+            writeLvalue(lhs, nw, a, isVar);
+            nw.lo = ext(tyuns(lhs.Ety) ? Op.zext : Op.sext, ti.ty, nw.lo, tl.size * 8);
+            return nw;
+        }
+        if (tl.kind != ti.kind || tl.size != ti.size) { bail("op-assignment types"); return r; }
+        nw.lo = arith(op, e, val(old.lo), val(rhs.lo));
+        writeLvalue(lhs, nw, a, isVar);
+        return (op == OPpostinc || op == OPpostdec) ? old : nw;
+    }
+    case OPnegass:
+    {
+        const ti = tinfo(e);
+        if ((ti.kind != K.int_ && ti.kind != K.flt) || (e.E1.Eoper != OPvar && e.E1.Eoper != OPind)) { bail("negass"); return r; }
+        Addr a; bool isVar; V old = readLvalue(e.E1, a, isVar);
+        if (bailed) return r;
+        V nw; nw.lo = pure_(ti.kind == K.flt ? Op.fneg : Op.neg, ti.ty, val(old.lo), 0, 0);
+        writeLvalue(e.E1, nw, a, isVar);
+        return nw;
+    }
+    case OPstreq:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.agg) { bail("streq type"); return r; }
+        V src = lower(e.E2);
+        if (bailed) return r;
+        const dst = joinAddr(lvalueAddr(e.E1));
+        if (bailed) return r;
+        if (src.addr || src.lo != none) aggStore(dst, src, ti.size);
+        r.lo = dst; r.addr = true;
+        return r;
+    }
+    case OPadd: case OPmin: case OPmul: case OPdiv: case OPmod: case OPshr: case OPshl: case OPand: case OPxor: case OPor: case OPashr:
+    {
+        const a = lower(e.E1), b = lower(e.E2);
+        if (bailed) return r;
+        r.lo = arith(op, e, val(a.lo), val(b.lo));
+        return r;
+    }
+    case OPle: case OPgt: case OPlt: case OPge: case OPeqeq: case OPne:
+        r.lo = lowerCompare(e);
+        return r;
+    case OPnot: r.lo = notBool(toBool(lower(e.E1), tinfo(e.E1))); return r;
+    case OPbool: r.lo = toBool(lower(e.E1), tinfo(e.E1)); return r;
+    case OPcom:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.int_) { bail("complement type"); return r; }
+        const a = val(lower(e.E1).lo);
+        r.lo = isConst(a) ? konst(ti.ty, ~constVal(a)) : pure_(Op.not_, ti.ty, a, 0, 0);
+        return r;
+    }
+    case OPneg:
+    {
+        const ti = tinfo(e);
+        const a = val(lower(e.E1).lo);
+        if (ti.kind == K.flt) r.lo = pure_(Op.fneg, ti.ty, a, 0, 0);
+        else if (ti.kind == K.int_) r.lo = isConst(a) ? konst(ti.ty, 0 - constVal(a)) : pure_(Op.neg, ti.ty, a, 0, 0);
+        else bail("negation type");
+        return r;
+    }
+    case OPuadd: return lower(e.E1);
+    case OPabs: case OPsqrt:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.flt) { bail("abs/sqrt type"); return r; }
+        r.lo = pure_(op == OPabs ? Op.fabs : Op.fsqrt, ti.ty, val(lower(e.E1).lo), 0, 0);
+        return r;
+    }
+    case OPs8_16: case OPs16_32: case OPs32_64:
+        r.lo = ext(Op.sext, tinfo(e).ty, val(lower(e.E1).lo), tysize(e.E1.Ety) * 8); return r;
+    case OPu8_16: case OPu16_32: case OPu32_64:
+        r.lo = ext(Op.zext, tinfo(e).ty, val(lower(e.E1).lo), tysize(e.E1.Ety) * 8); return r;
+    case OP32_16: case OP16_8: case OP64_32:
+    {
+        const a = val(lower(e.E1).lo);
+        r.lo = isConst(a) ? konst(tinfo(e).ty, constVal(a)) : a;    // consumers use their own width
+        return r;
+    }
+    case OPu64_128: r.lo = val(lower(e.E1).lo); r.hi = konst(Ty.i64, 0); return r;
+    case OPs64_128: r.lo = val(lower(e.E1).lo); r.hi = binop(Op.sar, Ty.i64, r.lo, konst(Ty.i64, 63)); return r;
+    case OP128_64:
+        if (tinfo(e.E1).kind != K.pair) { bail("128_64 operand"); return r; }
+        r.lo = val(lower(e.E1).lo); return r;
+    case OPmsw:
+    {
+        if (tinfo(e.E1).kind != K.pair) { bail("msw operand"); return r; }
+        r.lo = val(lower(e.E1).hi);
+        return r;
+    }
+    case OPpair: case OPrpair:
+    {
+        if (tinfo(e).kind != K.pair || tinfo(e.E1).kind != K.int_ || tinfo(e.E2).kind != K.int_ ||
+            tysize(e.E1.Ety) != 8 || tysize(e.E2.Ety) != 8) { bail("pair type"); return r; }
+        const a = val(lower(e.E1).lo), b = val(lower(e.E2).lo);
+        if (op == OPpair) { r.lo = a; r.hi = b; } else { r.hi = a; r.lo = b; }
+        return r;
+    }
+    case OPd_f: case OPf_d:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.flt || tinfo(e.E1).kind != K.flt) { bail("float conversion"); return r; }
+        r.lo = pure_(Op.cvtff, ti.ty, val(lower(e.E1).lo), 0, 0);
+        return r;
+    }
+    case OPs32_d: case OPs64_d: case OPu32_d: case OPu64_d:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.flt || tinfo(e.E1).kind != K.int_) { bail("int to float"); return r; }
+        uint a = val(lower(e.E1).lo);
+        if (op == OPu64_d) r.lo = pure_(Op.u2f, ti.ty, a, 0, 0);
+        else
+        {
+            if (op == OPu32_d) a = ext(Op.zext, Ty.i64, a, 32);
+            r.lo = pure_(Op.i2f, ti.ty, a, 0, op == OPs32_d ? 32 : 64);
+        }
+        return r;
+    }
+    case OPd_s32: case OPd_s64: case OPd_u32: case OPd_u64:
+    {
+        const t1 = tinfo(e.E1);
+        if (t1.kind != K.flt || tinfo(e).kind != K.int_) { bail("float to int"); return r; }
+        const a = val(lower(e.E1).lo);
+        const isf = t1.ty == Ty.f32;
+        if (op == OPd_u64) r.lo = pure_(Op.f2u, Ty.i64, a, 0, isf);
+        else r.lo = pure_(Op.f2i, op == OPd_s32 ? Ty.i32 : Ty.i64, a, 0, isf);
+        return r;
+    }
+    case OPbsf: case OPbsr:
+    {
+        const t1 = tinfo(e.E1);
+        if (t1.kind != K.int_) { bail("bit scan type"); return r; }
+        uint a = val(lower(e.E1).lo);
+        ubyte ty = t1.ty;
+        if (ty < Ty.i32) { a = ext(Op.zext, Ty.i32, a, 8u << ty); ty = Ty.i32; }
+        r.lo = pure_(op == OPbsf ? Op.bsf : Op.bsr, ty, a, 0, 0);
+        return r;
+    }
+    case OPbswap:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.int_ || ti.ty < Ty.i32) { bail("bswap type"); return r; }
+        r.lo = pure_(Op.bswap, ti.ty, val(lower(e.E1).lo), 0, 0);
+        return r;
+    }
+    case OProl: case OPror:
+    {
+        const ti = tinfo(e);
+        if (ti.kind != K.int_ || ti.ty < Ty.i32) { bail("rotate type"); return r; }
+        const a = val(lower(e.E1).lo); uint b = val(lower(e.E2).lo);
+        if (isConst(b)) b = konst(ti.ty, constVal(b) & 0xFF);
+        r.lo = binop(op == OProl ? Op.rol : Op.ror, ti.ty, a, b);
+        return r;
+    }
+    case OPbtst:
+    {
+        const t1 = tinfo(e.E1);
+        if (t1.kind != K.int_ || t1.ty < Ty.i32 || tinfo(e.E2).kind != K.int_) { bail("btst type"); return r; }
+        const a = val(lower(e.E1).lo); uint b = val(lower(e.E2).lo);
+        if (isConst(b)) b = konst(t1.ty, constVal(b) & (t1.ty == Ty.i64 ? 63 : 31));
+        r.lo = binop(Op.and, t1.ty, binop(Op.shr, t1.ty, a, b), konst(t1.ty, 1));
+        return r;
+    }
+    case OPcomma: lower(e.E1); return lower(e.E2);
+    case OPvoid: lower(e.E1); return r;
+    case OPandand: case OPoror:
+    {
+        const t = newBlock(), f = newBlock(), j = newBlock();
+        const hasValue = tinfo(e).kind == K.int_;
+        // the second operand may be of type void: it is then evaluated for its effects
+        elem* e2 = e.E2;
+        if (tinfo(e2).kind == K.void_ || tinfo(e2).kind == K.agg)
+        {
+            const mid = newBlock();
+            if (op == OPandand) lowerBranch(e.E1, mid, j); else lowerBranch(e.E1, j, mid);
+            sealBlock(mid); startBlock(mid);
+            lower(e2);
+            jumpTo(j);
+            sealBlock(t); sealBlock(f);
+            sealBlock(j); startBlock(j);
+            if (hasValue) bail("value of && with void operand");
+            return r;
+        }
+        lowerBranch(e, t, f);
+        sealBlock(t); startBlock(t); jumpTo(j);
+        sealBlock(f); startBlock(f); jumpTo(j);
+        sealBlock(j); startBlock(j);
+        if (hasValue) r.lo = manualPhi(Ty.i32, j, konst(Ty.i32, 1), konst(Ty.i32, 0));
+        return r;
+    }
+    case OPcond:
+    {
+        const t = newBlock(), f = newBlock(), j = newBlock();
+        elem* colon = e.E2;
+        if (colon.Eoper != OPcolon) { bail("cond without colon"); return r; }
+        const ti = tinfo(e);
+        lowerBranch(e.E1, t, f);
+        sealBlock(t); startBlock(t);
+        V a = lower(colon.E1);
+        if (ti.kind == K.agg && !bailed) { a.lo = aggToMemory(a); a.addr = true; }
+        jumpTo(j);
+        sealBlock(f); startBlock(f);
+        V b = lower(colon.E2);
+        if (ti.kind == K.agg && !bailed) { b.lo = aggToMemory(b); b.addr = true; }
+        jumpTo(j);
+        sealBlock(j); startBlock(j);
+        if (bailed) return r;
+        final switch (ti.kind)
+        {
+            case K.void_: break;
+            case K.int_: case K.flt: r.lo = manualPhi(ti.ty, j, val(a.lo), val(b.lo)); break;
+            case K.pair: r.lo = manualPhi(Ty.i64, j, val(a.lo), val(b.lo)); r.hi = manualPhi(Ty.i64, j, val(a.hi), val(b.hi)); break;
+            case K.agg: r.lo = manualPhi(Ty.i64, j, a.lo, b.lo); r.addr = true; break;
+            case K.bad: bail("cond type"); break;
+        }
+        return r;
+    }
+    case OPcall: case OPucall: case OPcallns: case OPucallns:
+        return lowerCall(e);
+    case OPmemset: case OPmemcpy: case OPmemcmp:
+        return lowerMemOp(e);
+    case OPhalt:
+        emitRaw(Op.trap, Ty.none, 0, 0, 0, Fpinned);
+        return r;
+    default:
+        bail(oper_str(op));
+        return r;
+    }
+}
+
+// ---------------------------------------------------------------- functions
+
+/// Build SSA for the function whose blocks start at startblock. Sets `bailed` if it cannot.
+private void buildSsa(Symbol* sfunc, block* startblock)
+{
+    const nv = classifySymbols(startblock);
+    if (bailed) return;
+    uint nblk = 0;
+    for (block* b = startblock; b; b = b.Bnext)
+    {
+        nblk++;
+        switch (b.bc)
+        {
+            case BC.goto_: case BC.iftrue: case BC.ret: case BC.retexp: case BC.exit: case BC.switch_: break;
+            default: bail("block kind"); return;
+        }
+    }
+    if (cast(ulong)(nblk * 4 + 64) * nv > (1 << 23)) { bail("too many variables"); return; }
+    ssaReset(nv);
+    maxOutArgs = 0; hasCalls = false;
+    retReg1 = retReg2 = noReg;
+    paramTmp.n = 0; argTmp.n = 0; pendTmp.n = 0;
+    inblk.setLen(nblk); predsLeft.setLen(nblk); saveWeight.setLen(nblk);
+    {
+        uint i = 0;
+        for (block* b = startblock; b; b = b.Bnext, i++)
+        {
+            saveWeight[i] = b.Bweight; b.Bweight = i;
+            inblk[i] = newBlock(); predsLeft[i] = 0;
+        }
+    }
+    scope (exit)
+    {
+        uint i = 0;
+        for (block* b = startblock; b; b = b.Bnext, i++) b.Bweight = saveWeight[i];
+    }
+    entry = newBlock();
+    for (block* b = startblock; b; b = b.Bnext)
+        foreach (sb; b.Bsucc[]) predsLeft[sb.Bweight]++;
+
+    // entry: parameters
+    sealBlock(entry); startBlock(entry);
+    foreach (i; 0 .. nsym)
+    {
+        Symbol* s = globsym[i];
+        auto fo = &frameObjs[i];
+        if (s.Sclass == SC.fastpar)
+        {
+            const r1 = s.Spreg, r2 = s.Spreg2;
+            if (fo.state == 1) writeVar(fo.var, entry, emitRaw(Op.param, fo.ty, 0, 0, r1, Fpinned));
+            else if (fo.state == 2)
+            {
+                if (r2 == NOREG) { bail("pair parameter in one register"); return; }
+                writeVar(fo.var, entry, emitRaw(Op.param, Ty.i64, 0, 0, r1, Fpinned));
+                writeVar(fo.var + 1, entry, emitRaw(Op.param, Ty.i64, 0, 0, r2, Fpinned));
+            }
+        }
+    }
+    // the registers of parameters living in memory are stored after all are read
+    foreach (i; 0 .. nsym)
+    {
+        Symbol* s = globsym[i];
+        auto fo = &frameObjs[i];
+        if (s.Sclass == SC.fastpar && fo.state == 0)
+        {
+            const r1 = s.Spreg, r2 = s.Spreg2;
+            const sz = fo.size;
+            ubyte pty(reg_t r, uint n) { return r >= XMM0 ? (n <= 4 ? Ty.f32 : Ty.f64) : Ty.i64; }
+            if (r2 != NOREG && sz <= 8) { bail("two registers for a small parameter"); return; }
+            const fa = frameAddr(i, 0);
+            const t1 = pty(r1, sz < 8 ? sz : 8);
+            pendTmp.push(emitRaw(Op.param, t1, 0, 0, r1, Fpinned)); pendTmp.push(fa); pendTmp.push(0);
+            if (r2 != NOREG)
+            {
+                const t2 = pty(r2, sz - 8);
+                pendTmp.push(emitRaw(Op.param, t2, 0, 0, r2, Fpinned)); pendTmp.push(fa); pendTmp.push(8);
+            }
+        }
+    }
+    for (uint k = 0; k < pendTmp.n; k += 3)
+        store(ins[pendTmp[k]].ty, Addr(pendTmp[k + 1], pendTmp[k + 2]), pendTmp[k]);
+    pendTmp.n = 0;
+    {
+        // parameters passed on the stack
+        uint off = 0;
+        foreach (i; 0 .. nsym)
+        {
+            Symbol* s = globsym[i];
+            auto fo = &frameObjs[i];
+            if (s.Sclass != SC.parameter) continue;
+            const al = fo.alignment >= 16 ? 16 : 8;
+            off = (off + al - 1) & ~(al - 1);
+            fo.offset = off;
+            off += fo.size;
+            if (s.Sflags & SFLdouble) { bail("float passed as double"); return; }
+            if (fo.state == 1) writeVar(fo.var, entry, load(fo.ty, Addr(frameAddr(i, 0), 0)));
+            else if (fo.state == 2)
+            {
+                writeVar(fo.var, entry, load(Ty.i64, Addr(frameAddr(i, 0), 0)));
+                writeVar(fo.var + 1, entry, load(Ty.i64, Addr(frameAddr(i, 0), 8)));
+            }
+        }
+    }
+    jumpTo(inblk[0]);
+    predsLeft[0]++;         // the edge from the entry block
+    void lowered(uint to) { if (--predsLeft[to] == 0) sealBlock(inblk[to]); }
+    lowered(0);
+
+    const tyf = sfunc.ty();
+    uint bi = 0;
+    for (block* b = startblock; b; b = b.Bnext, bi++)
+    {
+        startBlock(inblk[bi]);
+        const nsucc = cast(uint)b.Bsucc.length;
+        const s0 = nsucc > 0 ? inblk[b.Bsucc[0].Bweight] : none;
+        const s1 = nsucc > 1 ? inblk[b.Bsucc[1].Bweight] : none;
+        elem* e = b.Belem;
+        switch (b.bc)
+        {
+            case BC.goto_:
+                if (e) lower(e);
+                if (nsucc != 1) { bail("goto successors"); return; }
+                jumpTo(s0);
+                break;
+            case BC.iftrue:
+                if (nsucc != 2 || !e) { bail("iftrue successors"); return; }
+                lowerBranch(e, s0, s1);
+                break;
+            case BC.ret:
+                if (e) lower(e);
+                endBlock(); B[cur].term = Term.ret;
+                break;
+            case BC.retexp:
+            {
+                if (!e) { bail("retexp without value"); return; }
+                V v = lower(e);
+                if (bailed) return;
+                const ti = tinfo(e);
+                reg_t r1 = NOREG, r2 = NOREG;
+                if (ti.kind == K.bad) { bail("return type"); return; }
+                if (ti.kind != K.void_) allocretregs(cgstate, e.Ety, e.ET, tyf, r1, r2);
+                if ((r1 != NOREG && r1 >= 32) || (r2 != NOREG && r2 >= 32)) { bail("return register"); return; }
+                V p;
+                final switch (ti.kind)
+                {
+                    case K.void_: break;
+                    case K.int_: p.lo = widen(val(v.lo), e.Ety, ti.ty); break;
+                    case K.flt: p.lo = val(v.lo); break;
+                    case K.pair: p.lo = val(v.lo); p.hi = val(v.hi); if (r2 == NOREG) bail("pair returned in one register"); break;
+                    case K.agg:
+                        if (r1 == NOREG) { if (ti.size) bail("aggregate returned in memory"); break; }
+                        p = aggToRegs(v, ti.size, r1, r2);
+                        if (r2 == NOREG) p.hi = none;
+                        break;
+                    case K.bad: assert(0);
+                }
+                if (bailed) return;
+                endBlock();
+                if (p.lo == none || r1 == NOREG) B[cur].term = Term.ret;
+                else
+                {
+                    const q1 = cast(ubyte)r1, q2 = r2 == NOREG ? noReg : cast(ubyte)r2;
+                    if (retReg1 != noReg && (retReg1 != q1 || retReg2 != q2)) { bail("return registers differ"); return; }
+                    retReg1 = q1; retReg2 = q2;
+                    B[cur].term = Term.retv; B[cur].cond = p.lo; B[cur].retHi = p.hi;
+                }
+                break;
+            }
+            case BC.exit:
+                if (e) lower(e);
+                endBlock(); B[cur].term = Term.exit;
+                break;
+            case BC.switch_:
+            {
+                if (!e || nsucc != b.Bswitch.length + 1) { bail("switch shape"); return; }
+                const ti = tinfo(e);
+                if (ti.kind != K.int_) { bail("switch type"); return; }
+                uint v = val(lower(e).lo);
+                if (bailed) return;
+                const bits = ti.size * 8;
+                if (bits < 64) v = ext(Op.zext, Ty.i64, v, bits);
+                endBlock();
+                B[cur].term = Term.sw; B[cur].cond = v; B[cur].s0 = swsucc.n; B[cur].s1 = nsucc;
+                foreach (k; 0 .. nsucc)
+                {
+                    const t = inblk[b.Bsucc[k].Bweight];
+                    swsucc.push(t); addEdge(cur, t);
+                    long cv = k ? b.Bswitch[k - 1] : 0;
+                    if (bits < 64) cv &= (1L << bits) - 1;
+                    swval.push(cv);
+                }
+                break;
+            }
+            default:
+                bail("block kind");
+                return;
+        }
+        if (bailed) return;
+        foreach (sb; b.Bsucc[]) lowered(cast(uint)sb.Bweight);
+    }
+    foreach (i; 0 .. B.n) if (!B[i].sealed) sealBlock(i);   // unreachable cycles
+    phiNext.setLen(ins.n);
+}
+
+// ---------------------------------------------------------------- driver
+
+private __gshared
+{
+    int kernOn = -1;
+    bool kernWhy, kernAll;
+    const(char)* kernName;
+    bool kernLog, kernDump;
+    long kernMax = long.max, kernCount;
+    ulong statDone, statBailed;
+    struct Why { const(char)* why; uint n; }
+    Why[64] whys;
+}
+
+private extern (C) void kernStats()
+{
+    fprintf(stderr, "KERN compiled %llu, left to the old code generator %llu\n", statDone, statBailed);
+    foreach (ref w; whys)
+        if (w.why) fprintf(stderr, "  %6u %s\n", w.n, w.why);
+}
+
+/// Is the kernel switched on? (DMD_KERN=1; DMD_KERN=all also without -O)
+bool kernEnabled(bool optimizing)
+{
+    if (kernOn < 0)
+    {
+        const p = getenv("DMD_KERN");
+        kernOn = p !is null && p[0] != '0';
+        if (kernOn)
+        {
+            kernAll = strcmp(p, "all") == 0;
+            kernWhy = getenv("DMD_KERN_WHY") !is null;
+            kernName = getenv("DMD_KERN_NAME");
+            kernLog = getenv("DMD_KERN_LOG") !is null;
+            kernDump = getenv("DMD_KERN_DUMP") !is null;
+            if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
+            if (kernWhy) atexit(&kernStats);
+        }
+    }
+    return kernOn && (optimizing || kernAll);
+}
+
+/**
+ * Compile sfunc with the kernel into its code buffer.
+ * Returns: true if it did, and kernWrite() is to follow in place of codgen();
+ *      false if the function is left to the optimizer and tree code generator
+ */
+bool kernBuild(Symbol* sfunc, block* startblock)
+{
+    import dmd.backend.kern.x64 : x64Generate;
+
+    bailed = false; bailWhy = null;
+    func_t* f = sfunc.Sfunc;
+    const tyf = tybasic(sfunc.ty());
+    if (!I64 || config.objfmt != OBJ_ELF || config.target_cpu == TARGET_AArch64) bail("target");
+    else if (config.fulltypes) bail("debug info");
+    else if (sfunc.ty() & mTYnaked) bail("naked");
+    else if (tyf == TYifunc) bail("interrupt function");
+    else if (variadic(sfunc.Stype)) bail("variadic function");
+    else if (f.Fflags & Fjmonitor) bail("synchronized");
+    else if (f.Fflags & Ffakeeh) bail("fake eh");
+    else if (config.flags & (CFGtrace | CFGstack)) bail("profiling or stack checking");
+    else if (eecontext.EEcompile || eecontext.EEelem) bail("debugger expression");
+    else if (kernName && strncmp(sfunc.Sident.ptr, kernName, strlen(kernName)) != 0) bail("not selected");
+    else if (kernCount >= kernMax) bail("not selected");
+
+    if (!bailed && kernDump)
+    {
+        import dmd.backend.debugprint : WRfunc;
+        WRfunc("kern", sfunc, startblock);
+    }
+    if (!bailed) buildSsa(sfunc, startblock);
+    if (!bailed && kernDump) ssaDump("built");
+    if (!bailed)
+    {
+        analyzeCfg();
+        if (irreducible()) bail("irreducible control flow");
+    }
+    if (!bailed)
+    {
+        gvnLicm();
+        dce();
+        if (kernDump) ssaDump("optimized");
+        x64Generate(sfunc);
+    }
+    if (bailed)
+    {
+        statBailed++;
+        if (kernWhy)
+        {
+            foreach (ref w; whys)
+            {
+                if (!w.why) w.why = bailWhy;
+                if (w.why == bailWhy || strcmp(w.why, bailWhy) == 0) { w.n++; break; }
+            }
+            if (getenv("DMD_KERN_WHY")[0] == '2')
+                fprintf(stderr, "KERN %s: %s\n", sfunc.Sident.ptr, bailWhy);
+        }
+        return false;
+    }
+    statDone++;
+    kernCount++;
+    if (kernLog) fprintf(stderr, "KERN %d %s\n", cast(int)kernCount, sfunc.Sident.ptr);
+    return true;
+}

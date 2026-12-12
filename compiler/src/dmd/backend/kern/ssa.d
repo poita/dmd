@@ -1,0 +1,898 @@
+/**
+ * Fast backend kernel: flat SSA intermediate representation, its construction
+ * primitives and the passes over it.
+ *
+ * A function is one array of 16 byte instructions in static single assignment
+ * form, built in one pass over the blocks (Braun et al., "Simple and Efficient
+ * Construction of Static Single Assignment Form") with constant folding and
+ * block-local value numbering as instructions are created. The passes are
+ * linear: reverse postorder and dominators, global value numbering with
+ * loop-invariant code motion, and liveness marking. Every array is reused from
+ * one function to the next.
+ *
+ * Copyright:   Copyright (C) 2026 by The D Language Foundation, All Rights Reserved
+ * License:     $(LINK2 https://www.boost.org/LICENSE_1_0.txt, Boost License 1.0)
+ * Source:      $(LINK2 https://github.com/dlang/dmd/blob/master/compiler/src/dmd/backend/kern/ssa.d, backend/kern/ssa.d)
+ */
+
+module dmd.backend.kern.ssa;
+
+import core.stdc.stdlib : realloc, calloc;
+import core.stdc.string : memset;
+
+nothrow:
+@nogc:
+
+enum Op : ubyte
+{
+    nop, copy,          // copy: a = the value this one was replaced with
+    konst,              // a,b = low/high 32 bits
+    param,              // c = incoming physical register
+    phi,                // a = first operand index in phiops, b = count, c = variable (while incomplete)
+    frameaddr,          // c = frame object, a = offset
+    globaddr,           // b,c = Symbol*, a = offset
+    // pure integer, two operands
+    add, sub, mul, and, or, xor, shl, shr, sar, rol, ror,
+    // pure integer, one operand
+    neg, not_, bswap, bsf, bsr,
+    sext, zext,         // c = source bits
+    cmp,                // c = Cond; ty = operand type
+    // pure but trapping (never hoisted)
+    sdiv, udiv, smod, umod,
+    // floating point, two operands
+    fadd, fsub, fmul, fdiv,
+    fcmp,               // c = Cond, | condNeg for the negation; ty = operand type
+    // floating point, one operand
+    fneg, fabs, fsqrt,
+    cvtff,              // float <-> double; ty = result
+    i2f,                // c = source bits (32 or 64), signed
+    u2f,                // unsigned 64 bits to floating
+    f2i,                // c = 1 if the source is float, else double; ty = result (i32 or i64)
+    f2u,                // to unsigned 64 bits; c as f2i
+    // pinned
+    load,               // a = address, c = offset, b = memory epoch
+    store,              // a = address, b = value, c = offset
+    call,               // a = first in args (value, location pairs), b = number of pairs, c = index in calls
+    callhi,             // a = call, c = physical register of the second result
+    memcpy,             // a = dst, b = src, c = size (small, inline)
+    tlsaddr,            // b,c = Symbol*: address of a thread local through __tls_get_addr
+    trap,
+}
+
+enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
+enum condNeg = 16;      // fcmp: the condition is the negation of the comparison
+
+Cond condNot(Cond c) { static immutable Cond[10] t = [Cond.ne, Cond.eq, Cond.ge, Cond.gt, Cond.le, Cond.lt, Cond.uge, Cond.ugt, Cond.ule, Cond.ult]; return t[c]; }
+Cond condSwap(Cond c) { static immutable Cond[10] t = [Cond.eq, Cond.ne, Cond.gt, Cond.ge, Cond.lt, Cond.le, Cond.ugt, Cond.uge, Cond.ult, Cond.ule]; return t[c]; }
+
+enum Ty : ubyte { i8, i16, i32, i64, f32 = 6, f64 = 7, none = 15 }
+bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
+
+/// Is the value of instruction v a floating point one? (a comparison has the type of its operands)
+bool isFloatVal(uint v) { return isFloat(ins[v].ty) && ins[v].op != Op.fcmp; }
+
+enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16 }
+
+struct Ins { Op op; ubyte ty; ushort fl; uint a, b, c; }   // 16 bytes
+
+enum Term : ubyte { none, jmp, br, ret, retv, sw, exit }
+
+struct Blk
+{
+    uint first, last;       // instructions [first, last) created while this block was current
+    uint phiHead;           // phis, linked through phiNext
+    uint predHead;          // predecessor edges, linked through edges[].next
+    uint npred;
+    uint hoistHead, hoistTail;  // instructions hoisted into this block, linked through hoistNext
+    Term term; bool sealed; bool reach;
+    uint cond;              // br: condition; retv: value; sw: value
+    uint s0, s1;            // successors; sw: s0 = first index in swsucc, s1 = count
+    uint retHi;
+    uint rpo, idom, loop;   // loop: innermost loop header (block id) or none
+    uint memEpoch;
+}
+struct Edge { uint from, next; }
+
+enum uint none = uint.max;
+
+/// Growable array, never shrunk, so that there is no allocation in the steady state
+struct Vec(T)
+{
+  nothrow: @nogc:
+    T* p; uint n, cap;
+    ref T opIndex(size_t i) { pragma(inline, true); return p[i]; }
+    uint push(T v) { pragma(inline, true); if (n == cap) grow(n + 1); p[n] = v; return n++; }
+    void grow(uint need)
+    {
+        cap = cap ? cap * 2 : 1024;
+        while (cap < need) cap *= 2;
+        p = cast(T*)realloc(p, cap * T.sizeof);
+        if (!p) assert(0);
+    }
+    void setLen(uint len) { if (len > cap) grow(len); n = len; }
+    T[] opSlice() { return p[0 .. n]; }
+}
+
+/// Result registers and target of a call
+struct CallInfo
+{
+    void* sym;          // Symbol* of the callee, or null: target is the value `target`
+    uint target;
+    ubyte reg1, reg2;   // result registers, noReg if none
+    ubyte nxmm;         // variadic: number of XMM registers used
+    bool variadic;
+}
+enum ubyte noReg = 0xFF;
+
+__gshared
+{
+    Vec!Ins ins;
+    Vec!uint blockOf;        // per instruction
+    Vec!uint phiNext;        // per instruction (phis)
+    Vec!uint hoistNext;      // per instruction
+    Vec!Blk B;
+    Vec!Edge edges;
+    Vec!uint phiops;
+    Vec!uint args;
+    Vec!CallInfo calls;
+    Vec!uint swsucc; Vec!long swval;
+    Vec!uint curdef;         // [block * nvar + var]
+    Vec!ubyte varTy;         // per variable
+    uint nvar, cur, entry;
+    // hash table for value numbering
+    uint* htab, hstamp; uint hgen, hcount;
+    // analysis
+    Vec!uint rpoList;        // reachable blocks in reverse postorder
+    Vec!uint loopEnd;        // per block: for loop headers, the largest rpo index of a block in the loop
+    Vec!uint loopItems, itemNext, itemTail, loopMark;  // analyzeCfg: lists of the blocks and inner loops of each loop
+    bool irreducibleCfg;
+    Vec!uint loopParent;     // per block: for loop headers, the enclosing loop header
+    Vec!uint preheader;      // per block: for loop headers, the block to hoist into, or none
+    Vec!uint work;
+    Vec!uint uses;           // per instruction: uses by live instructions
+    Vec!uint addrUses;       // per instruction: uses as the address of a load or store
+    Vec!ubyte dfsState; Vec!uint dfsStack; Vec!uint dfsIter;
+}
+
+enum HBITS = 16;
+enum HMASK = (1 << HBITS) - 1;
+
+void hashReset()
+{
+    if (!htab)
+    {
+        htab = cast(uint*)calloc(1 << HBITS, uint.sizeof);
+        hstamp = cast(uint*)calloc(1 << HBITS, uint.sizeof);
+        if (!htab || !hstamp) assert(0);
+    }
+    if (++hgen == 0) { memset(hstamp, 0, uint.sizeof << HBITS); hgen = 1; }
+    hcount = 0;
+}
+
+/// Start a new function
+void ssaReset(uint nvars)
+{
+    ins.n = 0; blockOf.n = 0; B.n = 0; edges.n = 0; phiops.n = 0; args.n = 0; calls.n = 0; swsucc.n = 0; swval.n = 0;
+    nvar = nvars;
+    hashReset();
+    lastStore.blk = none;
+    cur = 0;
+}
+
+// ---------------------------------------------------------------- operator properties
+
+private enum : ubyte { PB = 1, PPURE = 2, PHOIST = 4 }
+private ubyte opProp(Op op)
+{
+    switch (op)
+    {
+        case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
+        case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
+            return PB | PPURE | PHOIST;
+        case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext:
+        case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
+            return PPURE | PHOIST;
+        case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
+            return PB | PPURE;
+        case Op.store: case Op.memcpy:
+            return PB;
+        default:
+            return 0;
+    }
+}
+private immutable ubyte[Op.max + 1] opProps = () { ubyte[Op.max + 1] t; foreach (i; 0 .. Op.max + 1) t[i] = opProp(cast(Op)i); return t; }();
+
+bool hasB(Op op) { pragma(inline, true); return (opProps[op] & PB) != 0; }
+bool isPureOp(Op op) { pragma(inline, true); return (opProps[op] & PPURE) != 0; }
+bool isHoistable(Op op) { pragma(inline, true); return (opProps[op] & PHOIST) != 0; }
+bool isVirtual(Op op) { pragma(inline, true); return op == Op.konst || op == Op.frameaddr || op == Op.globaddr; }
+
+// ---------------------------------------------------------------- instruction creation
+
+uint resolve(uint v) { pragma(inline, true); while (v != none && ins[v].op == Op.copy) v = ins[v].a; return v; }
+
+uint emitRaw(Op op, ubyte ty, uint a, uint b, uint c, ushort fl = 0)
+{
+    pragma(inline, true);
+    const v = ins.push(Ins(op, ty, fl, a, b, c));
+    blockOf.push(cur);
+    return v;
+}
+
+uint hashKey(Op op, ubyte ty, uint a, uint b, uint c)
+{
+    pragma(inline, true);
+    ulong h = (cast(ulong)a * 0x9E3779B97F4A7C15UL) ^ (cast(ulong)b * 0xC2B2AE3D27D4EB4FUL) ^ (cast(ulong)c * 0x165667B19E3779F9UL) ^ (op | (ty << 8));
+    h ^= h >> 29; h *= 0xBF58476D1CE4E5B9UL;
+    return cast(uint)(h >> (64 - HBITS));
+}
+
+/// Find or create a pure instruction. During construction reuse is restricted to the current block
+/// (global reuse is decided by the GVN pass, which knows the dominator tree).
+uint pure_(Op op, ubyte ty, uint a, uint b, uint c)
+{
+    if (hcount > (1 << (HBITS - 1)))
+        hashReset();        // forget: only costs missed reuse
+    uint h = hashKey(op, ty, a, b, c);
+    for (;; h = (h + 1) & HMASK)
+    {
+        if (hstamp[h] != hgen) break;
+        const w = htab[h];
+        const i = &ins[w];
+        if (i.op == op && i.ty == ty && i.a == a && i.b == b && i.c == c)
+        {
+            if (blockOf[w] == cur || isVirtual(op)) return w;
+            htab[h] = emitRaw(op, ty, a, b, c);     // a later definition replaces the entry
+            return htab[h];
+        }
+    }
+    const v = emitRaw(op, ty, a, b, c);
+    hstamp[h] = hgen; htab[h] = v; hcount++;
+    return v;
+}
+
+uint konst(ubyte ty, ulong val)
+{
+    if (ty == Ty.i32 || ty == Ty.f32) val &= 0xFFFF_FFFF; else if (ty == Ty.i16) val &= 0xFFFF; else if (ty == Ty.i8) val &= 0xFF;
+    return pure_(Op.konst, ty, cast(uint)val, cast(uint)(val >> 32), 0);
+}
+bool isConst(uint v) { pragma(inline, true); return ins[v].op == Op.konst; }
+ulong constVal(uint v) { pragma(inline, true); return ins[v].a | (cast(ulong)ins[v].b << 32); }
+long sconstVal(uint v)
+{
+    const u = constVal(v);
+    switch (ins[v].ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
+}
+
+private uint bsfU(ulong v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
+
+/// Binary integer operation with folding and algebraic simplification
+uint binop(Op op, ubyte ty, uint a, uint b)
+{
+    const bits = 8u << (ty & 3);
+    if (isConst(a) && isConst(b))
+    {
+        const x = constVal(a), y = constVal(b); const sx = sconstVal(a), sy = sconstVal(b);
+        ulong r; bool ok = true;
+        switch (op)
+        {
+            case Op.add: r = x + y; break;
+            case Op.sub: r = x - y; break;
+            case Op.mul: r = x * y; break;
+            case Op.and: r = x & y; break;
+            case Op.or: r = x | y; break;
+            case Op.xor: r = x ^ y; break;
+            case Op.shl: if (y < bits) r = x << y; else ok = false; break;
+            case Op.shr: if (y < bits) r = x >> y; else ok = false; break;
+            case Op.sar: if (y < bits) r = cast(ulong)(sx >> y); else ok = false; break;
+            case Op.sdiv: if (sy == 0 || (sy == -1 && sx == (bits == 64 ? long.min : -(1L << (bits - 1))))) ok = false; else r = cast(ulong)(sx / sy); break;
+            case Op.udiv: if (y == 0) ok = false; else r = x / y; break;
+            case Op.smod: if (sy == 0 || sy == -1) ok = false; else r = cast(ulong)(sx % sy); break;
+            case Op.umod: if (y == 0) ok = false; else r = x % y; break;
+            default: ok = false;
+        }
+        if (ok) return konst(ty, r);
+    }
+    if ((op == Op.or || op == Op.xor || op == Op.add) && ty >= Ty.i32 && !isConst(a) && !isConst(b))
+    {   // (x << c) | (x >> (bits - c)) => rol(x, c)
+        auto p = &ins[a], q = &ins[b];
+        if (p.op == Op.shr && q.op == Op.shl) { auto t = p; p = q; q = t; }
+        if (p.op == Op.shl && q.op == Op.shr && p.a == q.a && p.ty == ty && q.ty == ty && isConst(p.b) && isConst(q.b)
+            && constVal(p.b) + constVal(q.b) == bits && constVal(p.b) != 0 && constVal(q.b) != 0)
+            return pure_(Op.rol, ty, p.a, p.b, 0);
+    }
+    const commut = op == Op.add || op == Op.mul || op == Op.and || op == Op.or || op == Op.xor;
+    if (commut && (isConst(a) || (!isConst(b) && a > b))) { const t = a; a = b; b = t; }   // canonical order: constant last
+    if (isConst(b))
+    {
+        const y = constVal(b);
+        switch (op)
+        {
+            case Op.add: case Op.sub: case Op.or: case Op.xor: case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
+                if (y == 0) return a;
+                break;
+            case Op.mul:
+                if (y == 1) return a;
+                if (y == 0) return b;
+                if ((y & (y - 1)) == 0) return binop(Op.shl, ty, a, konst(ty, bsfU(y)));
+                break;
+            case Op.udiv:
+                if (y == 1) return a;
+                if (y && (y & (y - 1)) == 0 && ty >= Ty.i32) return binop(Op.shr, ty, a, konst(ty, bsfU(y)));
+                break;
+            case Op.umod:
+                if (y && (y & (y - 1)) == 0 && ty >= Ty.i32) return binop(Op.and, ty, a, konst(ty, y - 1));
+                break;
+            case Op.sdiv:
+                if (y == 1) return a;
+                break;
+            case Op.and:
+                if (y == 0) return b;
+                if (y == (bits == 64 ? ulong.max : (1UL << bits) - 1)) return a;
+                break;
+            default: break;
+        }
+        // (x + c1) + c2 => x + (c1 + c2)
+        if ((op == Op.add || op == Op.sub) && ins[a].op == Op.add && isConst(ins[a].b) && ins[a].ty == ty)
+        {
+            const c1 = constVal(ins[a].b);
+            return binop(Op.add, ty, ins[a].a, konst(ty, op == Op.add ? c1 + y : c1 - y));
+        }
+        if (op == Op.sub) return binop(Op.add, ty, a, konst(ty, 0 - y));   // canonicalise x - c => x + (-c)
+    }
+    if (a == b)
+    {
+        if (op == Op.sub || op == Op.xor) return konst(ty, 0);
+        if (op == Op.and || op == Op.or) return a;
+    }
+    return pure_(op, ty, a, b, 0);
+}
+
+uint cmpop(Cond c, ubyte ty, uint a, uint b)
+{
+    if (isConst(a) && isConst(b))
+    {
+        const x = constVal(a), y = constVal(b); const sx = sconstVal(a), sy = sconstVal(b);
+        bool r;
+        final switch (c)
+        {
+            case Cond.eq: r = x == y; break; case Cond.ne: r = x != y; break;
+            case Cond.lt: r = sx < sy; break; case Cond.le: r = sx <= sy; break; case Cond.gt: r = sx > sy; break; case Cond.ge: r = sx >= sy; break;
+            case Cond.ult: r = x < y; break; case Cond.ule: r = x <= y; break; case Cond.ugt: r = x > y; break; case Cond.uge: r = x >= y; break;
+        }
+        return konst(Ty.i32, r);
+    }
+    if (isConst(a)) { const t = a; a = b; b = t; c = condSwap(c); }
+    if (a == b) return konst(Ty.i32, c == Cond.eq || c == Cond.le || c == Cond.ge || c == Cond.ule || c == Cond.uge);
+    // (cmp x) != 0 => cmp x ; (cmp x) == 0 => !cmp x
+    if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq))
+    {
+        if (ins[a].op == Op.cmp)
+        {
+            if (c == Cond.ne) return a;
+            return pure_(Op.cmp, ins[a].ty, ins[a].a, ins[a].b, condNot(cast(Cond)ins[a].c));
+        }
+        if (ins[a].op == Op.fcmp)
+        {
+            if (c == Cond.ne) return a;
+            return pure_(Op.fcmp, ins[a].ty, ins[a].a, ins[a].b, ins[a].c ^ condNeg);
+        }
+    }
+    return pure_(Op.cmp, ty, a, b, c);
+}
+
+/// The value v, known to be 0 or 1, negated
+uint notBool(uint b)
+{
+    if (isConst(b)) return konst(Ty.i32, !constVal(b));
+    if (ins[b].op == Op.cmp) return pure_(Op.cmp, ins[b].ty, ins[b].a, ins[b].b, condNot(cast(Cond)ins[b].c));
+    if (ins[b].op == Op.fcmp) return pure_(Op.fcmp, ins[b].ty, ins[b].a, ins[b].b, ins[b].c ^ condNeg);
+    return cmpop(Cond.eq, Ty.i32, b, konst(Ty.i32, 0));
+}
+
+uint ext(Op op, ubyte ty, uint a, uint fromBits)
+{
+    if (fromBits >= (8u << (ty & 3))) return a;     // nothing to extend
+    if (isConst(a))
+    {
+        ulong x = constVal(a);
+        if (fromBits < 64) { x &= (1UL << fromBits) - 1; if (op == Op.sext && (x >> (fromBits - 1)) & 1) x |= ~((1UL << fromBits) - 1); }
+        return konst(ty, x);
+    }
+    {
+        auto j = &ins[a];
+        // an extension of an extension from no more bits: extend the original value once
+        if ((j.op == Op.zext || (j.op == Op.sext && op == Op.sext)) && j.c <= fromBits)
+            return pure_(j.op, ty, j.a, 0, j.c);
+        // narrow loads are zero-extended to the full register by the emitter
+        if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) == fromBits && fromBits < 64) return a;
+        // so are the results of comparisons
+        if (op == Op.zext && (j.op == Op.cmp || j.op == Op.fcmp)) return a;
+    }
+    return pure_(op, ty, a, 0, fromBits);
+}
+
+// ---------------------------------------------------------------- blocks and variables (Braun et al.)
+
+uint newBlock()
+{
+    Blk b; b.phiHead = none; b.predHead = none; b.hoistHead = none; b.hoistTail = none; b.loop = none; b.idom = none; b.rpo = none; b.retHi = none;
+    const id = B.push(b);
+    const need = (id + 1) * nvar;
+    if (curdef.cap < need) curdef.grow(need);
+    curdef.n = need;
+    if (nvar) memset(curdef.p + id * nvar, 0xFF, nvar * 4);
+    return id;
+}
+void startBlock(uint b) { cur = b; B[b].first = B[b].last = ins.n; }
+void endBlock() { B[cur].last = ins.n; }
+void addEdge(uint from, uint to) { B[to].predHead = edges.push(Edge(from, B[to].predHead)); B[to].npred++; }
+
+void writeVar(uint var, uint blk, uint v) { pragma(inline, true); curdef[blk * nvar + var] = v; }
+
+private uint newPhi(uint blk, uint var)
+{
+    const save = cur; cur = blk;
+    const v = emitRaw(Op.phi, varTy[var], 0, 0, var);
+    cur = save;
+    phiNext.setLen(ins.n);
+    phiNext[v] = B[blk].phiHead; B[blk].phiHead = v;
+    return v;
+}
+
+uint readVar(uint var, uint blk)
+{
+    const v = curdef[blk * nvar + var];
+    if (v != none) return resolve(v);
+    return readVarRec(var, blk);
+}
+
+private uint readVarRec(uint var, uint blk)
+{
+    uint val;
+    if (!B[blk].sealed)
+        val = newPhi(blk, var);                         // incomplete: operands are added when the block is sealed
+    else if (B[blk].npred == 1)
+        val = readVar(var, edges[B[blk].predHead].from);
+    else if (B[blk].npred == 0)
+        val = konst(varTy[var], 0);                     // read of an uninitialised variable
+    else
+    {
+        const phi = newPhi(blk, var);
+        writeVar(var, blk, phi);
+        val = addPhiOperands(var, phi);
+    }
+    writeVar(var, blk, val);
+    return val;
+}
+
+private uint addPhiOperands(uint var, uint phi)
+{
+    const blk = blockOf[phi];
+    const first = phiops.n;
+    phiops.setLen(first + B[blk].npred);
+    uint k = 0;
+    for (uint e = B[blk].predHead; e != none; e = edges[e].next)
+    {
+        const v = readVar(var, edges[e].from);          // may grow phiops
+        phiops[first + k++] = v;
+    }
+    ins[phi].a = first; ins[phi].b = k;
+    return tryRemoveTrivialPhi(phi);
+}
+
+uint tryRemoveTrivialPhi(uint phi)
+{
+    uint same = none;
+    foreach (i; 0 .. ins[phi].b)
+    {
+        const op = resolve(phiops[ins[phi].a + i]);
+        if (op == same || op == phi) continue;
+        if (same != none) return phi;
+        same = op;
+    }
+    if (same == none) same = konst(ins[phi].ty, 0);
+    ins[phi].op = Op.copy; ins[phi].a = same;           // users see `same` through resolve()
+    return same;
+}
+
+void sealBlock(uint blk)
+{
+    B[blk].sealed = true;
+    for (uint p = B[blk].phiHead; p != none; p = phiNext[p])
+        if (ins[p].op == Op.phi && ins[p].b == 0)
+            addPhiOperands(ins[p].c, p);
+}
+
+/// A phi in blk, which has exactly two predecessors: a comes along the edge added first, b along the one added last
+uint manualPhi(ubyte ty, uint blk, uint a, uint b)
+{
+    if (a == b) return a;
+    const save = cur; cur = blk;
+    const first = phiops.n; phiops.push(b); phiops.push(a);     // the predecessor list is newest first
+    const v = emitRaw(Op.phi, ty, first, 2, 0);
+    cur = save;
+    phiNext.setLen(ins.n);
+    phiNext[v] = B[blk].phiHead; B[blk].phiHead = v;
+    return v;
+}
+
+// ---------------------------------------------------------------- memory
+
+struct Addr { uint base; int off; }
+Addr splitAddr(uint a)
+{
+    const i = &ins[a];
+    if (i.op == Op.add && isConst(i.b)) { const c = sconstVal(i.b); if (c == cast(int)c) return Addr(i.a, cast(int)c); }
+    return Addr(a, 0);
+}
+uint joinAddr(Addr a) { return a.off ? binop(Op.add, Ty.i64, a.base, konst(Ty.i64, cast(ulong)cast(long)a.off)) : a.base; }
+
+// Loads within a block are value numbered against the block's memory epoch; a store forwards its value.
+struct LastStore { uint base; int off; ubyte ty; uint val; uint blk; uint epoch; }
+__gshared LastStore lastStore;
+
+uint load(ubyte ty, Addr a)
+{
+    if (lastStore.blk == cur && lastStore.epoch == B[cur].memEpoch && lastStore.base == a.base && lastStore.off == a.off && lastStore.ty == ty)
+        return lastStore.val;
+    if (hcount > (1 << (HBITS - 1)))
+        hashReset();
+    // value number (load, base, off, epoch) within the block
+    uint h = hashKey(Op.load, ty, a.base, B[cur].memEpoch + cur * 7919, cast(uint)a.off);
+    for (;; h = (h + 1) & HMASK)
+    {
+        if (hstamp[h] != hgen) break;
+        const w = htab[h];
+        const i = &ins[w];
+        if (i.op == Op.load && i.ty == ty && i.a == a.base && i.c == cast(uint)a.off && blockOf[w] == cur && i.b == B[cur].memEpoch)
+            return w;
+    }
+    const v = emitRaw(Op.load, ty, a.base, B[cur].memEpoch, cast(uint)a.off, Fpinned);
+    hstamp[h] = hgen; htab[h] = v; hcount++;
+    return v;
+}
+void store(ubyte ty, Addr a, uint val)
+{
+    emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
+    B[cur].memEpoch++;
+    lastStore = LastStore(a.base, a.off, ty, val, cur, B[cur].memEpoch);
+}
+void clobberMemory() { B[cur].memEpoch++; }
+
+// ---------------------------------------------------------------- control flow analysis
+
+uint nsuccs(ref Blk b)
+{
+    final switch (b.term)
+    {
+        case Term.none: case Term.ret: case Term.retv: case Term.exit: return 0;
+        case Term.jmp: return 1;
+        case Term.br: return 2;
+        case Term.sw: return b.s1;
+    }
+}
+uint succ(ref Blk b, uint k) { if (b.term == Term.sw) return swsucc[b.s0 + k]; return k ? b.s1 : b.s0; }
+
+bool dominates(uint a, uint b)
+{
+    const ra = B[a].rpo;
+    while (B[b].rpo > ra) b = B[b].idom;
+    return a == b;
+}
+
+void analyzeCfg()
+{
+    const nb = B.n;
+    dfsState.setLen(nb); dfsIter.setLen(nb); loopEnd.setLen(nb); loopParent.setLen(nb); preheader.setLen(nb);
+    foreach (i; 0 .. nb) { dfsState[i] = 0; B[i].reach = false; }
+    // iterative depth-first search, postorder
+    rpoList.setLen(nb);
+    uint npost = 0;
+    dfsStack.n = 0; dfsStack.push(entry); dfsState[entry] = 1; dfsIter[entry] = 0;
+    while (dfsStack.n)
+    {
+        const b = dfsStack[dfsStack.n - 1];
+        const ns = nsuccs(B[b]);
+        if (dfsIter[b] < ns)
+        {
+            const s = succ(B[b], dfsIter[b]++);
+            if (!dfsState[s]) { dfsState[s] = 1; dfsIter[s] = 0; dfsStack.push(s); }
+        }
+        else { dfsStack.n--; rpoList[npost++] = b; }
+    }
+    foreach (i; 0 .. npost / 2) { const t = rpoList[i]; rpoList[i] = rpoList[npost - 1 - i]; rpoList[npost - 1 - i] = t; }
+    rpoList.n = npost;
+    foreach (i; 0 .. npost) { auto b = &B[rpoList[i]]; b.rpo = i; b.reach = true; b.idom = none; b.loop = none; }
+    // dominators (Cooper, Harvey, Kennedy)
+    B[entry].idom = entry;
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        foreach (i; 1 .. npost)
+        {
+            const b = rpoList[i];
+            uint nid = none;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+            {
+                uint p = edges[e].from;
+                if (!B[p].reach || B[p].idom == none) continue;
+                if (nid == none) { nid = p; continue; }
+                uint q = nid;
+                while (p != q)
+                {
+                    while (B[p].rpo > B[q].rpo) p = B[p].idom;
+                    while (B[q].rpo > B[p].rpo) q = B[q].idom;
+                }
+                nid = p;
+            }
+            if (B[b].idom != nid) { B[b].idom = nid; changed = true; }
+        }
+    }
+    // a cycle that is not a loop with a single entry?
+    irreducibleCfg = false;
+    foreach (i; 0 .. npost)
+    {
+        const b = rpoList[i];
+        for (uint e = B[b].predHead; e != none; e = edges[e].next)
+        {
+            const p = edges[e].from;
+            if (B[p].reach && B[p].rpo >= i && !dominates(b, p)) { irreducibleCfg = true; return; }
+        }
+    }
+    /* Loops: a header is the target of an edge from a block it dominates, and the loop is the blocks
+     * that reach such an edge without passing the header. Headers are visited outermost first,
+     * so that B[].loop ends up as the innermost loop of each block.
+     */
+    loopItems.setLen(nb); itemNext.setLen(nb); itemTail.setLen(nb); loopMark.setLen(nb);
+    memset(loopMark.p, 0xFF, nb * 4);
+    bool anyLoop = false;
+    foreach (i; 0 .. npost)
+    {
+        const h = rpoList[i];
+        loopEnd[h] = none; preheader[h] = none; loopParent[h] = none;
+        loopItems[h] = none; itemTail[h] = none;
+        uint fwd = none, nfwd = 0;
+        work.n = 0;
+        for (uint e = B[h].predHead; e != none; e = edges[e].next)
+        {
+            const p = edges[e].from;
+            if (!B[p].reach) continue;
+            if (B[p].rpo >= i) work.push(p);
+            else { fwd = p; nfwd++; }
+        }
+        if (!work.n) continue;
+        anyLoop = true;
+        loopEnd[h] = i;
+        if (nfwd == 1 && B[fwd].term == Term.jmp) preheader[h] = fwd;
+        loopParent[h] = B[h].loop;
+        B[h].loop = h;
+        loopMark[h] = h;                    // marks: in the loop of h
+        while (work.n)
+        {
+            const b = work[--work.n];
+            if (loopMark[b] == h) continue;
+            loopMark[b] = h;
+            B[b].loop = h;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+                if (B[edges[e].from].reach) work.push(edges[e].from);
+        }
+    }
+    if (!anyLoop) return;
+    /* Reorder so that each loop is contiguous: blocks that follow a loop's header in reverse
+     * postorder without being in the loop move behind the loop. Each loop (and the function,
+     * item list `nb`) gets the list of its blocks and inner loops, in reverse postorder.
+     */
+    uint rootHead = none, rootTail = none;
+    foreach (i; 0 .. npost)
+    {
+        const b = rpoList[i];
+        itemNext[b] = none;
+        uint L = B[b].loop;
+        if (L == b) L = loopParent[b];      // a header stands for its loop in the enclosing list
+        if (L == none) { if (rootTail == none) rootHead = b; else itemNext[rootTail] = b; rootTail = b; }
+        else { if (itemTail[L] == none) loopItems[L] = b; else itemNext[itemTail[L]] = b; itemTail[L] = b; }
+    }
+    // walk the lists depth first; dfsStack holds the loops that are open, dfsIter their positions
+    uint n = 0;
+    dfsStack.n = 0;
+    uint it = rootHead;
+    for (;;)
+    {
+        if (it == none)
+        {
+            if (!dfsStack.n) break;
+            const L = dfsStack[--dfsStack.n];
+            loopEnd[L] = n - 1;
+            it = itemNext[L];
+            continue;
+        }
+        rpoList[n] = it; B[it].rpo = n; n++;
+        if (loopEnd[it] != none) { dfsStack.push(it); it = loopItems[it]; }
+        else it = itemNext[it];
+    }
+    assert(n == npost);
+}
+
+/// Is there a cycle that is not a loop with a single entry? Then the rpo ranges do not describe the liveness.
+bool irreducible() { return irreducibleCfg; }
+
+private bool definedOutside(uint v, uint header)
+{
+    if (isVirtual(ins[v].op)) return true;
+    return B[blockOf[v]].rpo < B[header].rpo;
+}
+
+/// One forward pass in reverse postorder: operands are resolved, pure instructions are value numbered
+/// against the dominator tree, and loop-invariant ones move to the preheader of the outermost loop they are invariant in.
+void gvnLicm()
+{
+    hashReset();
+    hoistNext.setLen(ins.n + 64);
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const bi = rpoList[ri];
+        auto blk = &B[bi];
+        cur = bi;
+        for (uint p = blk.phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            foreach (k; 0 .. ins[p].b) phiops[ins[p].a + k] = resolve(phiops[ins[p].a + k]);
+        }
+        foreach (v; blk.first .. blk.last)
+        {
+            auto i = &ins[v];
+            const op = i.op;
+            if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) continue;
+            if (op == Op.call)
+            {
+                for (uint k = 0; k < i.b; k += 2) args[i.a + k] = resolve(args[i.a + k]);
+                auto ci = &calls[i.c];
+                if (!ci.sym) ci.target = resolve(ci.target);
+                continue;
+            }
+            i.a = resolve(i.a);
+            if (hasB(op)) i.b = resolve(i.b);
+            if (!isPureOp(op)) continue;
+            // value numbering
+            if (hcount > (1 << (HBITS - 1))) hashReset();
+            uint h = hashKey(op, i.ty, i.a, i.b, i.c);
+            bool replaced = false;
+            for (;; h = (h + 1) & HMASK)
+            {
+                if (hstamp[h] != hgen) { hstamp[h] = hgen; htab[h] = v; hcount++; break; }
+                const w = htab[h];
+                const j = &ins[w];
+                if (j.op == op && j.ty == i.ty && j.a == i.a && j.b == i.b && j.c == i.c)
+                {
+                    if (dominates(blockOf[w], bi)) { i.op = Op.copy; i.a = w; replaced = true; }
+                    else htab[h] = v;
+                    break;
+                }
+            }
+            if (replaced) continue;
+            // loop-invariant code motion
+            uint L = blk.loop, target = none;
+            if (L != none && isHoistable(op))
+            {
+                while (L != none && preheader[L] != none && definedOutside(i.a, L) && (!hasB(op) || definedOutside(i.b, L)))
+                {
+                    target = preheader[L];
+                    L = loopParent[L];
+                }
+                if (target != none)
+                {
+                    i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
+                    if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
+                    B[target].hoistTail = v;
+                }
+            }
+        }
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+        {
+            blk.cond = resolve(blk.cond);
+            if (blk.retHi != none) blk.retHi = resolve(blk.retHi);
+        }
+    }
+    // operands of phis that come in over back edges may have been replaced since
+    foreach (ri; 0 .. rpoList.n)
+    {
+        for (uint p = B[rpoList[ri]].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            foreach (k; 0 .. ins[p].b) phiops[ins[p].a + k] = resolve(phiops[ins[p].a + k]);
+        }
+    }
+}
+
+private void mark(uint v, bool addr = false)
+{
+    pragma(inline, true);
+    uses[v]++;
+    if (addr) addrUses[v]++;
+    if (!(ins[v].fl & Flive)) { ins[v].fl |= Flive; work.push(v); }
+}
+
+/// Mark live instructions from the roots (side effects and block terminators) and count uses
+void dce()
+{
+    const n = ins.n;
+    uses.setLen(n); addrUses.setLen(n);
+    memset(uses.p, 0, n * 4); memset(addrUses.p, 0, n * 4);
+    work.n = 0;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        foreach (v; blk.first .. blk.last)
+        {
+            const op = ins[v].op;
+            if (op == Op.store || op == Op.call || op == Op.memcpy || op == Op.trap) { ins[v].fl |= Flive; work.push(v); }
+        }
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) mark(blk.cond);
+        if (blk.term == Term.retv && blk.retHi != none) mark(blk.retHi);
+    }
+    while (work.n)
+    {
+        const v = work[--work.n];
+        const i = &ins[v];
+        switch (i.op)
+        {
+            case Op.konst: case Op.param: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.phi: foreach (k; 0 .. i.b) mark(phiops[i.a + k]); break;
+            case Op.call:
+                for (uint k = 0; k < i.b; k += 2) mark(args[i.a + k]);
+                if (!calls[i.c].sym) mark(calls[i.c].target);
+                break;
+            case Op.load: mark(i.a, true); break;
+            case Op.store: mark(i.a, true); mark(i.b); break;
+            default:
+                mark(i.a);
+                if (hasB(i.op)) mark(i.b);
+                break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- debugging
+
+/// Print the function's instructions by block
+void ssaDump(const(char)* title)
+{
+    import core.stdc.stdio : fprintf, stderr;
+    static immutable string[] names = [__traits(allMembers, Op)];
+    static immutable string[7] terms = ["none", "jmp", "br", "ret", "retv", "sw", "exit"];
+    fprintf(stderr, "---- %s\n", title);
+    void one(uint v)
+    {
+        const i = &ins[v];
+        const nm = names[i.op];
+        fprintf(stderr, "  %%%u = %.*s.t%d fl=%x a=%d b=%d c=%d", v, cast(int)nm.length, nm.ptr, i.ty, i.fl, i.a, i.b, i.c);
+        if (i.op == Op.phi)
+        {
+            fprintf(stderr, " [");
+            foreach (k; 0 .. i.b) fprintf(stderr, " %%%u", phiops[i.a + k]);
+            fprintf(stderr, " ]");
+        }
+        if (i.op == Op.call)
+        {
+            fprintf(stderr, " (");
+            foreach (k; 0 .. i.b / 2) fprintf(stderr, " %%%u@%d", args[i.a + 2 * k], args[i.a + 2 * k + 1]);
+            fprintf(stderr, " )");
+        }
+        fprintf(stderr, "\n");
+    }
+    foreach (bi; 0 .. B.n)
+    {
+        const b = &B[bi];
+        fprintf(stderr, "B%u: preds", bi);
+        for (uint e = b.predHead; e != none; e = edges[e].next) fprintf(stderr, " B%u", edges[e].from);
+        fprintf(stderr, "  idom B%d loop B%d\n", b.idom, b.loop);
+        for (uint p = b.phiHead; p != none; p = phiNext[p]) one(p);
+        for (uint h = b.hoistHead; h != none; h = hoistNext[h]) one(h);
+        foreach (v; b.first .. b.last)
+            if (ins[v].op != Op.nop && ins[v].op != Op.phi && blockOf[v] == bi) one(v);
+        fprintf(stderr, "  %s cond %%%d -> B%d B%d\n", terms[b.term].ptr, b.cond, b.s0, b.s1);
+    }
+}
