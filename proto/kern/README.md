@@ -46,3 +46,21 @@ ldc2 -O3 -release -boundscheck=off -mcpu=native -of=kern kmain.d kir.d kssa.d ko
 ```
 
 `check.sh` and the scripts in `bench/` contain the absolute paths of the machine they were written on.
+
+## Front end experiment (`kfront.d`)
+
+`kfront` is a lexer, a declaration pass and a single-pass body compiler for the subset of D that `bench/gen.py`
+generates. It types each expression as it parses it and emits SSA straight into the kernel: there is no syntax
+tree for function bodies and nothing is allocated per node.
+
+```
+ldc2 -O3 -release -boundscheck=off -mcpu=native -of=kfront kfront.d kir.d kssa.d kopt.d kcg.d kprint.d krun.d
+./kfront m*.d            # source to machine code, with per-stage cycle counts
+./kfront --fe m*.d       # stop after SSA construction (the equivalent of dmd -o- plus lowering)
+./kfront m0.d --run      # execute and print results in the format of bench/refmain.d
+```
+
+On the container, 1M lines (200 modules, 78,938 functions): 0.283 s to machine code, 3.5M lines/s; 0.147 s to SSA.
+dmd takes 2.2 s for `-o-` and 13.5 s for `-O` on the same input. All 159 test functions return dmd's results, and
+their code runs a geometric mean of 9% faster than dmd `-O -release -inline` without any inlining.
+It writes no object file and does none of the checks a full front end does beyond typing the subset.
