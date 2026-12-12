@@ -1213,7 +1213,8 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     if (kern)
     {
         import dmd.backend.kern.x64 : kernWrite;
-        kernWrite(sfunc);
+        import dmd.backend.kern.a64 : a64Write;
+        if (config.target_cpu == TARGET_AArch64) a64Write(sfunc); else kernWrite(sfunc);
     }
     else
         codgen(sfunc);                  // generate code

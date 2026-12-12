@@ -3473,20 +3473,17 @@ static if (1)
         return* pcode;
     }
 
-    /*****************************************************
-     * Write Dwarf-style exception tables.
+    /******************************************
+     * Start the exception table of a function: where it goes is recorded in sfunc.
      * Params:
-     *      sfunc = function to generate tables for
-     *      startoffset = size of function prolog
-     *      retoffset = offset from start of function to epilog
+     *      sfunc = function to generate the table for
+     *      seg = set to the segment of the table
+     * Returns: the buffer to write the table to
      */
     public
-    void dwarf_except_gentables(Funcsym* sfunc, uint startoffset, uint retoffset)
+    OutBuffer* dwarf_except_table_begin(Funcsym* sfunc, out int seg)
     {
-        if (!doUnwindEhFrame())
-            return;
-
-        int seg = dwarf_except_table_alloc(sfunc);
+        seg = dwarf_except_table_alloc(sfunc);
         OutBuffer* buf = SegData[seg].SDbuf;
         buf.reserve(100);
 
@@ -3506,6 +3503,24 @@ static if (1)
 
             sfunc.Sfunc.LSDAsym = s;
         }
+        return buf;
+    }
+
+    /*****************************************************
+     * Write Dwarf-style exception tables.
+     * Params:
+     *      sfunc = function to generate tables for
+     *      startoffset = size of function prolog
+     *      retoffset = offset from start of function to epilog
+     */
+    public
+    void dwarf_except_gentables(Funcsym* sfunc, uint startoffset, uint retoffset)
+    {
+        if (!doUnwindEhFrame())
+            return;
+
+        int seg;
+        OutBuffer* buf = dwarf_except_table_begin(sfunc, seg);
         import dmd.backend.dwarfeh : dwehtable;
         genDwarfEh(sfunc, seg, buf, (cgstate.usednteh & EHcleanup) != 0, startoffset, retoffset, dwehtable);
     }

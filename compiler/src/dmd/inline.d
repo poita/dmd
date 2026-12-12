@@ -1322,10 +1322,16 @@ public:
     bool smallCaller()
     {
         enum maxCallerLines = 150;
-        return registersToSpare() ||
-               parent.endloc.linnum >= parent.loc.linnum &&
-               parent.endloc.linnum - parent.loc.linnum <= maxCallerLines;
+        if (callerLines < 0)
+        {
+            // looked up once: going from one end of the function to the other and back
+            // costs a search of the line table each time
+            const first = parent.loc.linnum, last = parent.endloc.linnum;
+            callerLines = last >= first ? last - first : int.max;
+        }
+        return registersToSpare() || callerLines <= maxCallerLines;
     }
+    private int callerLines = -1;
 
     /* Calls in `exp` of functions with loops, which are inlined only as statements,
      * are moved into temporaries declared before the statement, as

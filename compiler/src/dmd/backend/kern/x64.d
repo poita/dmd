@@ -25,6 +25,7 @@ import dmd.backend.dwarfdbginf : dwarf_CFA_set_loc, dwarf_CFA_set_reg_offset, dw
 
 import dmd.backend.kern.ssa;
 import dmd.backend.kern.lower;
+import dmd.backend.kern.alloc;
 
 nothrow:
 
@@ -32,8 +33,8 @@ private:
 
 enum : ubyte { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, NOREG = 0xFF }
 // rax, rcx, rdx and r11 are scratch (never allocated); xmm14 and xmm15 (registers 30 and 31) are scratch
-enum uint gpCallerSaved = (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10);
-enum uint gpCalleeSaved = (1 << RBX) | (1 << RBP) | (1 << R12) | (1 << R13) | (1 << R14) | (1 << R15);
+enum uint x64CallerSaved = (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10);
+enum uint x64CalleeSaved = (1 << RBX) | (1 << RBP) | (1 << R12) | (1 << R13) | (1 << R14) | (1 << R15);
 enum uint xmmAlloc = 0x3FFF;
 enum X14 = 30, X15 = 31;
 
@@ -41,360 +42,16 @@ struct Reloc { uint at; void* sym; int addend; ubyte kind; ubyte trail; }   // k
 /// A jump to resolve: `at` is the position of its 32 bit displacement
 struct Fix { uint at; uint tgt; ubyte kind; }
 enum : ubyte { FixJmp = 1, FixLocal = 2, FixJpSkip = 4, FixShort = 8 }    // jmp not jcc; tgt is a code position, not a block; follows a `jp` over it
-struct Move { uint d; uint s; }     // d: destination register or 0x100 + slot; s: source value, or 0x8000_0000 + physical register
-/// A range of code and where the unwinder continues when a call in it throws
-struct EhSite { uint start, end; uint lpad; uint blk, handler; long bcatch; }
 struct Cfa { uint at; ubyte reg; }  // after the instruction ending at `at`: reg pushed, or (NOREG) the frame allocated
 
 __gshared
 {
-    Vec!uint order;          // live instructions in emission order
-    Vec!uint pos;            // per instruction: index in order
-    Vec!uint iend;           // per instruction: last position where its value is needed
-    Vec!uint want, takenUntil;
-    Vec!uint rend;           // per phi: last real use, before the extension over its loop
-    Vec!ubyte regOf;         // per instruction: register (xmm registers as 16 + n), or NOREG
-    Vec!int slotOf;          // per instruction: spill slot, else -1
-    Vec!uint bStart, bEnd;   // per block: positions
-    Vec!uint callsBefore;    // per position: number of call-like instructions at earlier positions
-    Vec!uint blockLabel;     // per block: code offset
-    Vec!ubyte code;
     Vec!Fix fixups;
     Vec!uint cutSum;         // resolveJumps: bytes cut before each jump
     Vec!Reloc relocs;
-    Vec!Move moves;
     Vec!Cfa cfas;
-    Vec!EhSite ehSites;      // in the order of the code, outer handlers before inner ones
-    uint frameSize, usedCallee, spillBase, nSpill, npush;
 }
 
-bool isCallLike(ref Ins i) { return i.op == Op.call || i.op == Op.tlsaddr; }
-bool producesValue(ref Ins i)
-{
-    if (i.fl & Ffused) return false;
-    switch (i.op)
-    {
-        case Op.store: case Op.memcpy: case Op.trap: case Op.nop: case Op.copy: case Op.konst: case Op.frameaddr: case Op.globaddr: return false;
-        case Op.call: return i.ty != Ty.none;
-        default: return true;
-    }
-}
-
-/// Decide what is folded into its user, lay the blocks out in reverse postorder and number the instructions
-void layout()
-{
-    const n = ins.n;
-    pos.setLen(n); iend.setLen(n); rend.setLen(n); regOf.setLen(n); slotOf.setLen(n);
-    bStart.setLen(B.n); bEnd.setLen(B.n);
-    order.n = 0;
-    void place(uint v)
-    {
-        auto i = &ins[v];
-        if (!(i.fl & Flive) || i.op == Op.copy || isVirtual(i.op)) return;
-        // an add that is only used as an address becomes an addressing mode
-        if (i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op))
-        {
-            i.fl |= Ffused;
-            return;
-        }
-        if (i.fl & Ffused) return;
-        pos[v] = order.n; iend[v] = order.n; rend[v] = order.n; regOf[v] = NOREG; slotOf[v] = -1;
-        order.push(v);
-    }
-    bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op); }
-    // a shift that only scales the index of fused addresses becomes part of the addressing mode
-    foreach (ri; 0 .. rpoList.n)
-    {
-        auto blk = &B[rpoList[ri]];
-        foreach (v; blk.first .. blk.last)
-        {
-            auto i = &ins[v];
-            if ((i.fl & Flive) && addrOnly(v) && ins[i.b].op == Op.shl) addrUses[i.b]++;
-        }
-    }
-    foreach (ri; 0 .. rpoList.n)
-    {
-        auto blk = &B[rpoList[ri]];
-        foreach (v; blk.first .. blk.last)
-        {
-            auto j = &ins[v];
-            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && j.ty == Ty.i64) j.fl |= Ffused;
-        }
-    }
-    foreach (ri; 0 .. rpoList.n)
-    {
-        const bi = rpoList[ri];
-        auto blk = &B[bi];
-        if (blk.term == Term.br)
-        {   // a compare whose only use is the branch of its block is emitted with the branch
-            const c = blk.cond;
-            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi && !(ins[c].fl & Fhoisted)) ins[c].fl |= Ffused;
-        }
-        // a load whose only use is the next instruction becomes that instruction's memory operand
-        foreach (v; blk.first .. blk.last)
-        {
-            auto l = &ins[v];
-            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16) continue;
-            uint u = v + 1;
-            bool skippable(uint x)
-            {
-                auto j = &ins[x];
-                if (!(j.fl & Flive) || isVirtual(j.op) || j.op == Op.copy || j.op == Op.phi) return true;
-                if ((j.fl & Ffused) && (j.op == Op.add || j.op == Op.shl)) return true;
-                if (addrOnly(x)) return true;
-                return false;
-            }
-            while (u < blk.last && skippable(u)) u++;
-            if (u >= blk.last) continue;
-            auto j = &ins[u];
-            if (j.fl & Fhoisted) continue;
-            const isCmp = j.op == Op.cmp;
-            if (isCmp && (j.fl & Ffused))
-            {   // emitted with the branch: nothing may come in between
-                uint x = u + 1;
-                while (x < blk.last && skippable(x)) x++;
-                if (x < blk.last) continue;
-            }
-            const commut = j.op == Op.add || j.op == Op.mul || j.op == Op.and || j.op == Op.or || j.op == Op.xor || j.op == Op.fadd || j.op == Op.fmul;
-            const okOp = commut || j.op == Op.sub || j.op == Op.fsub || j.op == Op.fdiv || isCmp;
-            if (!okOp || j.ty != l.ty || j.a == j.b || addrOnly(u)) continue;
-            if (j.a == v && commut && !isConst(j.b)) { j.a = j.b; j.b = v; }
-            if (j.b == v || (j.a == v && isCmp)) l.fl |= Ffused;
-        }
-        bStart[bi] = order.n;
-        for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);
-        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) place(v);
-        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) place(h);
-        bEnd[bi] = order.n;
-        order.push(none);       // the terminator's position
-    }
-}
-
-void useAt(uint v, uint p, uint useBlk)
-{
-    auto i = &ins[v];
-    if (isVirtual(i.op)) return;
-    if (i.fl & Ffused)
-    {
-        useAt(i.a, p, useBlk);
-        if (hasB(i.op)) useAt(i.b, p, useBlk);
-        return;
-    }
-    // a value defined outside a loop and used inside it is needed until the loop ends
-    uint e = p;
-    const db = B[blockOf[v]].rpo;
-    for (uint L = B[useBlk].loop; L != none; L = loopParent[L])
-    {
-        if (db >= B[L].rpo && db <= loopEnd[L]) break;
-        const le = bEnd[rpoList[loopEnd[L]]];
-        if (le > e) e = le;
-    }
-    if (e > iend[v]) iend[v] = e;
-    /* What leaves a loop that only its header exits sees the values of the header's phis as
-     * they are at the header: such a use does not keep the phi's value of the iteration alive
-     */
-    if (i.op == Op.phi)
-    {
-        const h = blockOf[v];
-        if (!(loopEnd[h] != none && headerExitOnly[h] && B[useBlk].rpo > loopEnd[h]) && e > rend[v]) rend[v] = e;
-    }
-}
-
-void liveness()
-{
-    callsBefore.setLen(order.n + 1);
-    uint ncalls = 0;
-    foreach (ri; 0 .. rpoList.n)
-    {
-        const bi = rpoList[ri];
-        auto blk = &B[bi];
-        foreach (p; bStart[bi] .. bEnd[bi])
-        {
-            callsBefore[p] = ncalls;
-            const v = order[p];
-            auto i = &ins[v];
-            switch (i.op)
-            {
-                case Op.param: case Op.ehreg: case Op.trap: break;
-                case Op.tlsaddr: ncalls++; break;
-                case Op.phi:
-                {
-                    uint k = 0;
-                    for (uint e = blk.predHead; e != none; e = edges[e].next, k++)
-                    {
-                        const pr = edges[e].from;
-                        if (B[pr].reach) useAt(phiops[i.a + k], bEnd[pr], pr);
-                    }
-                    break;
-                }
-                case Op.call:
-                    for (uint k = 0; k < i.b; k += 2) useAt(args[i.a + k], p, bi);
-                    if (!calls[i.c].sym) useAt(calls[i.c].target, p, bi);
-                    ncalls++;
-                    break;
-                case Op.load: useAt(i.a, p, bi); break;
-                default:
-                    useAt(i.a, p, bi);
-                    if (hasB(i.op)) useAt(i.b, p, bi);
-                    break;
-            }
-        }
-        const pe = bEnd[bi];
-        callsBefore[pe] = ncalls;
-        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) useAt(blk.cond, pe, bi);
-        if (blk.term == Term.retv && blk.retHi != none) useAt(blk.retHi, pe, bi);
-    }
-    callsBefore[order.n] = ncalls;
-}
-
-uint bsfU(uint v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
-uint popcntU(uint v) { uint n = 0; for (; v; v &= v - 1) n++; return n; }
-
-/// A merge phi may take over loop phi ph's register if nothing is in that register at the ends of its predecessors
-bool phiTakeoverOk(uint v, uint ph, uint p)
-{
-    for (uint e = B[blockOf[v]].predHead; e != none; e = edges[e].next)
-    {
-        const pr = edges[e].from;
-        if (!B[pr].reach) continue;
-        if (bEnd[pr] > p) return false;                 // v heads a loop itself
-        if (bEnd[pr] < pos[ph]) return false;
-    }
-    return true;
-}
-
-bool allocGp(uint r) { return r < 16 && ((gpCallerSaved | gpCalleeSaved) >> r) & 1; }
-
-/// Linear scan over the layout order. A value that cannot get a register lives in a frame slot for its whole life.
-void regalloc()
-{
-    uint[32] act = void; uint nact = 0;
-    uint gpFree = gpCallerSaved | gpCalleeSaved, xmmFree = xmmAlloc;
-    usedCallee = 0; nSpill = 0;
-    int newSlot() { return cast(int)(nSpill++); }
-    // want[v]: the phi that v (eventually, through two-address destinations) flows into
-    want.setLen(ins.n); takenUntil.setLen(ins.n);
-    foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
-    foreach (p; 0 .. order.n)
-    {
-        const v = order[p];
-        if (v == none || ins[v].op != Op.phi || isFloat(ins[v].ty)) continue;
-        foreach (k; 0 .. ins[v].b) { const o = phiops[ins[v].a + k]; if (!isVirtual(ins[o].op) && (ins[o].fl & Flive) && want[o] == none && o != v) want[o] = v; }
-    }
-    foreach_reverse (p; 0 .. order.n)
-    {
-        const v = order[p];
-        if (v == none || want[v] == none) continue;
-        auto i = &ins[v];
-        if (i.op < Op.add || i.op > Op.zext || (i.fl & Ffused)) continue;
-        const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
-        if (!isVirtual(ins[i.a].op) && want[i.a] == none && ins[i.a].op != Op.phi) want[i.a] = want[v];
-        else if (commut && !isVirtual(ins[i.b].op) && want[i.b] == none && ins[i.b].op != Op.phi) want[i.b] = want[v];
-    }
-    foreach (p; 0 .. order.n)
-    {
-        const v = order[p];
-        if (v == none) continue;
-        auto i = &ins[v];
-        if (!producesValue(*i)) continue;
-        // expire
-        for (uint k = 0; k < nact; )
-        {
-            const a = act[k];
-            if (iend[a] <= p)
-            {
-                const r = regOf[a];
-                if (r >= 16) xmmFree |= 1u << (r - 16); else gpFree |= 1u << r;
-                act[k] = act[--nact];
-            }
-            else k++;
-        }
-        const flt = isFloatVal(v);
-        if (i.op == Op.phi)
-        {   // a phi at a loop header keeps its register until the moves on the back edges
-            for (uint e = B[blockOf[v]].predHead; e != none; e = edges[e].next)
-            {
-                const pr = edges[e].from;
-                if (B[pr].reach && bEnd[pr] > iend[v]) iend[v] = bEnd[pr];
-            }
-        }
-        const crossing = iend[v] > p + 1 && callsBefore[iend[v]] - callsBefore[p + 1] > 0;
-        if (flt)
-        {
-            if (crossing || !xmmFree)
-            {
-                // spill the active float value that ends last if it outlives this one
-                uint best = none;
-                if (!crossing) foreach (k; 0 .. nact) if (regOf[act[k]] >= 16 && (best == none || iend[act[k]] > iend[act[best]])) best = k;
-                if (best != none && iend[act[best]] > iend[v])
-                {
-                    const w = act[best];
-                    regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;
-                }
-                else slotOf[v] = newSlot();
-                continue;
-            }
-            uint hint = NOREG;
-            if (i.op == Op.param && i.c >= 16 && i.c < 30 && (xmmFree >> (i.c - 16)) & 1) hint = i.c;
-            if (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp && !isVirtual(ins[i.a].op) && regOf[i.a] >= 16 && regOf[i.a] != NOREG && (xmmFree >> (regOf[i.a] - 16)) & 1) hint = regOf[i.a];
-            const r = hint != NOREG ? hint : cast(ubyte)(16 + bsfU(xmmFree));
-            xmmFree &= ~(1u << (r - 16));
-            regOf[v] = cast(ubyte)r; act[nact++] = v;
-            continue;
-        }
-        // a value on its way into a loop phi takes over the phi's register once the phi itself is dead:
-        // the phi keeps the register reserved up to its back edges
-        if (want[v] != none && !(i.fl & Ffused))
-        {
-            uint ph = want[v];
-            // on the way into a merge phi that is itself on the way into a loop phi
-            if (pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi) ph = want[ph];
-            if (pos[ph] < p && regOf[ph] < 16 && rend[ph] <= p && takenUntil[ph] <= p && iend[v] <= iend[ph] && iend[ph] > p
-                && (i.op != Op.phi || phiTakeoverOk(v, ph, p))
-                // a value computed in the header itself would overwrite what a use after the loop reads
-                && (blockOf[v] != blockOf[ph] || loopEnd[blockOf[ph]] == none || iend[ph] <= bEnd[rpoList[loopEnd[blockOf[ph]]]]))
-            {
-                regOf[v] = regOf[ph]; ins[ph].fl |= Fnospill; takenUntil[ph] = iend[v];
-                if (i.op == Op.phi) rend[v] = iend[v];
-                continue;
-            }
-        }
-        uint cand = crossing ? gpFree & gpCalleeSaved : gpFree;
-        if (cand)
-        {
-            uint r = NOREG;
-            // prefer the register of an operand that dies here, or the incoming argument register
-            if (i.op == Op.phi)
-            {
-                foreach (k; 0 .. i.b) { const o = phiops[i.a + k]; if (!isVirtual(ins[o].op) && pos[o] < p && regOf[o] < 16 && (cand >> regOf[o]) & 1) { r = regOf[o]; break; } }
-            }
-            else if (i.op == Op.param) { if (i.c < 16 && (cand >> i.c) & 1) r = i.c; }
-            else if (i.op >= Op.add && i.op <= Op.zext)
-            {
-                const o = i.a;
-                if (!isVirtual(ins[o].op) && !(ins[o].fl & Ffused) && regOf[o] < 16 && (cand >> regOf[o]) & 1) r = regOf[o];
-            }
-            if (r == NOREG) r = (cand & gpCallerSaved) ? bsfU(cand & gpCallerSaved) : bsfU(cand);
-            gpFree &= ~(1u << r);
-            usedCallee |= (1u << r) & gpCalleeSaved;
-            regOf[v] = cast(ubyte)r; act[nact++] = v;
-            continue;
-        }
-        uint best = none;
-        foreach (k; 0 .. nact)
-        {
-            const r = regOf[act[k]];
-            if (r >= 16 || (crossing && !((gpCalleeSaved >> r) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
-            if (best == none || iend[act[k]] > iend[act[best]]) best = k;
-        }
-        if (best != none && iend[act[best]] > iend[v])
-        {
-            const w = act[best];
-            regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;
-        }
-        else slotOf[v] = newSlot();
-    }
-}
 
 // ---------------------------------------------------------------- x86-64 encoder
 
@@ -672,7 +329,6 @@ void parallelMoves(uint first)
     moves.n = first;
 }
 
-uint locOf(uint v) { return regOf[v] != NOREG ? regOf[v] : 0x100 + slotOf[v]; }
 
 /// The moves that carry phi operands along the edge from block `from` to block `to`. Returns false if there are none.
 bool phiMoves(uint from, uint to)
@@ -694,37 +350,6 @@ bool phiMoves(uint from, uint to)
     parallelMoves(first);
     return true;
 }
-bool hasPhiMoves(uint from, uint to)
-{
-    auto t = &B[to];
-    if (t.phiHead == none) return false;
-    uint k = 0;
-    for (uint e = t.predHead; e != none; e = edges[e].next, k++) if (edges[e].from == from) break;
-    for (uint p = t.phiHead; p != none; p = phiNext[p])
-    {
-        auto i = &ins[p];
-        if (i.op != Op.phi || !(i.fl & Flive)) continue;
-        const s = phiops[i.a + k];
-        if (isVirtual(ins[s].op) || locOf(s) != locOf(p)) return true;
-    }
-    return false;
-}
-
-/// The block emits no code but its (fused) compare and branch
-bool testOnly(uint b)
-{
-    foreach (p; bStart[b] .. bEnd[b])
-    {
-        auto i = &ins[order[p]];
-        if (i.op == Op.phi) continue;
-        if ((i.fl & Ffused) && (i.op == Op.cmp)) continue;
-        return false;
-    }
-    return true;
-}
-/// An empty block that only jumps on, with nothing to move on the way, is skipped
-bool isTrampoline(uint b) { return bStart[b] == bEnd[b] && B[b].term == Term.jmp && B[b].s0 != b && !hasPhiMoves(b, B[b].s0); }
-uint thread(uint b) { uint n = 0; while (isTrampoline(b) && n++ < 64) b = B[b].s0; return b; }
 void jmpTo(uint blk) { b8(0xE9); fixups.push(Fix(code.n, thread(blk), FixJmp)); b32(0); }
 
 /// Jump to blk if jc holds. With blk == none the target is the place patchHere() is called at next.
@@ -1318,6 +943,8 @@ void emit()
 /// Allocate registers and generate the code of the function in SSA form into this module's buffer
 public void x64Generate(Symbol* sfunc)
 {
+    gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true;
     layout();
     liveness();
     regalloc();
@@ -1362,43 +989,7 @@ public void kernWrite(Symbol* sfunc)
         dwarf_CFA_set_reg_offset(RSP, cfa);
         if (c.reg != NOREG) dwarf_CFA_offset(c.reg, -cast(int)cfa);
     }
-    cgstate.usednteh = 0;
-    if (ehSites.n)
-    {
-        import dmd.backend.dwarfeh : dwehtable, DwEhTableEntry, actionTableInsert, writeDwarfEh;
-        import dmd.backend.dwarfdbginf : dwarf_except_table_alloc;
-        import dmd.common.outbuffer : OutBuffer;
-        cgstate.usednteh = EHtry;
-        const eseg = dwarf_except_table_alloc(sfunc);
-        OutBuffer* buf = SegData[eseg].SDbuf;
-        buf.reserve(100);
-        sfunc.Sfunc.LSDAoffset = cast(uint)buf.length();
-        dwehtable.reset();
-        OutBuffer atbuf;
-        {
-            DwEhTableEntry* d = dwehtable.push();
-            *d = DwEhTableEntry.init;
-            d.start = 0; d.end = code.n; d.prev = -1;
-        }
-        foreach (ref es; ehSites[])
-        {
-            if (es.start >= es.end) continue;
-            DwEhTableEntry* d = dwehtable.push();
-            *d = DwEhTableEntry.init;
-            d.start = es.start; d.end = es.end; d.lpad = es.lpad; d.prev = -1;
-            if (es.bcatch)
-            {
-                block* bf = cast(block*)cast(size_t)es.bcatch;
-                d.bcatch = bf;
-                uint[] pat = (*bf.actionTable)[];
-                uint offset = -1;
-                for (size_t u = pat.length; u; --u)
-                    offset = actionTableInsert(&atbuf, pat[u - 1], offset);
-                d.action = offset + 1;
-            }
-        }
-        writeDwarfEh(sfunc, eseg, buf, 0, dwehtable, atbuf);
-    }
+    writeEhTable(sfunc);
     sfunc.Sfunc.Fflags &= ~Fnothrow;
     if (!hasCalls) sfunc.Sfunc.Fflags |= Fnothrow;
 }
