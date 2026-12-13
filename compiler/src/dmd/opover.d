@@ -579,6 +579,9 @@ Expression opOverloadBinary(BinExp e, Scope* sc, Type[2] aliasThisStop)
     if (s_r && s_r == s) // https://issues.dlang.org/show_bug.cgi?id=12778
         s_r = null;
 
+    if (!s && !s_r)     // nothing to overload: do not make the template argument
+        return binAliasThis(e, sc, aliasThisStop);
+
     bool choseReverse;
     if (auto result = pickBestBinaryOverload(sc, opToArg(sc, e.op), s, s_r, e, choseReverse))
         return result;
@@ -1036,7 +1039,7 @@ Expression opOverloadBinaryAssign(BinAssignExp e, Scope* sc, Type[2] aliasThisSt
     }
 
     bool choseReverse;
-    if (auto res = pickBestBinaryOverload(sc, opToArg(sc, e.op), s, null, e, choseReverse))
+    if (auto res = s ? pickBestBinaryOverload(sc, opToArg(sc, e.op), s, null, e, choseReverse) : null)
         return res;
 
     Expression result = checkAliasThisForLhs(ad1, sc, e, aliasThisStop);

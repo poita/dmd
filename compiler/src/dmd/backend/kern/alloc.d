@@ -525,6 +525,69 @@ void regalloc()
         }
         else slotOf[v] = newSlot();
     }
+    shareSlots();
+}
+
+/* A phi in a frame slot and those of its operands that are in frame slots share one slot when
+ * no two of them are needed at the same time, which leaves no move on those edges: the values
+ * of a variable that did not get a register then stay in one place
+ */
+__gshared Vec!uint slotHead, slotNext;      // the values in each slot, as a list
+private void shareSlots()
+{
+    import core.stdc.stdlib : getenv;
+    __gshared int off = -1;
+    if (off < 0) off = getenv("DMD_KERN_NOSHARE") !is null;
+    if (off || !nSpill) return;
+    slotHead.setLen(nSpill);
+    foreach (k; 0 .. nSpill) slotHead[k] = none;
+    slotNext.setLen(ins.n);
+    bool any = false;
+    foreach (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none || slotOf[v] < 0 || regOf[v] != NOREG) continue;
+        slotNext[v] = slotHead[slotOf[v]];
+        slotHead[slotOf[v]] = v;
+        if (ins[v].op == Op.phi) any = true;
+    }
+    if (!any) return;
+    // is a no longer needed where b, which comes later in the layout, is made?
+    static bool before(uint a, uint b)
+    {
+        uint e = iend[a];
+        if (ins[a].op == Op.phi)
+        {   // the place of a loop's phi is kept to the end of the loop for what did get a register only
+            const h = blockOf[a];
+            if (loopEnd[h] != none && pos[b] < bEnd[rpoList[loopEnd[h]]]) e = rend[a];
+        }
+        return e <= pos[b];
+    }
+    static bool apart(uint a, uint b) { return pos[a] < pos[b] ? before(a, b) : before(b, a); }
+    foreach (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none || ins[v].op != Op.phi || slotOf[v] < 0 || regOf[v] != NOREG) continue;
+        const flt = isFloatVal(v);
+        foreach (k; 0 .. ins[v].b)
+        {
+            const o = phiops[ins[v].a + k];
+            if (isVirtual(ins[o].op) || regOf[o] != NOREG || slotOf[o] < 0 || slotOf[o] == slotOf[v] || isFloatVal(o) != flt) continue;
+            const sv = slotOf[v], so = slotOf[o];
+            bool ok = true;
+            uint n = 0;
+            for (uint a = slotHead[sv]; a != none && ok; a = slotNext[a])
+                for (uint b = slotHead[so]; b != none; b = slotNext[b])
+                    if (++n > 400 || !apart(a, b)) { ok = false; break; }
+            if (!ok) continue;
+            // the values of o's slot join v's
+            uint last = none;
+            for (uint b = slotHead[so]; b != none; b = slotNext[b]) { slotOf[b] = sv; last = b; }
+            slotNext[last] = slotHead[sv];
+            slotHead[sv] = slotHead[so];
+            slotHead[so] = none;
+        }
+    }
 }
 
 uint locOf(uint v) { return regOf[v] != NOREG ? regOf[v] : 0x100 + slotOf[v]; }

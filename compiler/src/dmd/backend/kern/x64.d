@@ -259,6 +259,8 @@ JC emitCmp(uint v)
     return jc;
 }
 
+__gshared Vec!uint lpStubs;     // landing pads with moves: handler, offset, length of the moves
+
 /// The scratch register of parallelMoves(): rax, but r11 where rax and rdx hold values (at landing pads)
 __gshared ubyte mvTmp = RAX;
 
@@ -943,14 +945,29 @@ void emit()
         }
     }
     // the moves on the way from a throwing call to a handler: the unwinder leaves rax and rdx set
+    lpStubs.n = 0;
     foreach (ref es; ehSites[])
     {
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         if (!hasPhiMoves(es.blk, es.handler)) { es.lpad = blockLabel[thread(es.handler)]; continue; }
         es.lpad = code.n;
+        const nr = relocs.n, nf = fixups.n;
         mvTmp = R11;
         phiMoves(es.blk, es.handler);
         mvTmp = RAX;
+        if (nr == relocs.n && nf == fixups.n)
+        {   // the same moves as an earlier landing pad of this handler?
+            import core.stdc.string : memcmp;
+            const len = code.n - es.lpad;
+            bool same = false;
+            for (uint k = 0; k + 3 <= lpStubs.n; k += 3)
+            {
+                if (lpStubs[k] != es.handler || lpStubs[k + 2] != len) continue;
+                if (memcmp(code.p + lpStubs[k + 1], code.p + es.lpad, len) == 0) { code.n = es.lpad; es.lpad = lpStubs[k + 1]; same = true; break; }
+            }
+            if (same) continue;
+            lpStubs.push(es.handler); lpStubs.push(es.lpad); lpStubs.push(len);
+        }
         jmpTo(es.handler);
     }
     resolveJumps();

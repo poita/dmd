@@ -1155,6 +1155,41 @@ bool foldBranches()
     return any;
 }
 
+/// Phis left with one distinct operand: removing a trivial phi during construction does not look again at
+/// the phis that use it, so a variable that a loop does not change keeps a header phi fed by a merge phi
+void cleanPhis()
+{
+    // values do not arrive from blocks that cannot be reached (call after analyzeCfg)
+    foreach (bi; 0 .. B.n)
+    {
+        if (dfsState[bi] || bi == entry) continue;
+        foreach (k; 0 .. nsuccs(B[bi])) removeEdge(bi, succ(B[bi], k));
+        B[bi].term = Term.exit;
+    }
+    bool again = true;
+    while (again)
+    {
+        again = false;
+        foreach (bi; 0 .. B.n)
+            for (uint p = B[bi].phiHead; p != none; p = phiNext[p])
+            {
+                if (ins[p].op != Op.phi || ins[p].b == 0) continue;
+                uint same = none;
+                bool many = false;
+                foreach (k; 0 .. ins[p].b)
+                {
+                    const op = resolve(phiops[ins[p].a + k]);
+                    if (op == same || op == p) continue;
+                    if (same != none) { many = true; break; }
+                    same = op;
+                }
+                if (many || same == none) continue;
+                ins[p].op = Op.copy; ins[p].a = same;
+                again = true;
+            }
+    }
+}
+
 /// Replace the operands that are copies by what they are copies of
 void resolveAll()
 {

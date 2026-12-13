@@ -2069,11 +2069,12 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     }
     if (!bailed)
     {
+        cleanPhis();
         gvnLicm();
         if (!kernNoFold)
         {
             bool changed = foldBranches();
-            if (changed) { analyzeCfg(); resolveAll(); }
+            if (changed) { analyzeCfg(); cleanPhis(); resolveAll(); }
             if (!kernNoSel && ifConvert()) { analyzeCfg(); resolveAll(); }
         }
         dce();
