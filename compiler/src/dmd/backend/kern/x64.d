@@ -166,6 +166,28 @@ uint fp(uint v, uint scratch)
     fload(scratch, slotMem(slotOf[v]), i.ty);
     return scratch;
 }
+/// A value in a register with a home slot is stored there where it is made, and those needed
+/// after a call are loaded again after it
+void storeHome(uint v)
+{
+    const r = regOf[v];
+    if (r >= 16) fstore(slotMem(homeOf[v]), r, Ty.f64);
+    else rm(0, 0x89, true, r, slotMem(homeOf[v]));
+}
+void afterIns(uint v, uint p)
+{
+    if (homeOf[v] >= 0 && regOf[v] != NOREG && ins[v].op != Op.param) storeHome(v);
+    const op = ins[v].op;
+    if (op != Op.call && op != Op.tlsaddr) return;
+    foreach (k; 0 .. reloadVals.n)
+    {
+        const w = reloadVals[k];
+        if (regOf[w] == NOREG || pos[w] >= p || p >= iend[w]) continue;
+        const r = regOf[w];
+        if (r >= 16) fload(r, slotMem(homeOf[w]), Ty.f64);
+        else rm(0, 0x8B, true, r, slotMem(homeOf[w]));
+    }
+}
 /// Register the result of v is computed into; finish() stores it if v lives in the frame
 uint dst(uint v) { return regOf[v] != NOREG ? regOf[v] : isFloatVal(v) ? X14 : RAX; }
 void finish(uint v, uint r)
@@ -865,6 +887,8 @@ void emit()
             moves.push(Move(locOf(v), 0x8000_0000 | i.c));
         }
         parallelMoves(m0);
+        foreach (v; eb.first .. eb.last)
+            if (ins[v].op == Op.param && (ins[v].fl & Flive) && homeOf[v] >= 0 && regOf[v] != NOREG) storeHome(v);
     }
     blockLabel.setLen(B.n);
     foreach (ri; 0 .. rpoList.n)
@@ -879,6 +903,7 @@ void emit()
             if (code.n + 512 > code.cap) code.grow(code.n + 512);
             noteLine(order[p], code.n);
             emitIns(order[p]);
+            if (reloadVals.n) afterIns(order[p], p);
         }
         uint next = none;
         foreach (rj; ri + 1 .. rpoList.n) if (!isTrampoline(rpoList[rj])) { next = rpoList[rj]; break; }
@@ -1014,6 +1039,7 @@ void emit()
 public void x64Generate(Symbol* sfunc)
 {
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
+    gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
     fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true;
     layout();
     liveness();

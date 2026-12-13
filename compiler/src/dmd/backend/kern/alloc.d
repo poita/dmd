@@ -45,6 +45,8 @@ __gshared
     Vec!int slotOf;          // per instruction: spill slot, else -1
     Vec!uint bStart, bEnd;   // per block: positions
     Vec!uint callsBefore;    // per position: number of call-like instructions at earlier positions
+    Vec!uint spillW;         // per instruction: its uses, weighted by loop depth (what spilling it costs)
+    Vec!ubyte blkDepth;      // per block: loop depth
     Vec!ubyte coldCross;     // per instruction: needed after a call of a block that does not continue
     uint coldCallAt = none;  // liveness: position of the last call so far in such a block, or none
     Vec!uint blockLabel;     // per block: code offset
@@ -54,6 +56,13 @@ __gshared
     uint frameSize, usedCallee, usedCalleeF, spillBase, nSpill, npush;
     // the target's registers: general registers are numbered below fpBase, floating point registers from it
     uint gpCallerSaved, gpCalleeSaved, fpCallerSaved, fpCalleeSaved;
+    /* caller-saved registers that a value needed across calls may have all the same, with a home
+     * slot it is stored to where it is made and loaded from after each call (no call result is in them)
+     */
+    uint gpReloadOk, fpReloadOk;
+    Vec!int homeOf;          // per instruction: the home slot of a value in such a register, else -1
+    Vec!uint reloadVals;     // the values that have one
+    Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
@@ -292,6 +301,11 @@ void useAt(uint v, uint p, uint useBlk)
     }
     if (e > iend[v]) iend[v] = e;
     if (coldCallAt != none && pos[v] < coldCallAt) coldCross[v] = 1;
+    {
+        const d = blkDepth[useBlk];
+        const w = 1u << (3 * (d < 5 ? d : 5));
+        spillW[v] = spillW[v] + w < spillW[v] ? uint.max : spillW[v] + w;
+    }
     /* What leaves a loop that only its header exits sees the values of the header's phis as
      * they are at the header: such a use does not keep the phi's value of the iteration alive
      */
@@ -380,10 +394,18 @@ void liveness()
     computeWant();
     scope (exit) if (ncand) candLiveness();
     callsBefore.setLen(order.n + 1);
-    coldCross.setLen(ins.n);
-    foreach (v; 0 .. ins.n) coldCross[v] = 0;
+    coldCross.setLen(ins.n); spillW.setLen(ins.n);
+    foreach (v; 0 .. ins.n) { coldCross[v] = 0; spillW[v] = 0; }
+    blkDepth.setLen(B.n);
+    foreach (b; 0 .. B.n)
+    {
+        uint d = 0;
+        for (uint L = B[b].loop; L != none && d < 255; L = loopParent[L]) d++;
+        blkDepth[b] = cast(ubyte)d;
+    }
     scope (exit) coldCallAt = none;
-    uint ncalls = 0;
+    callsW.setLen(order.n + 1);
+    uint ncalls = 0, nw = 0;
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
@@ -393,16 +415,18 @@ void liveness()
          * itself uses after them (coldCross)
          */
         const cold = blk.term == Term.exit || blk.term == Term.none;
+        const dw = 1u << (3 * (blkDepth[bi] < 5 ? blkDepth[bi] : 5));
         coldCallAt = none;
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             callsBefore[p] = ncalls;
+            callsW[p] = nw;
             const v = order[p];
             auto i = &ins[v];
             switch (i.op)
             {
                 case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.trap: break;
-                case Op.tlsaddr: if (cold) coldCallAt = p; else ncalls++; break;
+                case Op.tlsaddr: if (cold) coldCallAt = p; else { ncalls++; nw += dw; } break;
                 case Op.phi:
                 {
                     uint k = 0;
@@ -416,7 +440,7 @@ void liveness()
                 case Op.call:
                     for (uint k = 0; k < i.b; k += 2) useAt(args[i.a + k], p, bi);
                     if (!calls[i.c].sym) useAt(calls[i.c].target, p, bi);
-                    if (cold) coldCallAt = p; else ncalls++;
+                    if (cold) coldCallAt = p; else { ncalls++; nw += dw; }
                     break;
                 case Op.load: useAt(i.a, p, bi); break;
                 case Op.sel: useAt(i.a, p, bi); useAt(i.b, p, bi); useAt(i.c, p, bi); break;
@@ -428,11 +452,13 @@ void liveness()
         }
         const pe = bEnd[bi];
         callsBefore[pe] = ncalls;
+        callsW[pe] = nw;
         coldCallAt = none;
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) useAt(blk.cond, pe, bi);
         if (blk.term == Term.retv && blk.retHi != none) useAt(blk.retHi, pe, bi);
     }
     callsBefore[order.n] = ncalls;
+    callsW[order.n] = nw;
 }
 
 uint bsfU(uint v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
@@ -456,11 +482,54 @@ __gshared bool noPathLive;      // DMD_KERN_NOPATHLIVE: a phi's register is only
 __gshared bool noFloatWant;     // DMD_KERN_NOFLOATWANT: floating point values do not take over the registers of phis
 
 /// Linear scan over the layout order. A value that cannot get a register lives in a frame slot for its whole life.
+private __gshared int noSpillWInit = -1;
+private bool noSpillW()
+{
+    if (noSpillWInit < 0) { import core.stdc.stdlib : getenv; noSpillWInit = getenv("DMD_KERN_NOSPILLW") !is null; }
+    return noSpillWInit != 0;
+}
+
+private __gshared int noReloadInit = -1;
+private bool noReload()
+{
+    if (noReloadInit < 0) { import core.stdc.stdlib : getenv; noReloadInit = getenv("DMD_KERN_NORELOAD") !is null; }
+    return noReloadInit != 0;
+}
+
+/// the cost of keeping v in a frame slot: its uses and its definition, weighted by loop depth
+private uint spillCost(uint v)
+{
+    const d = blkDepth[blockOf[v]];
+    const w = 1u << (3 * (d < 5 ? d : 5));
+    return spillW[v] + w < spillW[v] ? uint.max : spillW[v] + w;
+}
+
 void regalloc()
 {
     uint[64] act = void; uint nact = 0;
     uint gpFree = gpCallerSaved | gpCalleeSaved, fpFree = fpCallerSaved | fpCalleeSaved;
     usedCallee = 0; usedCalleeF = 0; nSpill = 0;
+    homeOf.setLen(ins.n);
+    foreach (v; 0 .. ins.n) homeOf[v] = -1;
+    reloadVals.n = 0;
+    // (not where a call may unwind to a landing pad, which would have to load them too)
+    bool reloadsOk = !noReload();
+    foreach (ri; 0 .. rpoList.n) if (B[rpoList[ri]].term == Term.inv) reloadsOk = false;
+    /* cost of keeping v, needed across calls, in a caller-saved register with a home slot: the
+     * store where it is made and the loads after the calls
+     */
+    uint reloadCost(uint v, uint p)
+    {
+        const d = blkDepth[blockOf[v]];
+        uint c = 1u << (3 * (d < 5 ? d : 5));
+        if (iend[v] > p + 1) c += callsW[iend[v]] - callsW[p + 1];
+        return c;
+    }
+    bool reloadable(uint v)
+    {
+        const op = ins[v].op;
+        return reloadsOk && op != Op.phi && op != Op.ehreg && op != Op.kreg && op != Op.greg && !(ins[v].fl & Ffused);
+    }
     int newSlot() { return cast(int)(nSpill++); }
     // hint[v]: the register the only use of v needs it in (an argument of a call, the function's result)
     hint.setLen(ins.n);
@@ -500,6 +569,18 @@ void regalloc()
             return true;
         }
         return false;
+    }
+    /* is a better value to spill than b? The one whose uses in loops cost less, then the one that is
+     * needed for longer (without weights, DMD_KERN_NOSPILLW: only the latter)
+     */
+    bool cheaperSpill(uint a, uint b)
+    {
+        if (!noSpillW)
+        {
+            const ca = spillCost(a), cb = spillCost(b);
+            if (ca != cb) return ca < cb;
+        }
+        return iend[a] > iend[b];
     }
     // may v, needed for longer than the phi ph, have its register all the same? (the register is kept for as long)
     bool outlives(uint v, uint ph)
@@ -570,9 +651,21 @@ void regalloc()
                     const r = regOf[act[k]];
                     // (a phi whose register a value on its way into it has taken over keeps the register)
                     if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
-                    if (best == none || iend[act[k]] > iend[act[best]]) best = k;
+                    if (best == none || cheaperSpill(act[k], act[best])) best = k;
                 }
-                if (best != none && iend[act[best]] > iend[v])
+                const rf = fpFree & fpReloadOk;
+                if (crossing && rf && reloadable(v))
+                {
+                    const rc = reloadCost(v, p);
+                    if (rc < spillCost(v) && (best == none || rc < spillCost(act[best])))
+                    {
+                        const r = cast(ubyte)(fpBase + bsfU(rf));
+                        fpFree &= ~(1u << (r - fpBase));
+                        regOf[v] = r; homeOf[v] = newSlot(); reloadVals.push(v); act[nact++] = v;
+                        continue;
+                    }
+                }
+                if (best != none && cheaperSpill(act[best], v))
                 {
                     const w = act[best];
                     regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;
@@ -619,9 +712,21 @@ void regalloc()
         {
             const r = regOf[act[k]];
             if (r >= fpBase || (crossing && !((gpCalleeSaved >> r) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
-            if (best == none || iend[act[k]] > iend[act[best]]) best = k;
+            if (best == none || cheaperSpill(act[k], act[best])) best = k;
         }
-        if (best != none && iend[act[best]] > iend[v])
+        const rg = gpFree & gpReloadOk;
+        if (crossing && rg && reloadable(v))
+        {
+            const rc = reloadCost(v, p);
+            if (rc < spillCost(v) && (best == none || rc < spillCost(act[best])))
+            {
+                const r = bsfU(rg);
+                gpFree &= ~(1u << r);
+                regOf[v] = cast(ubyte)r; homeOf[v] = newSlot(); reloadVals.push(v); act[nact++] = v;
+                continue;
+            }
+        }
+        if (best != none && cheaperSpill(act[best], v))
         {
             const w = act[best];
             regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;

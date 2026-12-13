@@ -241,6 +241,19 @@ uint fp(uint v, uint scratch)
     ldSlot(scratch, slotOf[v]);
     return scratch;
 }
+/// A value in a register with a home slot is stored there where it is made, and those needed
+/// after a call are loaded again after it
+void afterIns(uint v, uint p)
+{
+    if (homeOf[v] >= 0 && regOf[v] != NOREG && ins[v].op != Op.param) stSlot(regOf[v], homeOf[v]);
+    const op = ins[v].op;
+    if (op != Op.call && op != Op.tlsaddr) return;
+    foreach (k; 0 .. reloadVals.n)
+    {
+        const w = reloadVals[k];
+        if (regOf[w] != NOREG && pos[w] < p && p < iend[w]) ldSlot(regOf[w], homeOf[w]);
+    }
+}
 /// Register the result of v is computed into; finish() stores it if v lives in the frame
 uint dst(uint v) { return regOf[v] != NOREG ? regOf[v] : isFloatVal(v) ? V30 : TA; }
 void finish(uint v, uint r)
@@ -1187,6 +1200,8 @@ void emit()
             moves.push(Move(locOf(v), 0x8000_0000 | i.c));
         }
         parallelMoves(m0);
+        foreach (v; eb.first .. eb.last)
+            if (ins[v].op == Op.param && (ins[v].fl & Flive) && homeOf[v] >= 0 && regOf[v] != NOREG) stSlot(regOf[v], homeOf[v]);
     }
     blockLabel.setLen(B.n);
     foreach (ri; 0 .. rpoList.n)
@@ -1203,6 +1218,7 @@ void emit()
             noteLine(order[p], code.n);
             if (order[p] == tail) { emitTailCall(tail); break; }
             emitIns(order[p]);
+            if (reloadVals.n) afterIns(order[p], p);
         }
         if (bailed) return;
         if (tail != none) continue;
@@ -1436,7 +1452,8 @@ void keepConstants()
 public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
-    fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved; fuseLoads = false;
+    fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved;
+    gpReloadOk = a64CallerSaved & ~3u; fpReloadOk = a64FpCallerSaved & ~0xFu;    // (not x0, x1, v0..v3: call results) fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
     code.n = 0;
