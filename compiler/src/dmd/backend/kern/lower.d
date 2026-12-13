@@ -54,6 +54,7 @@ struct FrameObj
     bool stackParam;    // passed on the stack: lives in the caller's frame
     bool agg;           // a struct or static array
     bool noFields;      // cannot be held as fields (state 3)
+    ubyte hfa;          // AArch64: the number of floats it is made of, which go in as many registers, else 0
     ubyte nf;           // state 3: number of fields, each an SSA variable
     uint fld;           // state 3: the first of them in `fields`
     uint var;           // first SSA variable
@@ -71,7 +72,7 @@ struct Acc { uint si, off, size; ubyte ty; }
 enum fieldsMaxSize = 64;
 enum fieldsMax = 16;
 
-__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops, kernNoSmallCopy, kernNoUnroll, kernNoFields, kernNoRotate;
+__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops, kernNoSmallCopy, kernNoUnroll, kernNoFields, kernNoRotate, kernNoHfaFields;
 __gshared
 {
     private Vec!Fld fields;     // the fields of the aggregates in state 3
@@ -239,6 +240,8 @@ private uint localIndex(Symbol* s)
 
 // ---------------------------------------------------------------- which symbols become SSA variables
 
+private __gshared uint scanAssignOp;       // the assignment whose target scan() looks at
+
 private void access(Symbol* s, targ_size_t off, TI ti, bool write)
 {
     const si = localIndex(s);
@@ -249,7 +252,16 @@ private void access(Symbol* s, targ_size_t off, TI ti, bool write)
     if (fo.agg && !fo.noFields && off < fo.size && ti.size <= fo.size - off)
     {
         const o = cast(uint)off;
-        if (ti.kind == K.int_ || ti.kind == K.flt) { accs.push(Acc(si, o, ti.size, ti.ty)); asFields = true; }
+        const wsize = ti.kind == K.pair ? 16 : 8;
+        if (fo.hfa && ((ti.kind == K.int_ && ti.ty == Ty.i64) || ti.kind == K.pair) && o % 4 == 0)
+        {   // floats copied as one or two words: a copy of fields, where the tree is one that is lowered so
+            if (!write || scanAssignOp == OPeq || scanAssignOp == OPstreq)
+            {
+                if (!(o == 0 && wsize == fo.size)) accs.push(Acc(si, o, wsize, Ty.none));
+                asFields = true;
+            }
+        }
+        else if (ti.kind == K.int_ || ti.kind == K.flt) { accs.push(Acc(si, o, ti.size, ti.ty)); asFields = true; }
         else if (ti.kind == K.pair) { accs.push(Acc(si, o, 8, Ty.i64)); accs.push(Acc(si, o + 8, 8, Ty.i64)); asFields = true; }
         else if (ti.kind == K.agg)
         {
@@ -436,6 +448,7 @@ private void scan(elem* e, bool write = false)
         if (op == OPstreq || op == OPeq) noteCopy(e);
         if (OTbinary(op))
         {
+            if (OTassign(op)) scanAssignOp = op;
             scan(e.E1, OTassign(op) != 0);
             e = e.E2;
             write = false;
@@ -449,7 +462,7 @@ private void scan(elem* e, bool write = false)
                 access(e1.Vsym, e1.Voffset, tinfo(e), write || OTassign(op));
                 return;
             }
-            if (OTassign(op)) { scan(e1, true); return; }
+            if (OTassign(op)) { scanAssignOp = op; scan(e1, true); return; }
             if (op == OPaddr)
             {   // the address of what a comma or an assignment leaves
                 elem* t = e1;
@@ -509,8 +522,19 @@ private uint classifySymbols(block* startblock)
                 if (fo.size == 16 && fo.alignment <= 8) fo.state = 2;
                 else if (fo.size == 1 || fo.size == 2 || fo.size == 4 || fo.size == 8) { fo.state = 1; fo.ty = ityOfSize(fo.size); }
                 else if (fo.size && fo.size <= fieldsMaxSize) fo.state = 3;
-                // (a parameter stays as it arrives)
-                if (kernNoFields || cls == SC.fastpar || cls == SC.parameter) { fo.noFields = true; if (fo.state == 3) fo.state = 0; }
+                /* AArch64: an aggregate of floats is a variable per float from the start. As one or
+                 * two words it would be read whole right after its floats were stored, as when it
+                 * arrives in or is returned in registers, which the processor cannot forward
+                 */
+                uint hn, he;
+                if (a64 && !kernNoFields && !kernNoHfaFields && a64HfaMem(s.ty(), s.Stype, hn, he) && he == 4 && fo.size == hn * 4)
+                {
+                    fo.state = 3; fo.hfa = cast(ubyte)hn;
+                    foreach (k; 0 .. hn) accs.push(Acc(i, k * 4, 4, Ty.f32));
+                }
+                // (a parameter stays as it arrives, but for floats in registers)
+                if (kernNoFields || ((cls == SC.fastpar || cls == SC.parameter) && !(fo.hfa && cls == SC.fastpar)))
+                { fo.noFields = true; if (fo.state == 3) fo.state = 0; }
             }
             if (cls == SC.fastpar)
             {
@@ -522,7 +546,8 @@ private uint classifySymbols(block* startblock)
                 if (a64 && !a64RegsOk(s.ty(), s.Stype))
                 {
                     uint hn, he;
-                    if (a64ByRef(s.ty(), s.Stype) || a64HfaMem(s.ty(), s.Stype, hn, he)) fo.state = 0;
+                    if (fo.hfa && fo.state == 3) { }
+                    else if (a64ByRef(s.ty(), s.Stype) || a64HfaMem(s.ty(), s.Stype, hn, he)) fo.state = 0;
                     else bail("aggregate parameter");
                 }
             }
@@ -542,6 +567,15 @@ private uint classifySymbols(block* startblock)
         if (bailed) return 0;
     }
     buildFields();
+    // a parameter arriving as floats in registers is held as fields only if those are its floats
+    foreach (i; 0 .. nsym)
+    {
+        auto fo = &frameObjs[i];
+        if (fo.state != 3 || !fo.hfa || globsym[i].Sclass != SC.fastpar) continue;
+        bool same = fo.nf == fo.hfa;
+        if (same) foreach (k; 0 .. fo.nf) if (fields[fo.fld + k].off != k * 4 || fields[fo.fld + k].ty != Ty.f32) same = false;
+        if (!same) fo.state = 0;
+    }
     uint nv = 0;
     varTy.n = 0;
     foreach (i; 0 .. nsym)
@@ -778,6 +812,27 @@ private bool fieldsLvalue(elem* e, out uint si, out uint off)
     return true;
 }
 
+/// Is the lvalue e one or two words of an aggregate held as fields, which are not a field of it (floats copied as words)?
+private bool wholeOfFields(elem* e, TI ti, out uint si, out uint off, out uint size)
+{
+    if (!((ti.kind == K.int_ && ti.ty == Ty.i64) || ti.kind == K.pair)) return false;
+    if (e.Eoper != OPvar && !(e.Eoper == OPind && e.E1.Eoper == OPrelconst)) return false;
+    if (!fieldsLvalue(e, si, off) || !frameObjs[si].hfa) return false;
+    size = ti.kind == K.pair ? 16 : 8;
+    return true;
+}
+
+/// Is the lvalue e (a part of) a local that is held in SSA variables?
+private bool ssaLvalue(elem* e)
+{
+    elem* t = e.Eoper == OPvar ? e : (e.Eoper == OPind && e.E1.Eoper == OPrelconst) ? e.E1 : null;
+    if (!t) return false;
+    const si = localIndex(t.Vsym);
+    return si != none && frameObjs[si].state != 0;
+}
+
+private __gshared bool hfaAddrWanted;      // lowerCall: floats returned in registers are wanted as an aggregate in memory
+
 /// The variable of the field of type ty at offset off of the aggregate si, or none
 private uint fieldVar(uint si, uint off, ubyte ty)
 {
@@ -860,7 +915,18 @@ private V fieldsAssign(uint si, uint off, uint size, elem* rhs, bool unused)
     }
     else
     {
-        V src = lower(rhs);
+        V src;
+        const rop = rhs.Eoper;
+        if ((rop == OPvar || rop == OPind) && !ssaLvalue(rhs) && !(rhs.Ety & mTYvolatile) && tinfo(rhs).kind != K.agg)
+        {   // words in memory: the fields are read from there
+            src.lo = joinAddr(lvalueAddr(rhs)); src.addr = true;
+        }
+        else
+        {
+            hfaAddrWanted = rop == OPcall || rop == OPucall || rop == OPcallns || rop == OPucallns;
+            src = lower(rhs);
+            hfaAddrWanted = false;
+        }
         if (bailed) return r;
         if (src.addr || src.lo != none)
         {
@@ -942,6 +1008,14 @@ private V readLvalue(elem* e, out Addr addr, out bool isVar)
     {
         uint fsi, foff;
         if (ti.kind == K.agg && fieldsLvalue(e, fsi, foff)) return fieldsToMemory(fsi, foff, ti.size);
+        uint fsz;
+        if (wholeOfFields(e, ti, fsi, foff, fsz))
+        {   // floats read as words, where that is not a copy to other floats
+            const m = splitAddr(fieldsToMemory(fsi, foff, fsz).lo);
+            r.lo = load(Ty.i64, m);
+            if (fsz == 16) r.hi = load(Ty.i64, Addr(m.base, m.off + 8));
+            return r;
+        }
     }
     if (lvalueVar(e, var))
     {
@@ -1267,6 +1341,8 @@ private Symbol* tlvCall(elem* e)
 private V lowerCall(elem* e)
 {
     V r;
+    const wantAddr = hfaAddrWanted;
+    hfaAddrWanted = false;
     const unary = e.Eoper == OPucall || e.Eoper == OPucallns;
     elem* ef = e.E1;
     const tyf = tybasic(ef.Ety);
@@ -1420,6 +1496,31 @@ private V lowerCall(elem* e)
         const ti = tinfo(ep);
         const reg_t r1 = cast(reg_t)argTmp[abase + i * 3], r2 = cast(reg_t)argTmp[abase + i * 3 + 1];
         const off = argTmp[abase + i * 3 + 2];
+        if (r1 != NOREG && (off >> 24) == 0x82 && (off & 0xFF) == 4)
+        {   // floats held as variables go to their registers as they are
+            elem* ea0 = ep.Eoper == OPstrpar ? ep.E1 : ep;
+            elem* ea = ea0;
+            while (ea.Eoper == OPcomma) ea = ea.E2;
+            uint fsi, foff, first, n;
+            const hn = (off >> 8) & 0xFF;
+            if (fieldsLvalue(ea, fsi, foff))
+            {
+                fieldRange(fsi, foff, hn * 4, first, n);
+                bool same = n == hn;
+                if (same) foreach (k; 0 .. n)
+                {
+                    const f = fields[frameObjs[fsi].fld + first + k];
+                    if (f.off != foff + k * 4 || f.ty != Ty.f32) same = false;
+                }
+                if (same)
+                {
+                    for (elem* t = ea0; t.Eoper == OPcomma; t = t.E2) { lower(t.E1, true); if (bailed) break; }
+                    if (bailed) break;
+                    foreach (k; 0 .. hn) { pend.push(readVar(frameObjs[fsi].var + first + k, cur)); pend.push(r1 + k); nreg++; }
+                    continue;
+                }
+            }
+        }
         V v = ep.Eoper == OPstrpar ? lower(ep.E1) : lower(ep);
         if (bailed) break;
         if (ti.kind == K.agg && !v.addr && v.lo == none && ti.size) { bail("aggregate argument"); break; }
@@ -1585,7 +1686,7 @@ private V lowerCall(elem* e)
             hasCalls = true;
             invokeSplit();
             clobberMemory();
-            if (ti.kind == K.agg) { r.lo = fa; r.addr = true; }
+            if (ti.kind == K.agg || (wantAddr && ti.kind != K.void_)) { r.lo = fa; r.addr = true; }
             else
             {   // the aggregate as a value of another type
                 r.lo = load(ti.ty, Addr(fa, 0));
@@ -1861,6 +1962,22 @@ private V lower(elem* e, bool unused = false)
         }
         if (ti.kind == K.agg || ti.kind == K.bad || ti.kind == K.void_) { bail("assignment type"); return r; }
         if (lhs.Eoper != OPvar && lhs.Eoper != OPind) { bail("assignment target"); return r; }
+        {   // floats copied as one or two words
+            uint fsi, foff, fsz;
+            if (wholeOfFields(lhs, ti, fsi, foff, fsz))
+            {
+                fieldsAssign(fsi, foff, fsz, e.E2, true);
+                if (bailed || unused) return r;
+                Addr a0; bool v0;
+                return readLvalue(lhs, a0, v0);
+            }
+            if (wholeOfFields(e.E2, tinfo(e.E2), fsi, foff, fsz) && fsz == ti.size && !ssaLvalue(lhs) && !(lhs.Ety & mTYvolatile))
+            {
+                fieldsToLvalue(lhs, e.E2, fsz);
+                if (bailed || unused) return r;
+                return lower(e.E2);
+            }
+        }
         V v = lower(e.E2);
         if (bailed) return r;
         uint var;
@@ -2217,6 +2334,10 @@ private void buildSsa(Symbol* sfunc, block* startblock)
         {
             const r1 = s.Spreg, r2 = s.Spreg2;
             if (fo.state == 1) writeVar(fo.var, entry, emitRaw(Op.param, fo.ty, 0, 0, r1, Fpinned));
+            else if (fo.state == 3)
+            {   // floats in consecutive registers
+                foreach (k; 0 .. fo.nf) writeVar(fo.var + k, entry, emitRaw(Op.param, Ty.f32, 0, 0, r1 + k, Fpinned));
+            }
             else if (fo.state == 2)
             {
                 if (r2 == NOREG) { bail("pair parameter in one register"); return; }
@@ -2384,9 +2505,28 @@ private void buildSsa(Symbol* sfunc, block* startblock)
             case BC.retexp:
             {
                 if (!e) { bail("retexp without value"); return; }
-                V v = lower(e);
-                if (bailed) return;
                 const ti = tinfo(e);
+                // floats held as variables that are returned in registers: no reading them as words
+                uint rsi, roff, rsz;
+                bool retFields = false;
+                if (a64)
+                {
+                    type* tret0 = sfunc.Stype.Tnext;
+                    uint hn0, he0;
+                    elem* el = e;
+                    while (el.Eoper == OPcomma) el = el.E2;
+                    if (tret0 && tyaggregate(tret0.Tty) && a64HfaMem(tret0.Tty, tret0, hn0, he0) && he0 == 4 &&
+                        wholeOfFields(el, tinfo(el), rsi, roff, rsz) && rsz == hn0 * 4 && tinfo(el).size == ti.size)
+                        retFields = true;
+                }
+                V v;
+                if (retFields)
+                {
+                    for (elem* t = e; t.Eoper == OPcomma; t = t.E2) { lower(t.E1, true); if (bailed) return; }
+                    v.lo = konst(Ty.i64, 0);
+                }
+                else v = lower(e);
+                if (bailed) return;
                 reg_t r1 = NOREG, r2 = NOREG;
                 if (ti.kind == K.bad) { bail("return type"); return; }
                 if (ti.kind == K.void_) { }
@@ -2402,7 +2542,8 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                         if (ti.kind == K.void_ || (!v.addr && v.lo == none)) { bail("aggregate result value"); return; }
                         // the code returning loads the floating point registers
                         uint src;
-                        if (ti.kind == K.agg) src = aggToMemory(v);
+                        if (retFields) src = fieldsToMemory(rsi, roff, rsz).lo;
+                        else if (ti.kind == K.agg) src = aggToMemory(v);
                         else
                         {   // the aggregate as a value of another type
                             src = frameAddr(newTemp(16), 0);
@@ -2534,6 +2675,7 @@ bool kernEnabled(bool optimizing)
             kernNoLoops = getenv("DMD_KERN_NOLOOPS") !is null;
             kernNoUnroll = getenv("DMD_KERN_NOUNROLL") !is null;
             kernNoFields = getenv("DMD_KERN_NOFIELDS") !is null;
+            kernNoHfaFields = getenv("DMD_KERN_NOHFAFIELDS") !is null;
             kernNoRotate = getenv("DMD_KERN_NOROTATE") !is null;
             kernNoStoreFwd = getenv("DMD_KERN_NOSTOREFWD") !is null;
             kernNoIv = getenv("DMD_KERN_NOIV") !is null;
