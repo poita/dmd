@@ -243,13 +243,15 @@ private bool unroll(uint h)
         if (blk.term == Term.inv || blk.term == Term.ret || blk.term == Term.retv || blk.term == Term.none ||
             blk.hoistHead != none || blk.ghost != none)
             return no(12);
+        uint n = 0;
         foreach (v; blk.first .. blk.last)
         {
             if (blockOf[v] != b || ins[v].op == Op.nop || ins[v].op == Op.copy) continue;
             if (!copyable(v)) return no(13);
-            if (!isVirtual(ins[v].op)) count++;
+            if (!isVirtual(ins[v].op)) n++;
         }
-        if (blk.term == Term.br || blk.term == Term.sw) count++;
+        if (blk.term == Term.br || blk.term == Term.sw) n++;
+        count += blk.term == Term.exit ? (n + 3) / 4 : n;   // (a failed check is out of the way)
         // where the body leaves the loop, each copy brings its own values to what is merged there
         if (b != h)
             foreach (s; 0 .. nsuccs(*blk))
@@ -264,6 +266,7 @@ private bool unroll(uint h)
                     if (succ(*blk, s2) == t) return no(14);     // (two edges to it)
             }
     }
+    if (unrollLog && count * trips > unrollMaxIns) printf("  count %u trips %u nvar %u B.n %u\n", count, trips, nvar, B.n);
     if (count * trips > unrollMaxIns || cast(ulong)(B.n + (trips + 1) * loopBlocks.n) * nvar > (1 << 24))
         return no(15);
     // values of the loop used after it: those of the header only, where the exit leads
