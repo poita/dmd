@@ -29,6 +29,7 @@ enum Op : ubyte
     konst,              // a,b = low/high 32 bits
     param,              // c = incoming physical register
     ehreg,              // c = physical register holding a value of the unwinder at a landing pad
+    kreg, greg,         // a konst / globaddr (same fields) that is kept in a register
     phi,                // a = first operand index in phiops, b = count, c = variable (while incomplete)
     frameaddr,          // c = frame object, a = offset
     globaddr,           // b,c = Symbol*, a = offset
@@ -150,6 +151,7 @@ __gshared
     Vec!uint loopEnd;        // per block: for loop headers, the largest rpo index of a block in the loop
     Vec!uint loopItems, itemNext, itemTail, loopMark;  // analyzeCfg: lists of the blocks and inner loops of each loop
     bool irreducibleCfg;
+    bool kernNoRetOrder;
     bool kernThenFirst;     // experiment: lay out the first successor of a branch right behind it
     Vec!bool headerExitOnly;    // per block: for loop headers, no other block of the loop leaves it
     Vec!uint loopParent;     // per block: for loop headers, the enclosing loop header
@@ -618,7 +620,18 @@ void analyzeCfg()
         const ns = nsuccs(B[b]);
         if (dfsIter[b] < ns)
         {
-            const s = succ(B[b], kernThenFirst ? ns - 1 - dfsIter[b]++ : dfsIter[b]++);
+            uint k = kernThenFirst ? ns - 1 - dfsIter[b] : dfsIter[b];
+            /* The successor visited last comes right behind the block. A block that returns goes there:
+             * at the end of the function it would keep its values alive across everything in between.
+             */
+            if (ns == 2 && B[b].term == Term.br && !kernNoRetOrder)
+            {
+                const t0 = B[B[b].s0].term, t1 = B[B[b].s1].term;
+                const r0 = t0 == Term.ret || t0 == Term.retv, r1 = t1 == Term.ret || t1 == Term.retv;
+                if (r0 != r1) k = (r0 ? 1 : 0) ^ dfsIter[b];
+            }
+            dfsIter[b]++;
+            const s = succ(B[b], k);
             if (!dfsState[s]) { dfsState[s] = 1; dfsIter[s] = 0; dfsStack.push(s); }
         }
         else { dfsStack.n--; rpoList[npost++] = b; }
@@ -763,12 +776,183 @@ private bool definedOutside(uint v, uint header)
     return B[blockOf[v]].rpo < B[header].rpo;
 }
 
+uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i32 || ty == Ty.f32) ? 4 : 8; }
+
+/// May the store k write what a load of `size` bytes at base + off reads?
+private bool storeClobbers(uint k, uint base, int off, uint size)
+{
+    const sb = resolve(ins[k].a);
+    const soff = cast(int)ins[k].c;
+    const ssize = tyBytes(ins[k].ty);
+    long lo1 = off, lo2 = soff;
+    if (sb != base)
+    {
+        const i = &ins[base], j = &ins[sb];
+        if (j.op == Op.frameaddr && j.c == 0x7FFF_FFFF) return i.op == Op.frameaddr && i.c == j.c;  // outgoing arguments
+        if (i.op != Op.frameaddr || j.op != Op.frameaddr) return true;
+        if (i.c != j.c) return false;       // two objects of the frame
+        lo1 += cast(int)i.a; lo2 += cast(int)j.a;
+    }
+    return lo1 < lo2 + ssize && lo2 < lo1 + size;
+}
+
+private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory
+private __gshared bool kernNoLoadCse;
+
+/// Does the load v of block x read what the earlier load w of the same address read?
+private bool loadAvailable(uint w, uint v, uint x)
+{
+    const i = &ins[v], j = &ins[w];
+    const base = i.a;
+    const off = cast(int)i.c;
+    const size = tyBytes(i.ty);
+    uint budget = 256;
+    // the instructions [from, to) of a block whose memory epoch advances by `epochs` over them
+    bool clean(uint from, uint to, uint epochs)
+    {
+        if (epochs == 0) return true;
+        if (to - from > budget) return false;
+        budget -= to - from;
+        uint stores = 0;
+        foreach (k; from .. to)
+        {
+            const o = ins[k].op;
+            if (o == Op.call || o == Op.memcpy) return false;
+            if (o == Op.store) { if (storeClobbers(k, base, off, size)) return false; stores++; }
+        }
+        return stores == epochs;    // otherwise something else wrote memory (a volatile access)
+    }
+    const wb = blockOf[w];
+    if (wb == x) return i.b >= j.b && clean(w + 1, v, i.b - j.b);
+    if (!dominates(wb, x)) return false;
+    if (!clean(w + 1, B[wb].last, B[wb].memEpoch - j.b)) return false;
+    if (!clean(B[x].first, v, i.b)) return false;
+    // the blocks between, and the loops around x that w is not in
+    const rw = B[wb].rpo;
+    uint hi = B[x].rpo;
+    for (uint L = B[x].loop; L != none; L = loopParent[L])
+    {
+        if (rw >= B[L].rpo && rw <= loopEnd[L]) break;
+        if (loopEnd[L] + 1 > hi) hi = loopEnd[L] + 1;
+    }
+    if (dirtyBefore[hi] == dirtyBefore[rw + 1]) return true;
+    if (hi - rw > 64) return false;
+    foreach (r; rw + 1 .. hi)
+    {
+        const b = rpoList[r];
+        if (B[b].memEpoch && !clean(B[b].first, B[b].last, B[b].memEpoch)) return false;
+    }
+    return true;
+}
+
+/// Remove the edge from -> to, with the operands of the phis of `to` that come over it
+void removeEdge(uint from, uint to)
+{
+    uint k = 0, prev = none;
+    for (uint e = B[to].predHead; e != none; prev = e, e = edges[e].next, k++)
+    {
+        if (edges[e].from != from) continue;
+        if (prev == none) B[to].predHead = edges[e].next; else edges[prev].next = edges[e].next;
+        B[to].npred--;
+        for (uint p = B[to].phiHead; p != none; p = phiNext[p])
+        {
+            auto i = &ins[p];
+            if (i.op != Op.phi) continue;
+            foreach (n; k .. i.b - 1) phiops[i.a + n] = phiops[i.a + n + 1];
+            i.b--;
+            if (i.b == 1 && resolve(phiops[i.a]) != p) { i.op = Op.copy; i.a = phiops[i.a]; }
+        }
+        return;
+    }
+}
+
+/// A branch on a constant, or on a condition that a dominating branch has decided, becomes a jump.
+/// Returns whether there was one: the control flow graph then has to be analyzed again.
+bool foldBranches()
+{
+    bool any = false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const x = rpoList[ri];
+        auto blk = &B[x];
+        if (blk.term != Term.br || blk.s0 == blk.s1) continue;
+        const c = blk.cond;
+        int known = -1;
+        if (isConst(c)) known = constVal(c) != 0;
+        else
+        {
+            uint child = x;
+            foreach (step; 0 .. 16)
+            {
+                const d = B[child].idom;
+                if (d == child || d == none) break;
+                auto db = &B[d];
+                if (db.term == Term.br && db.cond == c && db.s0 != db.s1 && B[child].npred == 1)
+                {
+                    if (child == db.s0) { known = 1; break; }
+                    if (child == db.s1) { known = 0; break; }
+                }
+                child = d;
+            }
+        }
+        if (known < 0) continue;
+        const dead = known ? blk.s1 : blk.s0;
+        if (!known) blk.s0 = blk.s1;
+        blk.term = Term.jmp;
+        removeEdge(x, dead);
+        any = true;
+    }
+    return any;
+}
+
+/// Replace the operands that are copies by what they are copies of
+void resolveAll()
+{
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            foreach (k; 0 .. ins[p].b) phiops[ins[p].a + k] = resolve(phiops[ins[p].a + k]);
+        }
+        foreach (v; blk.first .. blk.last)
+        {
+            auto i = &ins[v];
+            const op = i.op;
+            if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) continue;
+            if (op == Op.call)
+            {
+                for (uint k = 0; k < i.b; k += 2) args[i.a + k] = resolve(args[i.a + k]);
+                auto ci = &calls[i.c];
+                if (!ci.sym) ci.target = resolve(ci.target);
+                continue;
+            }
+            i.a = resolve(i.a);
+            if (hasB(op)) i.b = resolve(i.b);
+        }
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+        {
+            blk.cond = resolve(blk.cond);
+            if (blk.retHi != none) blk.retHi = resolve(blk.retHi);
+        }
+    }
+}
+
 /// One forward pass in reverse postorder: operands are resolved, pure instructions are value numbered
 /// against the dominator tree, and loop-invariant ones move to the preheader of the outermost loop they are invariant in.
 void gvnLicm()
 {
     hashReset();
     hoistNext.setLen(ins.n + 64);
+    dirtyBefore.setLen(rpoList.n + 1);
+    dirtyBefore[0] = 0;
+    foreach (ri; 0 .. rpoList.n) dirtyBefore[ri + 1] = dirtyBefore[ri] + (B[rpoList[ri]].memEpoch != 0);
+    {
+        import core.stdc.stdlib : getenv;
+        __gshared bool inited;
+        if (!inited) { inited = true; kernNoLoadCse = getenv("DMD_KERN_NOLOADCSE") !is null; }
+    }
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
@@ -795,9 +979,26 @@ void gvnLicm()
             if (hasB(op)) i.b = resolve(i.b);
             // a scaled index is the second operand of an address
             if (op == Op.add && ins[i.a].op == Op.shl && ins[i.b].op != Op.shl) { const t = i.a; i.a = i.b; i.b = t; }
+            if (hcount > (1 << (HBITS - 1))) hashReset();
+            if (op == Op.load && !kernNoLoadCse)
+            {   // a load of what an earlier load read
+                uint h = hashKey(Op.load, i.ty, i.a, 0x10AD, i.c);
+                for (;; h = (h + 1) & HMASK)
+                {
+                    if (hstamp[h] != hgen) { hstamp[h] = hgen; htab[h] = v; hcount++; break; }
+                    const w = htab[h];
+                    const j = &ins[w];
+                    if (j.op == Op.load && j.ty == i.ty && j.a == i.a && j.c == i.c)
+                    {
+                        if (loadAvailable(w, v, bi)) { i.op = Op.copy; i.a = w; }
+                        else htab[h] = v;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (!isPureOp(op)) continue;
             // value numbering
-            if (hcount > (1 << (HBITS - 1))) hashReset();
             uint h = hashKey(op, i.ty, i.a, i.b, i.c);
             bool replaced = false;
             for (;; h = (h + 1) & HMASK)
@@ -879,7 +1080,7 @@ void dce()
         const i = &ins[v];
         switch (i.op)
         {
-            case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.konst: case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
             case Op.phi: foreach (k; 0 .. i.b) mark(phiops[i.a + k]); break;
             case Op.call:
                 for (uint k = 0; k < i.b; k += 2) mark(args[i.a + k]);

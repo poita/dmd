@@ -495,6 +495,25 @@ void emitIns(uint v)
     {
     case Op.param: case Op.phi: return;
     case Op.ehreg: resultFrom(v, i.c); return;
+    case Op.kreg:
+    {
+        const d = dst(v);
+        if (d >= V0)
+        {
+            if (constVal(v) == 0) fFromGp(d, ZR, ty);
+            else { movImm(TADDR, constVal(v)); fFromGp(d, TADDR, ty); }
+        }
+        else movImm(d, constVal(v));
+        finish(v, d);
+        return;
+    }
+    case Op.greg:
+    {
+        const d = dst(v);
+        symAddr(d, symOf(*i), cast(int)i.a);
+        finish(v, d);
+        return;
+    }
     case Op.add: case Op.sub: case Op.and: case Op.or: case Op.xor:
     {
         static immutable uint[6] opcRR = [0x0B000000, 0x4B000000, 0, 0x0A000000, 0x2A000000, 0x4A000000];
@@ -917,10 +936,100 @@ void emit()
 }
 
 /// Allocate registers and generate the code of the function in SSA form into this module's buffer
+/* A constant that takes several instructions to make, or the address of a global, that is used
+ * more than once is made once, in a register, in the block that dominates its uses.
+ */
+void keepConstants()
+{
+    import core.stdc.stdlib : getenv, atoi;
+    __gshared int threshold = -1;
+    if (threshold < 0) { auto e = getenv("DMD_KERN_KREG"); threshold = e ? atoi(e) : 2; }
+    if (threshold == 0) return;
+    __gshared Vec!uint ncd;
+    ncd.setLen(ins.n);
+    bool any = false;
+    foreach (v; 0 .. ins.n)
+    {
+        ncd[v] = none;
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || uses[v] < 2) continue;
+        if (i.op == Op.globaddr) { ncd[v] = none - 1; any = true; }
+        else if (i.op == Op.konst)
+        {
+            const n0 = code.n;
+            movImm(0, constVal(v));
+            uint cost = cast(uint)(code.n - n0) / 4;
+            code.n = n0;
+            if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = constVal(v) ? cost + 1 : 0;
+            if (cost >= 2 && (uses[v] - 1) * cost >= threshold) { ncd[v] = none - 1; any = true; }
+        }
+    }
+    if (!any) return;
+    void use(uint v, uint b)
+    {
+        if (ncd[v] == none) return;
+        if (ncd[v] == none - 1) { ncd[v] = b; return; }
+        uint a = ncd[v];
+        while (a != b)
+        {
+            if (B[a].rpo > B[b].rpo) a = B[a].idom; else b = B[b].idom;
+        }
+        ncd[v] = a;
+    }
+    void operands(uint v, uint bi)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive)) return;
+        switch (i.op)
+        {
+            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.phi:
+            {
+                uint k = 0;
+                for (uint e = B[bi].predHead; e != none; e = edges[e].next, k++)
+                    if (B[edges[e].from].reach) use(phiops[i.a + k], edges[e].from);
+                break;
+            }
+            case Op.call:
+                for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], bi);
+                if (!calls[i.c].sym) use(calls[i.c].target, bi);
+                break;
+            case Op.load: use(i.a, bi); break;
+            default:
+                use(i.a, bi);
+                if (hasB(i.op)) use(i.b, bi);
+                break;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const bi = rpoList[ri];
+        auto blk = &B[bi];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) operands(p, bi);
+        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) operands(v, bi);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) use(blk.cond, bi);
+        if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
+    }
+    hoistNext.setLen(ins.n);
+    foreach (v; 0 .. ins.n)
+    {
+        const target = ncd[v];
+        if (target >= none - 1) continue;
+        auto i = &ins[v];
+        i.op = i.op == Op.konst ? Op.kreg : Op.greg;
+        i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
+        if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
+        B[target].hoistTail = v;
+    }
+}
+
 public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
     fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved; fuseLoads = false;
+    code.n = 0;
+    keepConstants();
     layout();
     liveness();
     regalloc();

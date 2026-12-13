@@ -46,6 +46,7 @@ struct FrameObj
     ubyte ty;           // state 1: type of the variable
     bool local;         // a stack variable of this function
     bool stackParam;    // passed on the stack: lives in the caller's frame
+    bool agg;           // a struct or static array
     uint var;           // first SSA variable
     uint size;
     uint alignment;
@@ -54,6 +55,7 @@ struct FrameObj
 
 enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoing argument area
 
+__gshared bool kernNoSroa, kernNoFold;
 __gshared
 {
     Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
@@ -186,12 +188,14 @@ private void access(Symbol* s, targ_size_t off, TI ti, bool write)
     {
         // an integer may be read in part (its low bytes)
         const partial = !write && ti.kind == K.int_ && !isFloat(fo.ty) && ti.size < fo.size;
-        if (off != 0 || (ti.kind != K.int_ && ti.kind != K.flt) || (ti.size != fo.size && !partial) || isFloat(ti.ty) != isFloat(fo.ty))
+        if (ti.kind == K.agg) { if (!fo.agg || off != 0 || ti.size != fo.size) fo.state = 0; }
+        else if (off != 0 || (ti.kind != K.int_ && ti.kind != K.flt) || (ti.size != fo.size && !partial) || isFloat(ti.ty) != isFloat(fo.ty))
             fo.state = 0;
     }
     else if (fo.state == 2)
     {
-        if (!((off == 0 && ti.kind == K.pair) || ((off == 0 || off == 8) && ti.kind == K.int_ && (ti.size == 8 || !write))))
+        if (ti.kind == K.agg) { if (!fo.agg || !((off == 0 && ti.size == 16) || ((off == 0 || off == 8) && ti.size == 8))) fo.state = 0; }
+        else if (!((off == 0 && ti.kind == K.pair) || ((off == 0 || off == 8) && ti.kind == K.int_ && (ti.size == 8 || !write))))
             fo.state = 0;
     }
 }
@@ -241,6 +245,12 @@ private void scan(elem* e, bool write = false)
                 return;
             }
             if (OTassign(op)) { scan(e1, true); return; }
+            if (op == OPaddr)
+            {   // the address of what a comma or an assignment leaves
+                elem* t = e1;
+                while (t.Eoper == OPcomma || t.Eoper == OPstreq || t.Eoper == OPeq) t = t.Eoper == OPcomma ? t.E2 : t.E1;
+                if (t.Eoper == OPvar) { const si = localIndex(t.Vsym); if (si != none) frameObjs[si].state = 0; }
+            }
             e = e1;
             write = false;
             continue;
@@ -280,6 +290,12 @@ private uint classifySymbols(block* startblock)
             if (s.ty() & mTYvolatile) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
+            else if (ti.kind == K.agg && !kernNoSroa)
+            {   // a small aggregate that is only used whole, or as one or two words
+                fo.agg = true;
+                if (fo.size == 16 && fo.alignment <= 8) fo.state = 2;
+                else if (fo.size == 1 || fo.size == 2 || fo.size == 4 || fo.size == 8) { fo.state = 1; fo.ty = ityOfSize(fo.size); }
+            }
             if (cls == SC.fastpar)
             {
                 const r1 = s.Spreg, r2 = s.Spreg2;
@@ -409,7 +425,12 @@ private bool a64RetRegs(tym_t ty, type* t, tym_t tyf, out reg_t r1, out reg_t r2
 /// An aggregate of `size` bytes, as the one or two values that go in registers reg1 and reg2
 private V aggToRegs(V v, uint size, reg_t reg1, reg_t reg2)
 {
-    if (!v.addr) return v;
+    if (!v.addr)
+    {
+        bool fits(uint x, reg_t r) { return x == none || r == NOREG || isFloat(ins[x].ty) == (r >= fpBase); }
+        if (fits(v.lo, reg1) && fits(v.hi, reg2)) return v;
+        v.lo = aggToMemory(v); v.hi = none; v.addr = true;
+    }
     Addr a = splitAddr(v.lo);
     const n1 = size < 8 ? size : 8;
     const n2 = size > 8 ? size - 8 : 0;
@@ -500,7 +521,12 @@ private bool lvalueVar(elem* e, out uint var)
 /// Address of an lvalue tree
 private Addr lvalueAddr(elem* e)
 {
-    if (e.Eoper == OPvar) return symAddr(e.Vsym, e.Voffset);
+    if (e.Eoper == OPvar)
+    {
+        uint var;
+        if (lvalueVar(e, var)) { bail("address of a variable"); return Addr(konst(Ty.i64, 0), 0); }
+        return symAddr(e.Vsym, e.Voffset);
+    }
     if (e.Eoper == OPind) return splitAddr(val(lower(e.E1).lo));
     if (e.Eoper == OPcomma) { lower(e.E1); return lvalueAddr(e.E2); }
     const ti = tinfo(e);
@@ -518,7 +544,7 @@ private V readLvalue(elem* e, out Addr addr, out bool isVar)
     {
         isVar = true;
         r.lo = readVar(var, cur);
-        if (ti.kind == K.pair) r.hi = readVar(var + 1, cur);
+        if (ti.kind == K.pair || (ti.kind == K.agg && ti.size == 16)) r.hi = readVar(var + 1, cur);
         return r;
     }
     addr = lvalueAddr(e);
@@ -552,6 +578,26 @@ private void writeLvalue(elem* e, V v, Addr addr, bool isVar)
         case K.pair: store(Ty.i64, addr, val(v.lo)); store(Ty.i64, Addr(addr.base, addr.off + 8), val(v.hi)); break;
         default: bail("type of store"); break;
     }
+}
+
+/// Assign the aggregate v of `size` bytes (8 or 16 for a pair) to the variable(s) starting at var
+private V aggToVar(uint var, V v, uint size)
+{
+    V r;
+    const t1 = varTy[var];
+    bool fits(uint x, ubyte t) { return x != none && !isFloat(ins[x].ty) && ins[x].ty >= t; }
+    if (!v.addr && v.lo == none) { r.lo = readVar(var, cur); if (size == 16) r.hi = readVar(var + 1, cur); return r; }
+    if (!v.addr && !(fits(v.lo, t1) && (size != 16 || fits(v.hi, Ty.i64)))) { v.lo = aggToMemory(v); v.hi = none; v.addr = true; }
+    if (v.addr)
+    {
+        const a = splitAddr(v.lo);
+        r.lo = load(t1, a);
+        if (size == 16) r.hi = load(Ty.i64, Addr(a.base, a.off + 8));
+    }
+    else r = v;
+    writeVar(var, cur, r.lo);
+    if (size == 16) writeVar(var + 1, cur, r.hi); else r.hi = none;
+    return r;
 }
 
 // ---------------------------------------------------------------- expressions
@@ -1107,6 +1153,8 @@ private V lower(elem* e)
         {
             V src = lower(e.E2);
             if (bailed) return r;
+            uint avar;
+            if (lvalueVar(lhs, avar)) return aggToVar(avar, src, ti.size);
             const dst = joinAddr(lvalueAddr(lhs));
             if (bailed) return r;
             if (src.addr || src.lo != none) aggStore(dst, src, ti.size);
@@ -1170,6 +1218,8 @@ private V lower(elem* e)
         if (ti.kind != K.agg) { bail("streq type"); return r; }
         V src = lower(e.E2);
         if (bailed) return r;
+        uint avar;
+        if (lvalueVar(e.E1, avar)) return aggToVar(avar, src, ti.size);
         const dst = joinAddr(lvalueAddr(e.E1));
         if (bailed) return r;
         if (src.addr || src.lo != none) aggStore(dst, src, ti.size);
@@ -1685,6 +1735,9 @@ bool kernEnabled(bool optimizing)
             kernName = getenv("DMD_KERN_NAME");
             kernLog = getenv("DMD_KERN_LOG") !is null;
             kernThenFirst = getenv("DMD_KERN_THENFIRST") !is null;
+            kernNoRetOrder = getenv("DMD_KERN_NORETORDER") !is null;
+            kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
+            kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             if (kernWhy) atexit(&kernStats);
@@ -1737,6 +1790,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed)
     {
         gvnLicm();
+        if (!kernNoFold && foldBranches()) { analyzeCfg(); resolveAll(); }
         dce();
         if (kernDump) ssaDump("optimized");
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);

@@ -143,8 +143,21 @@ void layout()
         }
         bStart[bi] = order.n;
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);
-        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) place(v);
-        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) place(h);
+        // constants kept in registers come first, after the incoming registers have been read
+        bool front = false;
+        void placeFront()
+        {
+            front = true;
+            for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) if (ins[h].op == Op.kreg || ins[h].op == Op.greg) place(h);
+        }
+        foreach (v; blk.first .. blk.last)
+        {
+            if ((ins[v].fl & Fhoisted) || ins[v].op == Op.phi) continue;
+            if (!front && (ins[v].fl & Flive) && ins[v].op != Op.param && ins[v].op != Op.ehreg) placeFront();
+            place(v);
+        }
+        if (!front) placeFront();
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) if (ins[h].op != Op.kreg && ins[h].op != Op.greg) place(h);
         bEnd[bi] = order.n;
         order.push(none);       // the terminator's position
     }
@@ -202,7 +215,7 @@ void liveness()
             auto i = &ins[v];
             switch (i.op)
             {
-                case Op.param: case Op.ehreg: case Op.trap: break;
+                case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.trap: break;
                 case Op.tlsaddr: ncalls++; break;
                 case Op.phi:
                 {
