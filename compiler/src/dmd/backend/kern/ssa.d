@@ -183,7 +183,7 @@ void ssaReset(uint nvars)
     ins.n = 0; blockOf.n = 0; B.n = 0; edges.n = 0; phiops.n = 0; args.n = 0; calls.n = 0; swsucc.n = 0; swval.n = 0;
     nvar = nvars;
     hashReset();
-    lastStore.blk = none;
+    foreach (ref ls; lastStores) ls.blk = none;
     cur = 0;
 }
 
@@ -568,12 +568,27 @@ uint joinAddr(Addr a) { return a.off ? binop(Op.add, Ty.i64, a.base, konst(Ty.i6
 
 // Loads within a block are value numbered against the block's memory epoch; a store forwards its value.
 struct LastStore { uint base; int off; ubyte ty; uint val; uint blk; uint epoch; }
-__gshared LastStore lastStore;
+__gshared LastStore[4] lastStores;
+__gshared uint lastStoreNext;
+
+/// May a store of ssize bytes at sbase + soff write what `size` bytes at base + off hold?
+bool mayAlias(uint base, long off, uint size, uint sbase, long soff, uint ssize)
+{
+    if (sbase != base)
+    {
+        const i = &ins[base], j = &ins[sbase];
+        if (j.op == Op.frameaddr && j.c == 0x7FFF_FFFF) return i.op == Op.frameaddr && i.c == j.c;  // outgoing arguments
+        if (i.op != Op.frameaddr || j.op != Op.frameaddr) return true;
+        if (i.c != j.c) return false;       // two objects of the frame
+        off += cast(int)i.a; soff += cast(int)j.a;
+    }
+    return off < soff + ssize && soff < off + size;
+}
 
 uint load(ubyte ty, Addr a)
 {
-    if (lastStore.blk == cur && lastStore.epoch == B[cur].memEpoch && lastStore.base == a.base && lastStore.off == a.off && lastStore.ty == ty)
-        return lastStore.val;
+    foreach (ref ls; lastStores)
+        if (ls.blk == cur && ls.base == a.base && ls.off == a.off && ls.ty == ty) return ls.val;
     if (hcount > (1 << (HBITS - 1)))
         hashReset();
     // value number (load, base, off, epoch) within the block
@@ -594,9 +609,12 @@ void store(ubyte ty, Addr a, uint val)
 {
     emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
     B[cur].memEpoch++;
-    lastStore = LastStore(a.base, a.off, ty, val, cur, B[cur].memEpoch);
+    // the stores before it that it cannot have overwritten still forward their values
+    foreach (ref ls; lastStores)
+        if (ls.blk == cur && mayAlias(ls.base, ls.off, tyBytes(ls.ty), a.base, a.off, tyBytes(ty))) ls.blk = none;
+    lastStores[lastStoreNext++ & 3] = LastStore(a.base, a.off, ty, val, cur, B[cur].memEpoch);
 }
-void clobberMemory() { B[cur].memEpoch++; }
+void clobberMemory() { B[cur].memEpoch++; foreach (ref ls; lastStores) ls.blk = none; }
 
 // ---------------------------------------------------------------- control flow analysis
 
@@ -617,6 +635,61 @@ bool dominates(uint a, uint b)
     const ra = B[a].rpo;
     while (B[b].rpo > ra) b = B[b].idom;
     return a == b;
+}
+
+private bool onlyConstants(ref Blk b)
+{
+    if (b.phiHead != none) return false;
+    foreach (v; b.first .. b.last)
+    {
+        const op = ins[v].op;
+        if (op != Op.nop && op != Op.copy && !isVirtual(op)) return false;
+    }
+    return true;
+}
+
+private bool returnsValues(uint bi)
+{
+    auto b = &B[bi];
+    if (b.term == Term.retv) return !(isConst(resolve(b.cond)) && (b.retHi == none || isConst(resolve(b.retHi))) && onlyConstants(*b));
+    return b.term == Term.ret && !onlyConstants(*b);
+}
+
+/// The blocks that only return the same constant become one
+void mergeReturns()
+{
+    uint[3][8] canon = void;
+    uint ncanon = 0;
+    foreach (bi; 0 .. B.n)
+    {
+        auto b = &B[bi];
+        if (b.term != Term.retv || bi == entry || b.predHead == none || !onlyConstants(*b)) continue;
+        const c = resolve(b.cond), h = b.retHi == none ? none : resolve(b.retHi);
+        if (!isConst(c) || (h != none && !isConst(h))) continue;
+        uint to = none;
+        foreach (k; 0 .. ncanon) if (canon[k][0] == c && canon[k][1] == h) to = canon[k][2];
+        if (to == none)
+        {
+            if (ncanon < canon.length) { canon[ncanon][0] = c; canon[ncanon][1] = h; canon[ncanon][2] = bi; ncanon++; }
+            continue;
+        }
+        for (uint e = b.predHead; e != none; e = edges[e].next)
+        {
+            const p = edges[e].from;
+            auto pb = &B[p];
+            if (pb.term == Term.sw || pb.term == Term.inv)
+            {
+                foreach (k; 0 .. pb.s1) if (swsucc[pb.s0 + k] == bi) swsucc[pb.s0 + k] = to;
+            }
+            else
+            {
+                if (pb.s0 == bi) pb.s0 = to;
+                if (pb.term == Term.br && pb.s1 == bi) pb.s1 = to;
+            }
+            addEdge(p, to);
+        }
+        b.predHead = none; b.npred = 0;
+    }
 }
 
 void analyzeCfg()
@@ -640,8 +713,8 @@ void analyzeCfg()
              */
             if (ns == 2 && B[b].term == Term.br && !kernNoRetOrder)
             {
-                const t0 = B[B[b].s0].term, t1 = B[B[b].s1].term;
-                const r0 = t0 == Term.ret || t0 == Term.retv, r1 = t1 == Term.ret || t1 == Term.retv;
+                // (one that only returns a constant keeps nothing alive, and is shared by all its uses)
+                const r0 = returnsValues(B[b].s0), r1 = returnsValues(B[b].s1);
                 if (r0 != r1) k = (r0 ? 1 : 0) ^ dfsIter[b];
             }
             dfsIter[b]++;
@@ -795,19 +868,7 @@ uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i
 /// May the store k write what a load of `size` bytes at base + off reads?
 private bool storeClobbers(uint k, uint base, int off, uint size)
 {
-    const sb = resolve(ins[k].a);
-    const soff = cast(int)ins[k].c;
-    const ssize = tyBytes(ins[k].ty);
-    long lo1 = off, lo2 = soff;
-    if (sb != base)
-    {
-        const i = &ins[base], j = &ins[sb];
-        if (j.op == Op.frameaddr && j.c == 0x7FFF_FFFF) return i.op == Op.frameaddr && i.c == j.c;  // outgoing arguments
-        if (i.op != Op.frameaddr || j.op != Op.frameaddr) return true;
-        if (i.c != j.c) return false;       // two objects of the frame
-        lo1 += cast(int)i.a; lo2 += cast(int)j.a;
-    }
-    return lo1 < lo2 + ssize && lo2 < lo1 + size;
+    return mayAlias(base, off, size, resolve(ins[k].a), cast(int)ins[k].c, tyBytes(ins[k].ty));
 }
 
 private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory

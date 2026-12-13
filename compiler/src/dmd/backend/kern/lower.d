@@ -1784,6 +1784,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed && kernDump) ssaDump("built");
     if (!bailed)
     {
+        mergeReturns();
         analyzeCfg();
         if (irreducible()) bail("irreducible control flow");
     }

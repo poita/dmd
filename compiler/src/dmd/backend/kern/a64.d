@@ -51,6 +51,7 @@ __gshared
     Vec!Reloc relocs;
     Vec!Cfa cfas;
     bool useTbz;
+    uint epilogueAt;        // where the epilogue is, or none
     Vec!uint stubs;         // landing pads with moves: handler, offset, length of the moves
     Vec!uint ehStub;        // per block: the landing pad without moves that leads to it, or none
     uint saveSize;          // frame record and saved registers
@@ -287,6 +288,22 @@ uint extNarrow(uint r, ubyte ty, bool signed, uint scratch)
     return scratch;
 }
 
+/// Are the bits of the register of v above those of the narrow type ty known to be zero?
+bool zeroExtended(uint v, ubyte ty)
+{
+    auto i = &ins[v];
+    const bits = ty == Ty.i8 ? 8 : 16;
+    switch (i.op)
+    {
+        case Op.load: return i.ty <= ty && !(i.fl & Ffused);
+        case Op.cmp: case Op.fcmp: return true;
+        case Op.zext: return i.c <= bits;
+        case Op.konst: return constVal(v) < (1UL << bits);
+        case Op.and: return isConst(i.b) && constVal(i.b) < (1UL << bits) && !(i.fl & Ffused);
+        default: return false;
+    }
+}
+
 /// Set the flags for compare instruction v, or pick the register to test; gives the condition under which it is true
 JC emitCmp(uint v, bool forBranch)
 {
@@ -332,7 +349,7 @@ JC emitCmp(uint v, bool forBranch)
         return jc;
     }
     uint a = gp(i.a, TA);
-    if (narrow) a = extNarrow(a, i.ty, signed, TA);
+    if (narrow && (signed || !zeroExtended(i.a, i.ty))) a = extNarrow(a, i.ty, signed, TA);
     if (isConst(i.b))
     {
         long c = sconstVal(i.b);
@@ -348,7 +365,7 @@ JC emitCmp(uint v, bool forBranch)
         return jc;
     }
     uint b = gp(i.b, TB);
-    if (narrow) b = extNarrow(b, i.ty, signed, TB);
+    if (narrow && (signed || !zeroExtended(i.b, i.ty))) b = extNarrow(b, i.ty, signed, TB);
     w32(sf(w) | 0x6B00001F | (b << 16) | (a << 5));
     return jc;
 }
@@ -512,6 +529,17 @@ void epilogue()
     }
     else if (frameSize) addImm(SP, SP, frameSize);
     w32(0xD65F03C0);
+}
+
+/// Return: the first one has the epilogue, the others jump to it when it is more than a few instructions
+void leave()
+{
+    if (needRecord && (frameSize || usedCallee || usedCalleeF))
+    {
+        if (epilogueAt != none) { fixups.push(Fix(code.n, epilogueAt, FixLocal)); w32(0x14000000); return; }
+        epilogueAt = code.n;
+    }
+    epilogue();
 }
 
 void emitIns(uint v)
@@ -788,7 +816,7 @@ void emit()
         if (!fo.local || fo.offset < 0) continue;
         globsym[s].Soffset = fo.offset - anchor;
     }
-    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; ehSites.n = 0; patchAt = none;
+    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; ehSites.n = 0; patchAt = none; epilogueAt = none;
     if (code.cap < 4096) code.grow(4096);
     if (needRecord)
     {
@@ -851,14 +879,14 @@ void emit()
         final switch (blk.term)
         {
             case Term.none: case Term.exit: w32(0xD4200020); break;
-            case Term.ret: epilogue(); break;
+            case Term.ret: leave(); break;
             case Term.retv:
             {
                 const m0 = moves.n;
                 moves.push(Move(retReg1, blk.cond));
                 if (blk.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, blk.retHi));
                 parallelMoves(m0);
-                epilogue();
+                leave();
                 break;
             }
             case Term.inv:
