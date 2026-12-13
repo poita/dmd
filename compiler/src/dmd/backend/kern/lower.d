@@ -55,7 +55,7 @@ struct FrameObj
 
 enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoing argument area
 
-__gshared bool kernNoSroa, kernNoFold;
+__gshared bool kernNoSroa, kernNoFold, kernNoSel;
 __gshared
 {
     Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
@@ -1738,6 +1738,7 @@ bool kernEnabled(bool optimizing)
             kernNoRetOrder = getenv("DMD_KERN_NORETORDER") !is null;
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
+            kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             if (kernWhy) atexit(&kernStats);
@@ -1762,6 +1763,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     a64 = config.target_cpu == TARGET_AArch64;
     fpBase = a64 ? 32 : 16;
     regLim = a64 ? 64 : 32;
+    haveSel = a64; haveSelF = a64;
     cgstate.AArch64 = a64;      // the functions shared with the code generator that deal with calling conventions look at it
     if (a64 ? config.objfmt != OBJ_ELF && config.objfmt != OBJ_MACH : !I64 || config.objfmt != OBJ_ELF) bail("target");
     else if (config.fulltypes) bail("debug info");
@@ -1791,7 +1793,12 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed)
     {
         gvnLicm();
-        if (!kernNoFold && foldBranches()) { analyzeCfg(); resolveAll(); }
+        if (!kernNoFold)
+        {
+            bool changed = foldBranches();
+            if (changed) { analyzeCfg(); resolveAll(); }
+            if (!kernNoSel && ifConvert()) { analyzeCfg(); resolveAll(); }
+        }
         dce();
         if (kernDump) ssaDump("optimized");
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);

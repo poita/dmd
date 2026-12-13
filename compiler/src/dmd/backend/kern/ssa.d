@@ -59,6 +59,7 @@ enum Op : ubyte
     memcpy,             // a = dst, b = src, c = size (small, inline)
     tlsaddr,            // b,c = Symbol*: address of a thread local through __tls_get_addr
     trap,
+    sel,                // c ? a : b, where c is a value (the third operand)
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -205,6 +206,8 @@ private ubyte opProp(Op op)
             return PB | PPURE;
         case Op.store: case Op.memcpy:
             return PB;
+        case Op.sel:
+            return PB | PPURE;
         default:
             return 0;
     }
@@ -1006,12 +1009,113 @@ void resolveAll()
             i.a = resolve(i.a);
             if (hasB(op)) i.b = resolve(i.b);
         }
+        // (what if-conversion moved here)
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+        {
+            auto i = &ins[h];
+            if (i.op != Op.sel) continue;
+            i.a = resolve(i.a); i.b = resolve(i.b); i.c = resolve(i.c);
+        }
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
         {
             blk.cond = resolve(blk.cond);
             if (blk.retHi != none) blk.retHi = resolve(blk.retHi);
         }
     }
+}
+
+__gshared bool haveSel;         // the target has a conditional select for integers
+__gshared bool haveSelF;        // and for floating point
+
+/* If-conversion: a branch around one or two short blocks without side effects that only decides
+ * which values go on becomes selects. Returns whether there was one.
+ */
+bool ifConvert()
+{
+    if (!haveSel) return false;
+    bool any = false;
+    // an arm: reached only from x, jumps on, and holds at most `max` cheap instructions
+    bool arm(uint a, uint x, uint max)
+    {
+        auto b = &B[a];
+        if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || b.hoistHead != none || a == x) return false;
+        uint n = 0;
+        foreach (v; b.first .. b.last)
+        {
+            auto i = &ins[v];
+            const op = i.op;
+            if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
+            if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
+            if (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.bsf || op == Op.bsr) return false;
+            if (++n > max) return false;
+        }
+        return true;
+    }
+    void moveTo(uint a, uint x)
+    {
+        auto b = &B[a];
+        foreach (v; b.first .. b.last)
+        {
+            auto i = &ins[v];
+            if (i.op == Op.nop || i.op == Op.copy || isVirtual(i.op) || blockOf[v] != a || (i.fl & Fhoisted)) continue;
+            i.fl |= Fhoisted; blockOf[v] = x; hoistNext[v] = none;
+            if (B[x].hoistTail == none) B[x].hoistHead = v; else hoistNext[B[x].hoistTail] = v;
+            B[x].hoistTail = v;
+        }
+    }
+    hoistNext.setLen(ins.n);
+    foreach_reverse (ri; 0 .. rpoList.n)
+    {
+        const x = rpoList[ri];
+        auto xb = &B[x];
+        if (xb.term != Term.br || xb.s0 == xb.s1) continue;
+        const t = xb.s0, f = xb.s1;
+        uint j, pt, pf;         // the join and its predecessors on the true and the false path
+        if (arm(t, x, 2) && B[t].s0 == f) { j = f; pt = t; pf = x; }
+        else if (arm(f, x, 2) && B[f].s0 == t) { j = t; pt = x; pf = f; }
+        else if (arm(t, x, 2) && arm(f, x, 2) && B[t].s0 == B[f].s0) { j = B[t].s0; pt = t; pf = f; }
+        else continue;
+        auto jb = &B[j];
+        if (jb.npred != 2 || j == x || jb.phiHead == none) continue;
+        // which operand of the phis comes over which path
+        uint kt = none, kf = none, k = 0;
+        for (uint e = jb.predHead; e != none; e = edges[e].next, k++)
+        {
+            if (edges[e].from == pt && kt == none) kt = k;
+            else if (edges[e].from == pf) kf = k;
+        }
+        if (kt == none || kf == none) continue;
+        uint nphi = 0;
+        bool ok = true;
+        for (uint p = jb.phiHead; p != none; p = phiNext[p])
+        {
+            auto i = &ins[p];
+            if (i.op != Op.phi) continue;
+            if (i.b != 2 || (isFloat(i.ty) && !haveSelF) || i.ty == Ty.i8 || i.ty == Ty.i16) ok = false;
+            nphi++;
+        }
+        if (!ok || nphi == 0 || nphi > 2) continue;
+        const c = xb.cond;
+        if (pt != x) moveTo(pt, x);
+        if (pf != x) moveTo(pf, x);
+        for (uint p = jb.phiHead; p != none; p = phiNext[p])
+        {
+            auto i = &ins[p];
+            if (i.op != Op.phi) continue;
+            const vt = phiops[i.a + kt], vf = phiops[i.a + kf];
+            i.op = Op.sel; i.a = vt; i.b = vf; i.c = c;
+            i.fl |= Fhoisted; blockOf[p] = x; hoistNext[p] = none;
+            if (xb.hoistTail == none) xb.hoistHead = p; else hoistNext[xb.hoistTail] = p;
+            xb.hoistTail = p;
+        }
+        // x now jumps to the join
+        if (pt != x) { removeEdge(x, pt); removeEdge(pt, j); }
+        if (pf != x) { removeEdge(x, pf); removeEdge(pf, j); }
+        if (pt != x && pf != x) addEdge(x, j);
+        xb.term = Term.jmp; xb.s0 = j;
+        any = true;
+    }
+    return any;
 }
 
 /// One forward pass in reverse postorder: operands are resolved, pure instructions are value numbered
@@ -1163,6 +1267,7 @@ void dce()
                 break;
             case Op.load: mark(i.a, true); break;
             case Op.store: mark(i.a, true); mark(i.b); break;
+            case Op.sel: mark(i.a); mark(i.b); mark(i.c); break;
             default:
                 mark(i.a);
                 if (hasB(i.op)) mark(i.b);

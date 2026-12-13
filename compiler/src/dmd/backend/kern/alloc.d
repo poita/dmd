@@ -120,6 +120,13 @@ void layout()
             auto a = &ins[c.a];
             if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi) a.fl |= Ffused;
         }
+        // a compare whose only use is a select is emitted with it
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+        {
+            if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
+            const c = ins[h].c;
+            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1) ins[c].fl |= Ffused;
+        }
         // a load whose only use is the next instruction becomes that instruction's memory operand
         foreach (v; blk.first .. blk.last)
         {
@@ -244,6 +251,7 @@ void liveness()
                     if (p != lastCall) ncalls++;
                     break;
                 case Op.load: useAt(i.a, p, bi); break;
+                case Op.sel: useAt(i.a, p, bi); useAt(i.b, p, bi); useAt(i.c, p, bi); break;
                 default:
                     useAt(i.a, p, bi);
                     if (hasB(i.op)) useAt(i.b, p, bi);

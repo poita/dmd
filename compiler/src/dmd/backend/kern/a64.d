@@ -780,6 +780,31 @@ void emitIns(uint v)
         w32(0x1A9F07E0 | ((jc.cc ^ 1) << 12) | d);         // cset
         finish(v, d); return;
     }
+    case Op.sel:
+    {
+        // the flags first: making the operands does not change them
+        uint cc;
+        if ((ins[i.c].op == Op.cmp || ins[i.c].op == Op.fcmp) && (ins[i.c].fl & Ffused)) cc = emitCmp(i.c, false).cc;
+        else
+        {
+            const r = gp(i.c, TA);
+            w32(sf(ins[i.c].ty == Ty.i64) | 0x7100001F | (r << 5));     // cmp r, #0
+            cc = 1;                                                     // ne
+        }
+        const d = dst(v);
+        if (isFloat(ty))
+        {
+            const a = fp(i.a, V30), b = fp(i.b, V31);
+            w32(0x1E200C00 | dbl | (R(b) << 16) | (cc << 12) | (R(a) << 5) | R(d));     // fcsel
+        }
+        else
+        {
+            const a = isConst(i.a) && constVal(i.a) == 0 ? ZR : gp(i.a, TA);
+            const b = isConst(i.b) && constVal(i.b) == 0 ? ZR : gp(i.b, TB);
+            w32(sf(w) | 0x1A800000 | (b << 16) | (cc << 12) | (a << 5) | d);           // csel
+        }
+        finish(v, d); return;
+    }
     case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
     {
         const d = dst(v);
@@ -1166,6 +1191,7 @@ void keepConstants()
                 if (!calls[i.c].sym) use(calls[i.c].target, bi);
                 break;
             case Op.load: use(i.a, bi); break;
+            case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
             default:
                 use(i.a, bi);
                 if (hasB(i.op)) use(i.b, bi);
