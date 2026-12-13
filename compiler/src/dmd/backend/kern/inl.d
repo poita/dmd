@@ -31,8 +31,9 @@ import dmd.backend.kern.lower;
 
 nothrow:
 
-enum uint inlineMaxIns = 48;        // instructions of a body that is kept
+enum uint inlineMaxIns = 64;        // instructions of a body that is kept
 enum uint inlineMaxBlocks = 12;
+enum uint inlineMaxLeafBlocks = 24; // blocks of a kept body that makes no calls but to report a failure
 enum uint inlineMaxObjs = 8;
 enum uint inlineMaxLeaf = 80;       // instructions of a kept body that makes no calls but to report a failure
 enum uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls
@@ -153,7 +154,7 @@ private const(char)* saveBody2(Symbol* sfunc)
         }
     }
     foreach (ri; 0 .. rpoList.n) if (chain[ri] == none) return "block order";
-    if (heads.n > inlineMaxBlocks) return "blocks";
+    if (heads.n > inlineMaxLeafBlocks) return "blocks";
     foreach (i; 0 .. nsym)
         if (frameObjs[i].stackParam)
             return "stack parameter";
@@ -267,6 +268,7 @@ private const(char)* saveBody2(Symbol* sfunc)
         if (cost > (ncalls == coldCalls && !tlsCalls ? (heads.n == 1 ? inlineMaxStraight : inlineMaxLeaf) : inlineMaxIns)) return "cost";
     }
     if (bad) return "instruction"; if (!nret) return "no return";
+    if (heads.n > inlineMaxBlocks && !(ncalls == coldCalls && !tlsCalls)) return "blocks";
     // every operand must have a number: a value that is not live would have none
     uint operand(uint v)
     {
