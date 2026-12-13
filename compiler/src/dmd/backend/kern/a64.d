@@ -350,8 +350,14 @@ JC emitCmp(uint v, bool forBranch)
     if (i.op == Op.fcmp)
     {
         const c = cast(Cond)(i.c & 15);
-        const a = fp(i.a, V30), b = fp(i.b, V31);
-        w32(0x1E202000 | (i.ty == Ty.f64 ? 0x400000 : 0) | (R(b) << 16) | (R(a) << 5));
+        const bz = isConst(resolve(i.b)) && constVal(resolve(i.b)) == 0;
+        const a = fp(i.a, V30);
+        if (bz) w32(0x1E202008 | (i.ty == Ty.f64 ? 0x400000 : 0) | (R(a) << 5));     // fcmp a, #0.0
+        else
+        {
+            const b = fp(i.b, V31);
+            w32(0x1E202000 | (i.ty == Ty.f64 ? 0x400000 : 0) | (R(b) << 16) | (R(a) << 5));
+        }
         JC j;
         final switch (c)
         {
@@ -1475,7 +1481,8 @@ public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
     fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved;
-    gpReloadOk = a64CallerSaved & ~3u; fpReloadOk = a64FpCallerSaved & ~0xFu;    // (not x0, x1, v0..v3: call results) fuseLoads = false;
+    gpReloadOk = a64CallerSaved & ~3u; fpReloadOk = a64FpCallerSaved & ~0xFu;    // (not x0, x1, v0..v3: call results)
+    fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
     code.n = 0;

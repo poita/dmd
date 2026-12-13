@@ -217,6 +217,12 @@ void layout()
             const c = ins[h].c;
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1) ins[c].fl |= Ffused;
         }
+        foreach (v; blk.first .. blk.last)
+        {
+            if (ins[v].op != Op.sel || !(ins[v].fl & Flive) || (ins[v].fl & Fhoisted) || blockOf[v] != bi) continue;
+            const c = resolve(ins[v].c);
+            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi && !(ins[c].fl & Fhoisted)) ins[c].fl |= Ffused;
+        }
         // a load whose only use is the next instruction becomes that instruction's memory operand
         foreach (v; blk.first .. blk.last)
         {

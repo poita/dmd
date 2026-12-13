@@ -1685,7 +1685,9 @@ bool ifConvert()
                 const op = i.op;
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
                 if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
-                if (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr) return none;
+                // (and with selects of floating point values, the cheap float operations: an absolute value, a difference)
+                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub);
+                if (!fok && (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr)) return none;
                 if (++n > max) return none;
             }
             const nx = b.s0;
