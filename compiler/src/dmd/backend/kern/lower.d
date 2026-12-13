@@ -14,7 +14,7 @@
 module dmd.backend.kern.lower;
 
 import core.stdc.stdio;
-import core.stdc.stdlib : getenv, atexit;
+import core.stdc.stdlib : getenv, atexit, atoi;
 import core.stdc.string : strcmp, strncmp, strlen;
 
 import dmd.backend.cc;
@@ -42,6 +42,8 @@ private struct SinCosCall { uint arg, call, hi, res, blk; ubyte kind; }
 private __gshared SinCosCall[8] scTab;      // the sin and cos calls a later one can pair with
 private __gshared uint scN;
 private __gshared bool kernSinCos, kernSinCosTest;
+private __gshared bool kernHfaLog;
+private __gshared int kernHfaMax = -1, kernHfaSeq;
 private struct ScLate { uint call; ubyte kind; bool dbl; }
 private __gshared Vec!ScLate scLate;        // the sin and cos calls of the function, for pairSinCosLate
 
@@ -527,6 +529,9 @@ private uint classifySymbols(block* startblock)
     nsym = cast(uint)globsym.length;
     frameObjs.setLen(nsym);
     accs.n = 0; fields.n = 0;
+    // (bisecting: only the first kernHfaMax functions that have float aggregates hold them as fields)
+    const hfaOn = !kernNoHfaFields && (kernHfaMax < 0 || kernHfaSeq < kernHfaMax);
+    bool hfaUsed = false;
     copyClass.setLen(nsym);
     foreach (i; 0 .. nsym) copyClass[i] = i;
     foreach (i; 0 .. nsym)
@@ -564,9 +569,9 @@ private uint classifySymbols(block* startblock)
                  * arrives in or is returned in registers, which the processor cannot forward
                  */
                 uint hn, he;
-                if (a64 && !kernNoFields && !kernNoHfaFields && a64HfaMem(s.ty(), s.Stype, hn, he) && he == 4 && fo.size == hn * 4)
+                if (a64 && !kernNoFields && hfaOn && a64HfaMem(s.ty(), s.Stype, hn, he) && he == 4 && fo.size == hn * 4)
                 {
-                    fo.state = 3; fo.hfa = cast(ubyte)hn;
+                    fo.state = 3; fo.hfa = cast(ubyte)hn; hfaUsed = true;
                     foreach (k; 0 .. hn) accs.push(Acc(i, k * 4, 4, Ty.f32));
                 }
                 // (a parameter stays as it arrives, but for floats in registers)
@@ -596,6 +601,11 @@ private uint classifySymbols(block* startblock)
         else
             bail("symbol class");
         frameObjs[i] = fo;
+    }
+    if (hfaUsed)
+    {
+        if (kernHfaLog) printf("HFA %d %s\n", kernHfaSeq, funcsym_p.Sident.ptr);
+        kernHfaSeq++;
     }
     if (bailed) return 0;
     for (block* b = startblock; b; b = b.Bnext)
@@ -2714,6 +2724,8 @@ bool kernEnabled(bool optimizing)
             kernNoUnroll = getenv("DMD_KERN_NOUNROLL") !is null;
             kernNoFields = getenv("DMD_KERN_NOFIELDS") !is null;
             kernNoHfaFields = getenv("DMD_KERN_NOHFAFIELDS") !is null;
+            if (auto m = getenv("DMD_KERN_HFAMAX")) kernHfaMax = atoi(m);
+            kernHfaLog = getenv("DMD_KERN_HFALOG") !is null;
             kernSinCosTest = getenv("DMD_KERN_SINCOS") !is null;     // (for tests on other systems, with a __sincos_stret of their own)
             kernNoRotate = getenv("DMD_KERN_NOROTATE") !is null;
             kernNoStoreFwd = getenv("DMD_KERN_NOSTOREFWD") !is null;
