@@ -41,9 +41,46 @@ import dmd.backend.go : sinCosSymKind, sinCosFoldValue, sinCosStret, go;
 private struct SinCosCall { uint arg, call, hi, res, blk; ubyte kind; }
 private __gshared SinCosCall[8] scTab;      // the sin and cos calls a later one can pair with
 private __gshared uint scN;
-private __gshared bool kernSinCos;
+private __gshared bool kernSinCos, kernSinCosTest;
+private struct ScLate { uint call; ubyte kind; bool dbl; }
+private __gshared Vec!ScLate scLate;        // the sin and cos calls of the function, for pairSinCosLate
 
 nothrow:
+
+/* The sin and the cos of one value, where the optimizer has shown that it is one value (the
+ * same load through a pointer, say) and the first call is always made before the second:
+ * the first becomes a call of __sincos_stret and the second its other result. The calls on a
+ * straight line with the same operand are paired when they are lowered.
+ */
+private void pairSinCosLate()
+{
+    bool paired = false;
+    foreach (j; 1 .. scLate.n)
+    {
+        const cb = scLate[j].call;
+        if (ins[cb].op != Op.call || calls[ins[cb].c].reg2 != noReg || !B[blockOf[cb]].reach) continue;
+        foreach (k; 0 .. j)
+        {
+            const ca = scLate[k].call;
+            if (scLate[k].kind == scLate[j].kind || scLate[k].dbl != scLate[j].dbl) continue;
+            if (ins[ca].op != Op.call || ins[ca + 1].op != Op.nop || !B[blockOf[ca]].reach) continue;
+            auto ci = &calls[ins[ca].c];
+            if (ci.reg2 != noReg || ins[ca].ty != ins[cb].ty) continue;
+            if (resolve(args[ins[ca].a]) != resolve(args[ins[cb].a])) continue;
+            if (blockOf[ca] == blockOf[cb] ? ca > cb : !dominates(blockOf[ca], blockOf[cb])) continue;
+            // __sincos_stret gives the sine in the first register and the cosine in the second
+            ci.sym = cast(void*)sinCosStret(scLate[k].dbl);
+            const first = scLate[k].kind == 1 ? fpBase : fpBase + 1;
+            ci.reg1 = cast(ubyte)first;
+            ci.reg2 = cast(ubyte)(fpBase + 1 - (first - fpBase));
+            ins[ca + 1] = Ins(Op.callhi, ins[ca].ty, Fpinned, ca, 0, ci.reg2);
+            ins[cb] = Ins(Op.copy, ins[cb].ty, 0, ca + 1, 0, 0);
+            paired = true;
+            break;
+        }
+    }
+    if (paired) resolveAll();
+}
 
 /// What a local symbol or a temporary of the kernel is
 struct FrameObj
@@ -1766,6 +1803,7 @@ private V lowerCall(elem* e)
         g.arg = args[first]; g.call = c; g.kind = cast(ubyte)sck; g.blk = cur;
         g.hi = emitRaw(Op.nop, Ty.none, 0, 0, 0);
         g.res = emitRaw(Op.copy, ti.ty, c, 0, 0);
+        scLate.push(ScLate(c, cast(ubyte)sck, scDbl));
         r.lo = g.res;
     }
     if (q2 != NOREG)
@@ -2288,8 +2326,8 @@ private void buildSsa(Symbol* sfunc, block* startblock)
     if (cast(ulong)(nblk * 4 + 64) * nv > (1 << 23)) { bail("too many variables"); return; }
     ssaReset(nv);
     maxOutArgs = 0; hasCalls = false;
-    scN = 0;
-    kernSinCos = a64 && config.exe == EX_OSX64 && go.mfoptim != 0;
+    scN = 0; scLate.n = 0;
+    kernSinCos = a64 && (config.exe == EX_OSX64 || kernSinCosTest) && go.mfoptim != 0;
     retReg1 = retReg2 = noReg;
     paramTmp.n = 0; argTmp.n = 0; pendTmp.n = 0;
     inblk.setLen(nblk); predsLeft.setLen(nblk); saveWeight.setLen(nblk);
@@ -2676,6 +2714,7 @@ bool kernEnabled(bool optimizing)
             kernNoUnroll = getenv("DMD_KERN_NOUNROLL") !is null;
             kernNoFields = getenv("DMD_KERN_NOFIELDS") !is null;
             kernNoHfaFields = getenv("DMD_KERN_NOHFAFIELDS") !is null;
+            kernSinCosTest = getenv("DMD_KERN_SINCOS") !is null;     // (for tests on other systems, with a __sincos_stret of their own)
             kernNoRotate = getenv("DMD_KERN_NOROTATE") !is null;
             kernNoStoreFwd = getenv("DMD_KERN_NOSTOREFWD") !is null;
             kernNoIv = getenv("DMD_KERN_NOIV") !is null;
@@ -2784,6 +2823,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
             if (changed) { analyzeCfg(); cleanPhis(); resolveAll(); }
             if (!kernNoSel && ifConvert()) { analyzeCfg(); resolveAll(); }
         }
+        if (scLate.n > 1) pairSinCosLate();
         dce();
         if (kernDump) ssaDump("optimized");
         {
