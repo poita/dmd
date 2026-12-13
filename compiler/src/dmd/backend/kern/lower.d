@@ -1739,6 +1739,7 @@ bool kernEnabled(bool optimizing)
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
+            kernNoMagic = getenv("DMD_KERN_NOMAGIC") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             if (kernWhy) atexit(&kernStats);

@@ -712,6 +712,13 @@ void emitIns(uint v)
         w32(sf(w) | opcRR[k] | (b << 16) | (a << 5) | d);
         finish(v, d); return;
     }
+    case Op.umulh: case Op.smulh:
+    {
+        const d = dst(v);
+        const a = gp(i.a, TA), b = gp(i.b, TB);
+        w32((i.op == Op.umulh ? 0x9BC07C00 : 0x9B407C00) | (b << 16) | (a << 5) | d);
+        finish(v, d); return;
+    }
     case Op.mul:
     {
         const d = dst(v);

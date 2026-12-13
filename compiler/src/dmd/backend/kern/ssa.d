@@ -35,6 +35,7 @@ enum Op : ubyte
     globaddr,           // b,c = Symbol*, a = offset
     // pure integer, two operands
     add, sub, mul, and, or, xor, shl, shr, sar, rol, ror,
+    umulh, smulh,       // the upper 64 bits of the 128 bit product
     // pure integer, one operand
     neg, not_, bswap, bsf, bsr,
     sext, zext,         // c = source bits
@@ -196,7 +197,7 @@ private ubyte opProp(Op op)
     switch (op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
-        case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
+        case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
         case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext:
@@ -339,13 +340,19 @@ uint binop(Op op, ubyte ty, uint a, uint b)
             case Op.udiv:
                 if (y == 1) return a;
                 if (y && (y & (y - 1)) == 0 && ty >= Ty.i32) return binop(Op.shr, ty, a, konst(ty, bsfU(y)));
-                break;
+                goto case Op.smod;
             case Op.umod:
                 if (y && (y & (y - 1)) == 0 && ty >= Ty.i32) return binop(Op.and, ty, a, konst(ty, y - 1));
-                break;
+                goto case Op.smod;
             case Op.sdiv:
                 if (y == 1) return a;
+                goto case Op.smod;
+            case Op.smod:
+            {
+                const r = divByConst(op, ty, a, y);
+                if (r != none) return r;
                 break;
+            }
             case Op.and:
                 if (y == 0) return b;
                 if (y == (bits == 64 ? ulong.max : (1UL << bits) - 1)) return a;
@@ -388,6 +395,14 @@ uint cmpop(Cond c, ubyte ty, uint a, uint b)
     }
     if (isConst(a)) { const t = a; a = b; b = t; c = condSwap(c); }
     if (a == b) return konst(Ty.i32, c == Cond.eq || c == Cond.le || c == Cond.ge || c == Cond.ule || c == Cond.uge);
+    // unsigned comparisons with zero
+    if (isConst(b) && constVal(b) == 0)
+    {
+        if (c == Cond.ugt) c = Cond.ne;
+        else if (c == Cond.ule) c = Cond.eq;
+        else if (c == Cond.uge) return konst(Ty.i32, 1);
+        else if (c == Cond.ult) return konst(Ty.i32, 0);
+    }
     // (cmp x) != 0 => cmp x ; (cmp x) == 0 => !cmp x
     if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq))
     {
@@ -418,6 +433,133 @@ uint cmpop(Cond c, ubyte ty, uint a, uint b)
     }
     return pure_(Op.cmp, ty, a, b, c);
 }
+
+// Division by a constant as a multiplication by its reciprocal (Hacker's Delight, chapter 10)
+struct Magic { ulong m; uint s; bool add; }
+
+/// For unsigned division by d (not a power of two) of `bits` wide values
+Magic magicU(ulong d, uint bits)
+{
+    const ulong ones = bits == 64 ? ulong.max : (1UL << bits) - 1;
+    const ulong top = 1UL << (bits - 1);
+    Magic mg;
+    const ulong nc = ones - ((0 - d) & ones) % d;
+    uint p = bits - 1;
+    ulong q1 = top / nc, r1 = top - q1 * nc;
+    ulong q2 = (top - 1) / d, r2 = (top - 1) - q2 * d;
+    ulong delta;
+    do
+    {
+        p++;
+        if (r1 >= nc - r1) { q1 = (2 * q1 + 1) & ones; r1 = (2 * r1 - nc) & ones; }
+        else { q1 = (2 * q1) & ones; r1 = (2 * r1) & ones; }
+        if (r2 + 1 >= d - r2)
+        {
+            if (q2 >= top - 1) mg.add = true;
+            q2 = (2 * q2 + 1) & ones; r2 = (2 * r2 + 1 - d) & ones;
+        }
+        else
+        {
+            if (q2 >= top) mg.add = true;
+            q2 = (2 * q2) & ones; r2 = (2 * r2 + 1) & ones;
+        }
+        delta = d - 1 - r2;
+    } while (p < 2 * bits && (q1 < delta || (q1 == delta && r1 == 0)));
+    mg.m = (q2 + 1) & ones;
+    mg.s = p - bits;
+    return mg;
+}
+
+/// For signed division by d (not 0, 1 or -1) of `bits` wide values; m is the multiplier as a bits wide two's complement number
+Magic magicS(long d, uint bits)
+{
+    const ulong ones = bits == 64 ? ulong.max : (1UL << bits) - 1;
+    const ulong two = 1UL << (bits - 1);
+    Magic mg;
+    const ulong ad = d < 0 ? 0 - cast(ulong)d : cast(ulong)d;
+    const ulong t = two + (d < 0);
+    const ulong anc = t - 1 - t % ad;
+    uint p = bits - 1;
+    ulong q1 = two / anc, r1 = two - q1 * anc;
+    ulong q2 = two / ad, r2 = two - q2 * ad;
+    ulong delta;
+    do
+    {
+        p++;
+        q1 = (2 * q1) & ones; r1 = (2 * r1) & ones;
+        if (r1 >= anc) { q1 = (q1 + 1) & ones; r1 -= anc; }
+        q2 = (2 * q2) & ones; r2 = (2 * r2) & ones;
+        if (r2 >= ad) { q2 = (q2 + 1) & ones; r2 -= ad; }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    mg.m = (q2 + 1) & ones;
+    if (d < 0) mg.m = (0 - mg.m) & ones;
+    mg.s = p - bits;
+    return mg;
+}
+
+__gshared bool kernNoMagic;
+
+/// a / y or a % y for a constant y, without a division instruction. Gives none when it stays one.
+uint divByConst(Op op, ubyte ty, uint a, ulong y)
+{
+    if ((ty != Ty.i32 && ty != Ty.i64) || kernNoMagic) return none;
+    const bits = ty == Ty.i64 ? 64u : 32u;
+    const signed = op == Op.sdiv || op == Op.smod;
+    const mod = op == Op.smod || op == Op.umod;
+    uint k(ulong v) { return konst(Ty.i64, v); }
+    uint q;
+    if (!signed)
+    {
+        const ulong d = bits == 32 ? cast(uint)y : y;
+        if (d < 2 || (d & (d - 1)) == 0) return none;
+        const mg = magicU(d, bits);
+        if (bits == 32)
+        {
+            const x = ext(Op.zext, Ty.i64, a, 32);
+            const prod = binop(Op.mul, Ty.i64, x, k(mg.m));
+            if (!mg.add) q = binop(Op.shr, Ty.i64, prod, k(32 + mg.s));
+            else
+            {
+                const t = binop(Op.shr, Ty.i64, prod, k(32));
+                q = binop(Op.shr, Ty.i64, binop(Op.add, Ty.i64, binop(Op.shr, Ty.i64, binop(Op.sub, Ty.i64, x, t), k(1)), t), k(mg.s - 1));
+            }
+        }
+        else
+        {
+            const t = pure_(Op.umulh, Ty.i64, a, k(mg.m), 0);
+            if (!mg.add) q = binop(Op.shr, Ty.i64, t, k(mg.s));
+            else q = binop(Op.shr, Ty.i64, binop(Op.add, Ty.i64, binop(Op.shr, Ty.i64, binop(Op.sub, Ty.i64, a, t), k(1)), t), k(mg.s - 1));
+        }
+    }
+    else
+    {
+        const long d = bits == 32 ? cast(int)y : cast(long)y;
+        if (d == 0 || d == 1 || d == -1 || d == long.min || (bits == 32 && d == int.min)) return none;
+        const x = bits == 32 ? ext(Op.sext, Ty.i64, a, 32) : a;
+        if (d > 0 && (d & (d - 1)) == 0)
+        {   // a power of two: round towards zero
+            const sh = bsfU64(d);
+            const bias = binop(Op.shr, Ty.i64, binop(Op.sar, Ty.i64, x, k(63)), k(64 - sh));
+            q = binop(Op.sar, Ty.i64, binop(Op.add, Ty.i64, x, bias), k(sh));
+        }
+        else
+        {
+            const mg = magicS(d, bits);
+            const long m = bits == 32 ? cast(int)mg.m : cast(long)mg.m;
+            uint t = bits == 32 ? binop(Op.sar, Ty.i64, binop(Op.mul, Ty.i64, x, k(cast(ulong)m)), k(32))
+                                : pure_(Op.smulh, Ty.i64, x, k(cast(ulong)m), 0);
+            if (d > 0 && m < 0) t = binop(Op.add, Ty.i64, t, x);
+            if (d < 0 && m > 0) t = binop(Op.sub, Ty.i64, t, x);
+            if (mg.s) t = binop(Op.sar, Ty.i64, t, k(mg.s));
+            q = binop(Op.add, Ty.i64, t, binop(Op.shr, Ty.i64, t, k(63)));
+        }
+    }
+    if (!mod) return q;
+    return binop(Op.sub, ty, a, binop(Op.mul, ty, q, konst(ty, y)));
+}
+
+uint bsfU64(ulong v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
 
 /// The value v, known to be 0 or 1, negated
 uint notBool(uint b)
@@ -1034,33 +1176,43 @@ bool ifConvert()
 {
     if (!haveSel) return false;
     bool any = false;
-    // an arm: reached only from x, jumps on, and holds at most `max` cheap instructions
-    bool arm(uint a, uint x, uint max)
+    // an arm: a chain of blocks reached only from x that jump on and hold at most `max` cheap instructions.
+    // Gives the last block of the chain, or none.
+    uint arm(uint a, uint x, uint max)
     {
-        auto b = &B[a];
-        if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || b.hoistHead != none || a == x) return false;
         uint n = 0;
-        foreach (v; b.first .. b.last)
+        for (uint steps = 0; ; steps++)
         {
-            auto i = &ins[v];
-            const op = i.op;
-            if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
-            if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
-            if (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.bsf || op == Op.bsr) return false;
-            if (++n > max) return false;
+            auto b = &B[a];
+            if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || b.hoistHead != none || a == x || steps > 3) return none;
+            foreach (v; b.first .. b.last)
+            {
+                auto i = &ins[v];
+                const op = i.op;
+                if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
+                if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
+                if (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr) return none;
+                if (++n > max) return none;
+            }
+            const nx = b.s0;
+            if (B[nx].npred != 1 || B[nx].term != Term.jmp || B[nx].phiHead != none) return a;
+            a = nx;
         }
-        return true;
     }
-    void moveTo(uint a, uint x)
+    void moveTo(uint a, uint last, uint x)
     {
-        auto b = &B[a];
-        foreach (v; b.first .. b.last)
+        for (;; a = B[a].s0)
         {
-            auto i = &ins[v];
-            if (i.op == Op.nop || i.op == Op.copy || isVirtual(i.op) || blockOf[v] != a || (i.fl & Fhoisted)) continue;
-            i.fl |= Fhoisted; blockOf[v] = x; hoistNext[v] = none;
-            if (B[x].hoistTail == none) B[x].hoistHead = v; else hoistNext[B[x].hoistTail] = v;
-            B[x].hoistTail = v;
+            auto b = &B[a];
+            foreach (v; b.first .. b.last)
+            {
+                auto i = &ins[v];
+                if (i.op == Op.nop || i.op == Op.copy || isVirtual(i.op) || blockOf[v] != a || (i.fl & Fhoisted)) continue;
+                i.fl |= Fhoisted; blockOf[v] = x; hoistNext[v] = none;
+                if (B[x].hoistTail == none) B[x].hoistHead = v; else hoistNext[B[x].hoistTail] = v;
+                B[x].hoistTail = v;
+            }
+            if (a == last) break;
         }
     }
     hoistNext.setLen(ins.n);
@@ -1070,10 +1222,11 @@ bool ifConvert()
         auto xb = &B[x];
         if (xb.term != Term.br || xb.s0 == xb.s1) continue;
         const t = xb.s0, f = xb.s1;
+        const et = arm(t, x, 2), ef = arm(f, x, 2);
         uint j, pt, pf;         // the join and its predecessors on the true and the false path
-        if (arm(t, x, 2) && B[t].s0 == f) { j = f; pt = t; pf = x; }
-        else if (arm(f, x, 2) && B[f].s0 == t) { j = t; pt = x; pf = f; }
-        else if (arm(t, x, 2) && arm(f, x, 2) && B[t].s0 == B[f].s0) { j = B[t].s0; pt = t; pf = f; }
+        if (et != none && B[et].s0 == f) { j = f; pt = et; pf = x; }
+        else if (ef != none && B[ef].s0 == t) { j = t; pt = x; pf = ef; }
+        else if (et != none && ef != none && B[et].s0 == B[ef].s0) { j = B[et].s0; pt = et; pf = ef; }
         else continue;
         auto jb = &B[j];
         if (jb.npred != 2 || j == x || jb.phiHead == none) continue;
@@ -1096,8 +1249,8 @@ bool ifConvert()
         }
         if (!ok || nphi == 0 || nphi > 2) continue;
         const c = xb.cond;
-        if (pt != x) moveTo(pt, x);
-        if (pf != x) moveTo(pf, x);
+        if (pt != x) moveTo(t, pt, x);
+        if (pf != x) moveTo(f, pf, x);
         for (uint p = jb.phiHead; p != none; p = phiNext[p])
         {
             auto i = &ins[p];
@@ -1109,8 +1262,8 @@ bool ifConvert()
             xb.hoistTail = p;
         }
         // x now jumps to the join
-        if (pt != x) { removeEdge(x, pt); removeEdge(pt, j); }
-        if (pf != x) { removeEdge(x, pf); removeEdge(pf, j); }
+        if (pt != x) { removeEdge(x, t); removeEdge(pt, j); }
+        if (pf != x) { removeEdge(x, f); removeEdge(pf, j); }
         if (pt != x && pf != x) addEdge(x, j);
         xb.term = Term.jmp; xb.s0 = j;
         any = true;

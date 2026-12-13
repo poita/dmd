@@ -568,6 +568,15 @@ void emitIns(uint v)
         const d = dst(v); rr(0, 0x0FB6, false, d, RAX, true);
         finish(v, d); return;
     }
+    case Op.umulh: case Op.smulh:
+    {
+        const b = gp(i.b, R11);
+        movRR(RAX, gp(i.a, RAX));
+        rr(0, 0xF7, true, i.op == Op.smulh ? 5 : 4, b);        // rdx:rax = rax * b
+        const d = dst(v);
+        movRR(d, RDX);
+        finish(v, d); return;
+    }
     case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
     {
         const b = gp(i.b, R11);
