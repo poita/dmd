@@ -378,17 +378,44 @@ void parallelMoves(uint first)
 {
     const n = moves.n - first;
     auto mv = moves.p + first;
-    uint srcReg(uint s) { if (s & 0x8000_0000) return s & 0xFF; if (isVirtual(ins[s].op)) return NOREG; return regOf[s]; }
-    // 1. destinations in memory
-    foreach (k; 0 .. n)
+    // Where a source is: a register, 0x100 + frame slot, or NOREG for a value that is made on the spot
+    uint srcLoc(uint s)
     {
-        if (mv[k].d < 0x100) continue;
-        const slot = mv[k].d - 0x100; const s = mv[k].s;
-        if (!(s & 0x8000_0000) && isFloatVal(s)) stSlot(fp(s, V31), slot);
-        else stSlot((s & 0x8000_0000) ? s & 0xFF : gp(s, TA), slot);
+        if (s & 0x8000_0000) return s & 0xFF;
+        if (isVirtual(ins[s].op)) return NOREG;
+        if (regOf[s] != NOREG) return regOf[s];
+        if ((ins[s].fl & Ffused) || slotOf[s] < 0) return NOREG;
+        return 0x100 + slotOf[s];
+    }
+    bool isRead(uint k)
+    {
+        const d = mv[k].d;
+        foreach (j; 0 .. n) if (j != k && mv[j].d != NOREG && srcLoc(mv[j].s) == d) return true;
+        return false;
+    }
+    void stReg(uint r, int slot, ubyte fty) { stSlot(r, slot); }
+    void ldReg(uint r, int slot, ubyte fty) { ldSlot(r, slot); }
+    void made(uint k)
+    {   // a constant or an address
+        const d = mv[k].d; const s = mv[k].s;
+        const sflt = isFloatVal(s);
+        if (d >= 0x100)
+        {
+            if (sflt) stReg(fp(s, V31), d - 0x100, ins[s].ty); else stReg(gp(s, TA), d - 0x100, Ty.f64);
+        }
+        else if (d >= V0)
+        {
+            if (sflt) { const r = fp(s, d); fmovRR(d, r); }
+            else fFromGp(d, gp(s, TA), Ty.f64);
+        }
+        else if (sflt) gpFromF(d, fp(s, V31));
+        else { const r = gp(s, d); movRR(d, r); }
         mv[k].d = NOREG;
     }
-    // 2. register to register
+    // 1. constants and addresses into frame slots that no move reads
+    foreach (k; 0 .. n)
+        if (mv[k].d >= 0x100 && mv[k].d != NOREG && srcLoc(mv[k].s) == NOREG && !isRead(k)) made(k);
+    // 2. moves between registers and frame slots; a move waits until its destination is no longer read
     for (;;)
     {
         bool any = false, progress = false;
@@ -396,47 +423,50 @@ void parallelMoves(uint first)
         {
             const d = mv[k].d;
             if (d == NOREG) continue;
-            const sr = srcReg(mv[k].s);
-            if (sr == NOREG) continue;                  // loaded in step 3
-            if (sr == d) { mv[k].d = NOREG; continue; }
+            const s = mv[k].s;
+            const sl = srcLoc(s);
+            if (sl == NOREG) continue;                  // made in step 3
+            if (sl == d) { mv[k].d = NOREG; continue; }
             any = true;
-            bool blocked = false;
-            foreach (j; 0 .. n) if (j != k && mv[j].d != NOREG && srcReg(mv[j].s) == d) { blocked = true; break; }
-            if (blocked) continue;
-            if (d >= V0) { if (sr >= V0) fmovRR(d, sr); else fFromGp(d, sr, Ty.f64); }
-            else if (sr >= V0) gpFromF(d, sr);
-            else movRR(d, sr);
+            if (isRead(k)) continue;
+            const ubyte fty = (s & 0x8000_0000) || !isFloatVal(s) ? Ty.f64 : ins[s].ty;
+            if (d >= 0x100)
+            {
+                if (sl < 0x100) stReg(sl, d - 0x100, fty);
+                else
+                {   // slot to slot through the scratch register that holds nothing
+                    bool busy = false;
+                    foreach (j; 0 .. n) if (mv[j].d != NOREG && mv[j].s == (0x8000_0000 | TA)) { busy = true; break; }
+                    const t = busy ? V31 : TA;
+                    ldReg(t, sl - 0x100, Ty.f64); stReg(t, d - 0x100, Ty.f64);
+                }
+            }
+            else if (sl >= 0x100) ldReg(d, sl - 0x100, fty);
+            else if (d >= V0) { if (sl >= V0) fmovRR(d, sl); else fFromGp(d, sl, Ty.f64); }
+            else if (sl >= V0) gpFromF(d, sl);
+            else movRR(d, sl);
             mv[k].d = NOREG; progress = true;
         }
         if (!any) break;
         if (!progress)
-        {   // a cycle: free one register through the scratch register
+        {   // a cycle: free one location through a scratch register
             foreach (k; 0 .. n)
             {
-                if (mv[k].d == NOREG || srcReg(mv[k].s) == NOREG) continue;
-                const sr = srcReg(mv[k].s);
-                const tmp = sr >= V0 ? V31 : TA;
-                if (sr >= V0) fmovRR(tmp, sr); else movRR(tmp, sr);
-                foreach (j; 0 .. n) if (mv[j].d != NOREG && srcReg(mv[j].s) == sr) mv[j].s = 0x8000_0000 | tmp;
+                if (mv[k].d == NOREG) continue;
+                const sl = srcLoc(mv[k].s);
+                if (sl == NOREG) continue;
+                const tmp = sl < 0x100 && sl >= V0 ? V31 : TA;
+                if (sl >= 0x100) ldReg(tmp, sl - 0x100, Ty.f64);
+                else if (sl >= V0) fmovRR(tmp, sl);
+                else movRR(tmp, sl);
+                foreach (j; 0 .. n) if (mv[j].d != NOREG && srcLoc(mv[j].s) == sl) mv[j].s = 0x8000_0000 | tmp;
                 break;
             }
         }
     }
-    // 3. constants, addresses and frame slots into registers
+    // 3. the remaining constants and addresses
     foreach (k; 0 .. n)
-    {
-        const d = mv[k].d;
-        if (d == NOREG) continue;
-        const s = mv[k].s;
-        const sflt = !(s & 0x8000_0000) && isFloatVal(s);
-        if (d >= V0)
-        {
-            if (sflt) { const r = fp(s, d); fmovRR(d, r); }
-            else fFromGp(d, gp(s, TA), Ty.f64);
-        }
-        else if (sflt) gpFromF(d, fp(s, V31));
-        else { const r = gp(s, d); movRR(d, r); }
-    }
+        if (mv[k].d != NOREG) made(k);
     moves.n = first;
 }
 
@@ -1312,13 +1342,20 @@ void keepConstants()
     if (threshold < 0) { auto e = getenv("DMD_KERN_KREG"); threshold = e ? atoi(e) : 2; }
     if (threshold == 0) return;
     __gshared Vec!uint ncd;
-    ncd.setLen(ins.n);
+    __gshared Vec!ubyte inLoopOnly;     // kept only if its uses are in a loop: it is made before the loop
+    ncd.setLen(ins.n); inLoopOnly.setLen(ins.n);
     bool any = false;
     foreach (v; 0 .. ins.n)
     {
         ncd[v] = none;
+        inLoopOnly[v] = 0;
         auto i = &ins[v];
-        if (!(i.fl & Flive) || uses[v] < 2) continue;
+        if (!(i.fl & Flive) || !uses[v]) continue;
+        if (uses[v] < 2)
+        {
+            if (i.op == Op.globaddr || (i.op == Op.konst && constVal(v) > 0xFFFF)) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
+            continue;
+        }
         if (i.op == Op.globaddr) { ncd[v] = none - 1; any = true; }
         else if (i.op == Op.konst)
         {
@@ -1328,6 +1365,7 @@ void keepConstants()
             code.n = n0;
             if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = constVal(v) ? cost + 1 : 0;
             if (cost >= 2 && (uses[v] - 1) * cost >= threshold) { ncd[v] = none - 1; any = true; }
+            else if (cost >= 2) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
         }
     }
     if (!any) return;
@@ -1381,8 +1419,12 @@ void keepConstants()
     hoistNext.setLen(ins.n);
     foreach (v; 0 .. ins.n)
     {
-        const target = ncd[v];
+        uint target = ncd[v];
         if (target >= none - 1) continue;
+        // out of the loops it is used in
+        bool lifted = false;
+        for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
+        if (inLoopOnly[v] && !lifted) continue;
         auto i = &ins[v];
         i.op = i.op == Op.konst ? Op.kreg : Op.greg;
         i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
@@ -1395,6 +1437,7 @@ public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
     fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved; fuseLoads = false;
+    fuseIndexOffs = false;
     fuseTests = true;
     code.n = 0;
     keepConstants();

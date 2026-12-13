@@ -16,6 +16,7 @@ import dmd.backend.global;
 import dmd.backend.symbol;
 import dmd.backend.x86.cgcod : cgstate;
 
+import core.stdc.string : memset;
 import dmd.backend.kern.ssa;
 import dmd.backend.kern.lower;
 
@@ -33,6 +34,12 @@ __gshared
     Vec!uint iend;           // per instruction: last position where its value is needed
     Vec!ubyte hint;
     Vec!uint want, takenUntil;
+    // the phis that other values want the register of (the first 64 of them): where they are live
+    Vec!ubyte candIdx;       // per instruction: its number among them, or 0xFF
+    uint ncand;
+    Vec!ulong candGen, candOut, candDef, candIn;    // per block: used before defined, used at its end or after it, defined, live at its start
+    uint[64] candUseHead;    // per candidate: its uses, by position
+    Vec!uint candUseNext, candUsePos;
     Vec!uint rend;           // per phi: last real use, before the extension over its loop
     Vec!ubyte regOf;         // per instruction: register (floating point registers as fpBase + n), or NOREG
     Vec!int slotOf;          // per instruction: spill slot, else -1
@@ -47,6 +54,7 @@ __gshared
     uint gpCallerSaved, gpCalleeSaved, fpCallerSaved, fpCalleeSaved;
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
+    bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
 
 struct LineRec { uint at, line; }
@@ -133,7 +141,7 @@ void layout()
         auto i = &ins[v];
         if (!(i.fl & Flive) || i.op == Op.copy || isVirtual(i.op)) return;
         // an add that is only used as an address becomes an addressing mode
-        if (i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op))
+        if (i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op) && (fuseIndexOffs || !(i.fl & Foffs)))
         {
             i.fl |= Ffused;
             return;
@@ -142,7 +150,18 @@ void layout()
         pos[v] = order.n; iend[v] = order.n; rend[v] = order.n; regOf[v] = NOREG; slotOf[v] = -1;
         order.push(v);
     }
-    bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op); }
+    bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op) && (fuseIndexOffs || !(i.fl & Foffs)); }
+    // the sum of a base and an index that is used with an offset is made once, in a register
+    if (!fuseIndexOffs)
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                auto i = &ins[v];
+                if ((i.fl & Flive) && (i.op == Op.load || i.op == Op.store) && i.c != 0 && uses[i.a] > 1) ins[i.a].fl |= Foffs;
+            }
+        }
     // a shift that only scales the index of fused addresses becomes part of the addressing mode
     foreach (ri; 0 .. rpoList.n)
     {
@@ -253,6 +272,13 @@ void useAt(uint v, uint p, uint useBlk)
         if (hasB(i.op)) useAt(i.b, p, useBlk);
         return;
     }
+    if (ncand && candIdx[v] != 0xFF)
+    {
+        const c = candIdx[v];
+        candUsePos.push(p); candUseNext.push(candUseHead[c]); candUseHead[c] = candUsePos.n - 1;
+        if (p == bEnd[useBlk]) candOut[useBlk] |= 1UL << c;
+        else if (blockOf[v] != useBlk) candGen[useBlk] |= 1UL << c;
+    }
     // a value defined outside a loop and used inside it is needed until the loop ends
     uint e = p;
     const db = B[blockOf[v]].rpo;
@@ -273,8 +299,83 @@ void useAt(uint v, uint p, uint useBlk)
     }
 }
 
+/// want[v]: the phi that v (eventually, through two-address destinations) flows into
+private void computeWant()
+{
+    want.setLen(ins.n); takenUntil.setLen(ins.n);
+    foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
+    foreach (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none || ins[v].op != Op.phi || (isFloat(ins[v].ty) && noFloatWant)) continue;
+        foreach (k; 0 .. ins[v].b) { const o = phiops[ins[v].a + k]; if (!isVirtual(ins[o].op) && (ins[o].fl & Flive) && want[o] == none && o != v) want[o] = v; }
+    }
+    foreach_reverse (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none || want[v] == none) continue;
+        auto i = &ins[v];
+        const fop = i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp;
+        if (((i.op < Op.add || i.op > Op.zext) && !fop) || (i.fl & Ffused)) continue;
+        const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor || i.op == Op.fadd || i.op == Op.fmul;
+        if (!isVirtual(ins[i.a].op) && want[i.a] == none && ins[i.a].op != Op.phi) want[i.a] = want[v];
+        else if (commut && !isVirtual(ins[i.b].op) && want[i.b] == none && ins[i.b].op != Op.phi) want[i.b] = want[v];
+    }
+    // the phis that are wanted
+    candIdx.setLen(ins.n);
+    memset(candIdx.p, 0xFF, ins.n);
+    ncand = 0;
+    foreach (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none || want[v] == none) continue;
+        const ph = want[v];
+        if (candIdx[ph] != 0xFF || ins[ph].op != Op.phi) continue;
+        if (ncand == 64) break;
+        candIdx[ph] = cast(ubyte)ncand++;
+    }
+    if (!ncand) return;
+    candGen.setLen(B.n); candOut.setLen(B.n); candDef.setLen(B.n); candIn.setLen(B.n);
+    foreach (b; 0 .. B.n) { candGen[b] = 0; candOut[b] = 0; candDef[b] = 0; candIn[b] = 0; }
+    foreach (c; 0 .. ncand) candUseHead[c] = none;
+    candUseNext.n = 0; candUsePos.n = 0;
+    foreach (v; 0 .. ins.n)
+        if (candIdx[v] != 0xFF) candDef[blockOf[v]] |= 1UL << candIdx[v];
+}
+
+/// Where the wanted phis are live at the start of each block, from their uses noted by useAt
+private void candLiveness()
+{
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        foreach_reverse (ri; 0 .. rpoList.n)
+        {
+            const b = rpoList[ri];
+            auto blk = &B[b];
+            ulong o = candOut[b];
+            foreach (k; 0 .. nsuccs(*blk)) o |= candIn[succ(*blk, k)];
+            const n = candGen[b] | (o & ~candDef[b]);
+            if (o != candOut[b] || n != candIn[b]) { candOut[b] = o; candIn[b] = n; changed = true; }
+        }
+    }
+}
+
+/// Is the wanted phi ph (see candIdx) needed nowhere that is reached from position p of block b?
+private bool deadAfter(uint ph, uint p, uint b)
+{
+    const c = candIdx[ph];
+    if ((candOut[b] >> c) & 1) return false;
+    for (uint u = candUseHead[c]; u != none; u = candUseNext[u])
+        if (candUsePos[u] > p && candUsePos[u] <= bEnd[b]) return false;
+    return true;
+}
+
 void liveness()
 {
+    computeWant();
+    scope (exit) if (ncand) candLiveness();
     callsBefore.setLen(order.n + 1);
     uint ncalls = 0;
     foreach (ri; 0 .. rpoList.n)
@@ -345,6 +446,9 @@ bool phiTakeoverOk(uint v, uint ph, uint p)
 }
 
 
+__gshared bool noPathLive;      // DMD_KERN_NOPATHLIVE: a phi's register is only taken over behind its last use in the layout
+__gshared bool noFloatWant;     // DMD_KERN_NOFLOATWANT: floating point values do not take over the registers of phis
+
 /// Linear scan over the layout order. A value that cannot get a register lives in a frame slot for its whole life.
 void regalloc()
 {
@@ -352,9 +456,6 @@ void regalloc()
     uint gpFree = gpCallerSaved | gpCalleeSaved, fpFree = fpCallerSaved | fpCalleeSaved;
     usedCallee = 0; usedCalleeF = 0; nSpill = 0;
     int newSlot() { return cast(int)(nSpill++); }
-    // want[v]: the phi that v (eventually, through two-address destinations) flows into
-    want.setLen(ins.n); takenUntil.setLen(ins.n);
-    foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
     // hint[v]: the register the only use of v needs it in (an argument of a call, the function's result)
     hint.setLen(ins.n);
     foreach (v; 0 .. ins.n) hint[v] = NOREG;
@@ -394,21 +495,13 @@ void regalloc()
         }
         return false;
     }
-    foreach (p; 0 .. order.n)
+    // may v, needed for longer than the phi ph, have its register all the same? (the register is kept for as long)
+    bool outlives(uint v, uint ph)
     {
-        const v = order[p];
-        if (v == none || ins[v].op != Op.phi || isFloat(ins[v].ty)) continue;
-        foreach (k; 0 .. ins[v].b) { const o = phiops[ins[v].a + k]; if (!isVirtual(ins[o].op) && (ins[o].fl & Flive) && want[o] == none && o != v) want[o] = v; }
-    }
-    foreach_reverse (p; 0 .. order.n)
-    {
-        const v = order[p];
-        if (v == none || want[v] == none) continue;
-        auto i = &ins[v];
-        if (i.op < Op.add || i.op > Op.zext || (i.fl & Ffused)) continue;
-        const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
-        if (!isVirtual(ins[i.a].op) && want[i.a] == none && ins[i.a].op != Op.phi) want[i.a] = want[v];
-        else if (commut && !isVirtual(ins[i.b].op) && want[i.b] == none && ins[i.b].op != Op.phi) want[i.b] = want[v];
+        if (noPathLive) return false;
+        const r = regOf[ph];
+        const saved = r >= fpBase ? (fpCalleeSaved >> (r - fpBase)) & 1 : (gpCalleeSaved >> r) & 1;
+        return saved || callsBefore[iend[v]] == callsBefore[iend[ph]];
     }
     foreach (p; 0 .. order.n)
     {
@@ -438,6 +531,26 @@ void regalloc()
             }
         }
         const crossing = iend[v] > p + 1 && callsBefore[iend[v]] - callsBefore[p + 1] > 0;
+        // a value on its way into a loop phi takes over the phi's register once the phi itself is dead:
+        // the phi keeps the register reserved up to its back edges
+        if (want[v] != none && !(i.fl & Ffused))
+        {
+            uint ph = want[v];
+            // on the way into a merge phi that is itself on the way into a loop phi
+            for (uint steps = 0; steps < 4 && pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi; steps++) ph = want[ph];
+            // (the phi is not needed any more: at later positions, or where known, on the ways on from here)
+            const dead = ncand && candIdx[ph] != 0xFF && !noPathLive ? deadAfter(ph, p, blockOf[v]) : rend[ph] <= p;
+            if (pos[ph] < p && regOf[ph] != NOREG && (regOf[ph] >= fpBase) == flt && dead && takenUntil[ph] <= p && iend[ph] > p && (iend[v] <= iend[ph] || outlives(v, ph))
+                && (i.op != Op.phi || phiTakeoverOk(v, ph, p))
+                // a value computed in the header itself would overwrite what a use after the loop reads
+                && (blockOf[v] != blockOf[ph] || loopEnd[blockOf[ph]] == none || iend[ph] <= bEnd[rpoList[loopEnd[blockOf[ph]]]]))
+            {
+                if (iend[v] > iend[ph]) iend[ph] = iend[v];     // the register stays reserved
+                regOf[v] = regOf[ph]; ins[ph].fl |= Fnospill; takenUntil[ph] = iend[v];
+                if (i.op == Op.phi) rend[v] = iend[v];
+                continue;
+            }
+        }
         if (flt)
         {
             const fcand = crossing ? fpFree & fpCalleeSaved : fpFree;
@@ -470,23 +583,6 @@ void regalloc()
             usedCalleeF |= (1u << (r - fpBase)) & fpCalleeSaved;
             regOf[v] = cast(ubyte)r; act[nact++] = v;
             continue;
-        }
-        // a value on its way into a loop phi takes over the phi's register once the phi itself is dead:
-        // the phi keeps the register reserved up to its back edges
-        if (want[v] != none && !(i.fl & Ffused))
-        {
-            uint ph = want[v];
-            // on the way into a merge phi that is itself on the way into a loop phi
-            if (pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi) ph = want[ph];
-            if (pos[ph] < p && regOf[ph] < fpBase && rend[ph] <= p && takenUntil[ph] <= p && iend[v] <= iend[ph] && iend[ph] > p
-                && (i.op != Op.phi || phiTakeoverOk(v, ph, p))
-                // a value computed in the header itself would overwrite what a use after the loop reads
-                && (blockOf[v] != blockOf[ph] || loopEnd[blockOf[ph]] == none || iend[ph] <= bEnd[rpoList[loopEnd[blockOf[ph]]]]))
-            {
-                regOf[v] = regOf[ph]; ins[ph].fl |= Fnospill; takenUntil[ph] = iend[v];
-                if (i.op == Op.phi) rend[v] = iend[v];
-                continue;
-            }
         }
         uint cand = crossing ? gpFree & gpCalleeSaved : gpFree;
         if (cand)

@@ -48,11 +48,14 @@ nothrow:
 /// What a local symbol or a temporary of the kernel is
 struct FrameObj
 {
-    ubyte state;        // 0 in memory, 1 SSA variable, 2 pair of SSA variables
+    ubyte state;        // 0 in memory, 1 SSA variable, 2 pair of SSA variables, 3 an aggregate with an SSA variable per field
     ubyte ty;           // state 1: type of the variable
     bool local;         // a stack variable of this function
     bool stackParam;    // passed on the stack: lives in the caller's frame
     bool agg;           // a struct or static array
+    bool noFields;      // cannot be held as fields (state 3)
+    ubyte nf;           // state 3: number of fields, each an SSA variable
+    uint fld;           // state 3: the first of them in `fields`
     uint var;           // first SSA variable
     uint size;
     uint alignment;
@@ -61,9 +64,22 @@ struct FrameObj
 
 enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoing argument area
 
-__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops;
+/// A field of an aggregate that is held as SSA variables
+struct Fld { uint off; ubyte ty; }
+/// An access of a part of a local aggregate: a scalar of type ty, or (ty none) size bytes of it
+struct Acc { uint si, off, size; ubyte ty; }
+enum fieldsMaxSize = 64;
+enum fieldsMax = 16;
+
+__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops, kernNoSmallCopy, kernNoUnroll, kernNoFields, kernNoRotate;
 __gshared
 {
+    private Vec!Fld fields;     // the fields of the aggregates in state 3
+    private Vec!Acc accs;       // classifySymbols: how the local aggregates are accessed
+    private Vec!uint copyClass; // classifySymbols: union-find of the local aggregates copied to each other
+    private Vec!uint clsFld;    // per class: its fields in `fields`
+    private Vec!ubyte clsN;     // per class: their number, 0: not held as fields
+    private Vec!ubyte clsWant;
     Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
     uint frameAnchor;           // frame object the value of OPframeptr is the address of, or none
     uint nsym;                  // number of symbols in globsym
@@ -228,6 +244,23 @@ private void access(Symbol* s, targ_size_t off, TI ti, bool write)
     const si = localIndex(s);
     if (si == none) return;
     auto fo = &frameObjs[si];
+    // what holding an aggregate as fields takes
+    bool asFields = false;
+    if (fo.agg && !fo.noFields && off < fo.size && ti.size <= fo.size - off)
+    {
+        const o = cast(uint)off;
+        if (ti.kind == K.int_ || ti.kind == K.flt) { accs.push(Acc(si, o, ti.size, ti.ty)); asFields = true; }
+        else if (ti.kind == K.pair) { accs.push(Acc(si, o, 8, Ty.i64)); accs.push(Acc(si, o + 8, 8, Ty.i64)); asFields = true; }
+        else if (ti.kind == K.agg)
+        {
+            if (ti.size && !(o == 0 && ti.size == fo.size)) accs.push(Acc(si, o, ti.size, Ty.none));
+            asFields = true;
+        }
+    }
+    if (fo.agg && !asFields) fo.noFields = true;
+    if (fo.state == 3) { if (!asFields) fo.state = 0; return; }
+    const before = fo.state;
+    scope (exit) if (before && !fo.state && asFields) fo.state = 3;
     if (fo.state == 1)
     {
         // an integer part of an integer or of a small aggregate is read and written by shifts and masks
@@ -270,12 +303,137 @@ private bool opSupported(uint op)
     }
 }
 
+/// The local aggregate that the lvalue t is, from its start; else none
+private uint wholeLocal(elem* t)
+{
+    if (t.Eoper == OPind && t.E1.Eoper == OPrelconst) t = t.E1;
+    else if (t.Eoper != OPvar) return none;
+    if (t.Voffset) return none;
+    const si = localIndex(t.Vsym);
+    return si != none && frameObjs[si].agg ? si : none;
+}
+
+private uint classOf(uint i)
+{
+    while (copyClass[i] != i) { copyClass[i] = copyClass[copyClass[i]]; i = copyClass[i]; }
+    return i;
+}
+
+/// Local aggregates that are copied to each other get the same fields, so that the copy is one of variables
+private void noteCopy(elem* e)
+{
+    const a = wholeLocal(e.E1);
+    if (a == none) return;
+    elem* t = e.E2;
+    for (;;)
+    {
+        if (t.Eoper == OPcomma) t = t.E2;
+        else if (t.Eoper == OPstreq || t.Eoper == OPeq) t = t.E1;
+        else break;
+    }
+    const b = wholeLocal(t);
+    if (b == none || frameObjs[a].size != frameObjs[b].size) return;
+    const ca = classOf(a), cb = classOf(b);
+    if (ca != cb) copyClass[ca] = cb;
+}
+
+private extern (C) int accCmp(scope const void* pa, scope const void* pb)
+{
+    auto a = cast(const(Acc)*)pa, b = cast(const(Acc)*)pb;
+    if (a.si != b.si) return a.si < b.si ? -1 : 1;
+    if (a.off != b.off) return a.off < b.off ? -1 : 1;
+    return cast(int)a.ty - cast(int)b.ty;
+}
+
+/// The fields of class r from its accesses accs[i .. j]: the scalars accessed, and integers for the rest
+private void partition(uint r, uint i, uint j)
+{
+    const size = frameObjs[r].size;
+    Fld[fieldsMax] f;
+    uint nf = 0;
+    foreach (k; i .. j)
+    {
+        const a = accs[k];
+        if (a.ty == Ty.none) continue;
+        if (nf && f[nf - 1].off == a.off) { if (f[nf - 1].ty != a.ty) return; continue; }
+        if (nf && f[nf - 1].off + tyBytes(f[nf - 1].ty) > a.off) return;
+        if (nf == fieldsMax) return;
+        f[nf++] = Fld(a.off, a.ty);
+    }
+    if (!nf) return;        // only ever copied: memory does that best
+    // a part that is copied is made of whole fields
+    foreach (k; i .. j)
+    {
+        const a = accs[k];
+        if (a.ty != Ty.none) continue;
+        foreach (q; 0 .. nf)
+        {
+            const fo = f[q].off, fe = fo + tyBytes(f[q].ty);
+            if (fo < a.off + a.size && fe > a.off && !(fo >= a.off && fe <= a.off + a.size)) return;
+        }
+    }
+    Fld[fieldsMax] g;
+    uint ng = 0, pos = 0, q = 0;
+    while (pos < size)
+    {
+        if (ng == fieldsMax) return;
+        if (q < nf && f[q].off == pos) { g[ng++] = f[q]; pos += tyBytes(f[q].ty); q++; continue; }
+        uint next = q < nf ? f[q].off : size;
+        foreach (k; i .. j)
+        {
+            const a = accs[k];
+            if (a.ty != Ty.none) continue;
+            if (a.off > pos && a.off < next) next = a.off;
+            if (a.off + a.size > pos && a.off + a.size < next) next = a.off + a.size;
+        }
+        uint chunk = 8;
+        while (chunk > next - pos) chunk >>= 1;
+        g[ng++] = Fld(pos, ityOfSize(chunk));
+        pos += chunk;
+    }
+    clsFld[r] = fields.n;
+    foreach (k; 0 .. ng) fields.push(g[k]);
+    clsN[r] = cast(ubyte)ng;
+}
+
+/// Decide which local aggregates are held as fields (state 3), and what their fields are
+private void buildFields()
+{
+    clsWant.setLen(nsym); clsFld.setLen(nsym); clsN.setLen(nsym);
+    bool any = false;
+    foreach (i; 0 .. nsym) { clsWant[i] = 0; clsN[i] = 0; }
+    foreach (i; 0 .. nsym)
+        if (frameObjs[i].state == 3) { clsWant[classOf(i)] = 1; any = true; }
+    if (!any) return;
+    foreach (k; 0 .. accs.n) accs[k].si = classOf(accs[k].si);
+    import core.stdc.stdlib : qsort;
+    qsort(accs.p, accs.n, Acc.sizeof, &accCmp);
+    for (uint i = 0; i < accs.n; )
+    {
+        uint j = i + 1;
+        while (j < accs.n && accs[j].si == accs[i].si) j++;
+        if (clsWant[accs[i].si]) partition(accs[i].si, i, j);
+        i = j;
+    }
+    foreach (i; 0 .. nsym)
+    {
+        auto fo = &frameObjs[i];
+        const r = classOf(i);
+        if (clsWant[r] && clsN[r] && fo.agg && !fo.noFields && fo.state != 0 && fo.size == frameObjs[r].size)
+        {
+            fo.state = 3; fo.fld = clsFld[r]; fo.nf = clsN[r];
+        }
+        else if (fo.state == 3) fo.state = 0;
+    }
+}
+
 private void scan(elem* e, bool write = false)
 {
     for (;;)
     {
         const op = e.Eoper;
         if (!opSupported(op)) { bail(oper_str(op)); return; }
+        if (op == OPstreq || op == OPeq) noteCopy(e);
         if (OTbinary(op))
         {
             scan(e.E1, OTassign(op) != 0);
@@ -318,6 +476,9 @@ private uint classifySymbols(block* startblock)
 {
     nsym = cast(uint)globsym.length;
     frameObjs.setLen(nsym);
+    accs.n = 0; fields.n = 0;
+    copyClass.setLen(nsym);
+    foreach (i; 0 .. nsym) copyClass[i] = i;
     foreach (i; 0 .. nsym)
     {
         Symbol* s = globsym[i];
@@ -347,6 +508,9 @@ private uint classifySymbols(block* startblock)
                 fo.agg = true;
                 if (fo.size == 16 && fo.alignment <= 8) fo.state = 2;
                 else if (fo.size == 1 || fo.size == 2 || fo.size == 4 || fo.size == 8) { fo.state = 1; fo.ty = ityOfSize(fo.size); }
+                else if (fo.size && fo.size <= fieldsMaxSize) fo.state = 3;
+                // (a parameter stays as it arrives)
+                if (kernNoFields || cls == SC.fastpar || cls == SC.parameter) { fo.noFields = true; if (fo.state == 3) fo.state = 0; }
             }
             if (cls == SC.fastpar)
             {
@@ -377,12 +541,14 @@ private uint classifySymbols(block* startblock)
         if (b.Belem) scan(b.Belem);
         if (bailed) return 0;
     }
+    buildFields();
     uint nv = 0;
     varTy.n = 0;
     foreach (i; 0 .. nsym)
     {
         auto fo = &frameObjs[i];
-        if (fo.state == 1) { fo.var = nv++; varTy.push(fo.ty); }
+        if (fo.state == 3) { fo.var = nv; nv += fo.nf; foreach (k; 0 .. fo.nf) varTy.push(fields[fo.fld + k].ty); }
+        else if (fo.state == 1) { fo.var = nv++; varTy.push(fo.ty); }
         else if (fo.state == 2) { fo.var = nv; nv += 2; varTy.push(Ty.i64); varTy.push(Ty.i64); }
     }
     return nv;
@@ -589,8 +755,151 @@ private bool lvalueVar(elem* e, out uint var)
     if (!t) return false;
     const si = localIndex(t.Vsym);
     if (si == none || !frameObjs[si].state) return false;
+    if (frameObjs[si].state == 3)
+    {   // a scalar field (a part made of several is not one variable)
+        const ti = tinfo(e);
+        if (ti.kind != K.int_ && ti.kind != K.flt && ti.kind != K.pair) return false;
+        var = fieldVar(si, cast(uint)t.Voffset, ti.kind == K.pair ? Ty.i64 : ti.ty);
+        if (var == none) { bail("field"); var = frameObjs[si].var; }
+        return true;
+    }
     var = frameObjs[si].var + (frameObjs[si].state == 2 && t.Voffset == 8);
     return true;
+}
+
+/// Is the lvalue tree e (a part of) a local aggregate held as fields? Gives the aggregate and the offset in it.
+private bool fieldsLvalue(elem* e, out uint si, out uint off)
+{
+    elem* t = e.Eoper == OPvar ? e : (e.Eoper == OPind && e.E1.Eoper == OPrelconst) ? e.E1 : null;
+    if (!t) return false;
+    si = localIndex(t.Vsym);
+    if (si == none || frameObjs[si].state != 3) return false;
+    off = cast(uint)t.Voffset;
+    return true;
+}
+
+/// The variable of the field of type ty at offset off of the aggregate si, or none
+private uint fieldVar(uint si, uint off, ubyte ty)
+{
+    auto fo = &frameObjs[si];
+    foreach (k; 0 .. fo.nf)
+        if (fields[fo.fld + k].off == off) return fields[fo.fld + k].ty == ty ? fo.var + k : none;
+    return none;
+}
+
+/// The fields of the aggregate si in the `size` bytes from off: the first and their number
+private void fieldRange(uint si, uint off, uint size, out uint first, out uint n)
+{
+    auto fo = &frameObjs[si];
+    foreach (k; 0 .. fo.nf)
+    {
+        const o = fields[fo.fld + k].off;
+        if (o < off) continue;
+        if (o >= off + size) break;
+        if (!n) first = k;
+        n++;
+    }
+}
+
+/// Store the `size` bytes from off of the aggregate si, held as fields, at a
+private void fieldsStore(uint si, uint off, uint size, Addr a)
+{
+    uint first, n;
+    fieldRange(si, off, size, first, n);
+    const fo = frameObjs[si];
+    foreach (k; first .. first + n)
+    {
+        const f = fields[fo.fld + k];
+        store(f.ty, Addr(a.base, a.off + cast(int)(f.off - off)), readVar(fo.var + k, cur));
+    }
+}
+
+/// The `size` bytes from off of the aggregate si, held as fields, as an aggregate in memory
+private V fieldsToMemory(uint si, uint off, uint size)
+{
+    const fa = frameAddr(newTemp(size), 0);
+    fieldsStore(si, off, size, Addr(fa, 0));
+    V r; r.lo = fa; r.addr = true;
+    return r;
+}
+
+/// Do the `size` bytes from offa of the aggregate a and from offb of b, both held as fields, have the same fields?
+private bool fieldsMatch(uint a, uint offa, uint b, uint offb, uint size)
+{
+    uint fa, na, fb, nb;
+    fieldRange(a, offa, size, fa, na);
+    fieldRange(b, offb, size, fb, nb);
+    if (na != nb) return false;
+    foreach (k; 0 .. na)
+    {
+        const x = fields[frameObjs[a].fld + fa + k], y = fields[frameObjs[b].fld + fb + k];
+        if (x.off - offa != y.off - offb || x.ty != y.ty) return false;
+    }
+    return true;
+}
+
+/// Assign the aggregate that the tree rhs gives to the `size` bytes from off of the aggregate si, held as fields
+private V fieldsAssign(uint si, uint off, uint size, elem* rhs, bool unused)
+{
+    V r;
+    while (rhs.Eoper == OPcomma)
+    {
+        lower(rhs.E1, true);
+        if (bailed) return r;
+        rhs = rhs.E2;
+    }
+    uint sj, off2;
+    if (fieldsLvalue(rhs, sj, off2) && fieldsMatch(si, off, sj, off2, size))
+    {
+        uint first, n, first2, n2;
+        fieldRange(si, off, size, first, n);
+        fieldRange(sj, off2, size, first2, n2);
+        uint[fieldsMax] tmp;
+        foreach (k; 0 .. n) tmp[k] = readVar(frameObjs[sj].var + first2 + k, cur);
+        foreach (k; 0 .. n) writeVar(frameObjs[si].var + first + k, cur, tmp[k]);
+    }
+    else
+    {
+        V src = lower(rhs);
+        if (bailed) return r;
+        if (src.addr || src.lo != none)
+        {
+            if (!src.addr) { src.lo = aggToMemory(src); src.hi = none; src.addr = true; }
+            const a = splitAddr(src.lo);
+            uint first, n;
+            fieldRange(si, off, size, first, n);
+            const fo = frameObjs[si];
+            foreach (k; first .. first + n)
+            {
+                const f = fields[fo.fld + k];
+                writeVar(fo.var + k, cur, load(f.ty, Addr(a.base, a.off + cast(int)(f.off - off))));
+            }
+            return src;
+        }
+    }
+    return unused ? r : fieldsToMemory(si, off, size);
+}
+
+/// Assign a part of an aggregate held as fields, which the tree rhs is, to the lvalue lhs in memory
+private V fieldsToLvalue(elem* lhs, elem* rhs, uint size)
+{
+    V r;
+    uint sj, off2;
+    fieldsLvalue(rhs, sj, off2);
+    uint first, n;
+    fieldRange(sj, off2, size, first, n);
+    uint[fieldsMax] tmp;
+    foreach (k; 0 .. n) tmp[k] = readVar(frameObjs[sj].var + first + k, cur);
+    const dst = lvalueAddr(lhs);
+    if (bailed) return r;
+    const fo = frameObjs[sj];
+    foreach (k; 0 .. n)
+    {
+        const f = fields[fo.fld + first + k];
+        store(f.ty, Addr(dst.base, dst.off + cast(int)(f.off - off2)), tmp[k]);
+    }
+    r.lo = joinAddr(dst); r.addr = true;
+    return r;
 }
 
 /// Is the lvalue e, an SSA variable, a part of a variable held in one register? Gives the bit offset and the variable's type.
@@ -607,6 +916,10 @@ private bool fieldOf(elem* e, TI ti, out uint sh, out ubyte vty)
 /// Address of an lvalue tree
 private Addr lvalueAddr(elem* e)
 {
+    {
+        uint fsi, foff;
+        if (fieldsLvalue(e, fsi, foff)) { bail("address of a variable"); return Addr(konst(Ty.i64, 0), 0); }
+    }
     if (e.Eoper == OPvar)
     {
         uint var;
@@ -626,6 +939,10 @@ private V readLvalue(elem* e, out Addr addr, out bool isVar)
     const ti = tinfo(e);
     V r;
     uint var;
+    {
+        uint fsi, foff;
+        if (ti.kind == K.agg && fieldsLvalue(e, fsi, foff)) return fieldsToMemory(fsi, foff, ti.size);
+    }
     if (lvalueVar(e, var))
     {
         isVar = true;
@@ -811,7 +1128,7 @@ private void lowerBranch(elem* e, uint t, uint f)
         case OPoror: { const mid = newBlock(); lowerBranch(e.E1, t, mid); sealBlock(mid); startBlock(mid); lowerBranch(e.E2, t, f); return; }
         case OPnot: lowerBranch(e.E1, f, t); return;
         case OPbool: lowerBranch(e.E1, t, f); return;
-        case OPcomma: lower(e.E1); lowerBranch(e.E2, t, f); return;
+        case OPcomma: lower(e.E1, true); lowerBranch(e.E2, t, f); return;
         default: break;
     }
     uint c;
@@ -830,6 +1147,85 @@ private void lowerBranch(elem* e, uint t, uint f)
         B[cur].term = Term.br; B[cur].cond = c; B[cur].s0 = t; B[cur].s1 = f;
         addEdge(cur, t); addEdge(cur, f);
     }
+}
+
+/// Ends the current block with a branch on c
+private void branchTo(uint c, uint t, uint f)
+{
+    endBlock();
+    B[cur].term = Term.br; B[cur].cond = c; B[cur].s0 = t; B[cur].s1 = f;
+    addEdge(cur, t); addEdge(cur, f);
+}
+
+/* A copy (MEMCPY: d = destination, x = source) or a fill (MEMSET8: x = the byte, extended)
+ * of n bytes, n not known: the short ones, which a call costs more than they take, are done
+ * here, 8 bytes at a time, then 4, then one at a time; the long ones by the library.
+ */
+private void smallOrCall(RTLSYM id, uint d, uint x, uint n)
+{
+    enum inlineMax = 64;
+    if (kernNoSmallCopy || cast(ulong)(B.n + 12) * nvar > (1 << 24))
+    {
+        libCall(id, d, x, n, Ty.none);
+        return;
+    }
+    const copy = id == RTLSYM.MEMCPY;
+    uint pat = x;
+    if (!copy)
+    {
+        pat = ext(Op.zext, Ty.i64, x, 8);
+        pat = binop(Op.mul, Ty.i64, pat, konst(Ty.i64, 0x0101_0101_0101_0101UL));
+    }
+    void unit(ubyte ty, uint i)
+    {
+        const da = binop(Op.add, Ty.i64, d, i);
+        if (copy)
+            store(ty, Addr(da, 0), load(ty, Addr(binop(Op.add, Ty.i64, x, i), 0)));
+        else
+            store(ty, Addr(da, 0), pat);     // the low bytes of the pattern
+    }
+    // while (n - i >= size) { unit; i += size; }: gives i after the loop
+    uint loop(ubyte ty, uint size, uint start)
+    {
+        const h = newBlock(), body_ = newBlock(), x2 = newBlock();
+        jumpTo(h);
+        startBlock(h);
+        // the predecessors of a block are listed newest first: the body, then where the loop is entered from
+        const first = phiops.n; phiops.push(start); phiops.push(start);
+        const i = emitRaw(Op.phi, Ty.i64, first, 2, 0);
+        phiNext.setLen(ins.n);
+        phiNext[i] = B[h].phiHead; B[h].phiHead = i;
+        branchTo(cmpop(Cond.uge, Ty.i64, binop(Op.sub, Ty.i64, n, i), konst(Ty.i64, size)), body_, x2);
+        sealBlock(body_); startBlock(body_);
+        unit(ty, i);
+        const i2 = binop(Op.add, Ty.i64, i, konst(Ty.i64, size));
+        jumpTo(h);
+        phiops[first] = i2;
+        sealBlock(h);
+        sealBlock(x2); startBlock(x2);
+        return i;
+    }
+    const big = newBlock(), small = newBlock(), done = newBlock();
+    branchTo(cmpop(Cond.ugt, Ty.i64, n, konst(Ty.i64, inlineMax)), big, small);
+    sealBlock(big); startBlock(big);
+    libCall(id, d, x, n, Ty.none);
+    jumpTo(done);
+    sealBlock(small); startBlock(small);
+    const i8 = loop(Ty.i64, 8, konst(Ty.i64, 0));
+    // one unit of 4 bytes
+    const four = newBlock(), rest = newBlock();
+    const from8 = cur;
+    branchTo(cmpop(Cond.uge, Ty.i64, binop(Op.sub, Ty.i64, n, i8), konst(Ty.i64, 4)), four, rest);
+    sealBlock(four); startBlock(four);
+    unit(Ty.i32, i8);
+    const i4 = binop(Op.add, Ty.i64, i8, konst(Ty.i64, 4));
+    jumpTo(rest);
+    sealBlock(rest); startBlock(rest);
+    // the edge from the loop exit was added first, the one from `four` after it
+    const im = manualPhi(Ty.i64, rest, i8, i4);
+    loop(Ty.i8, 1, im);
+    jumpTo(done);
+    sealBlock(done); startBlock(done);
 }
 
 private void jumpTo(uint to) { endBlock(); B[cur].term = Term.jmp; B[cur].s0 = to; addEdge(cur, to); }
@@ -1278,7 +1674,7 @@ private V lowerCall(elem* e)
         r.lo = frameAddr(newTemp(8), 0); r.addr = true;
     }
     invokeSplit();
-    clobberMemory();
+    if (!sck) clobberMemory();      // (the sine and the cosine write no memory: what was loaded before is still there)
     if (sf && (sf.Sflags & SFLexit) && !ehHandlers.n && !bailed)
     {   // the call does not return: what follows is not reached
         if (cast(ulong)B.n * nvar > (1 << 24)) { bail("too many variables"); return r; }
@@ -1358,7 +1754,7 @@ private V lowerMemOp(elem* e)
             for (; o < cnt; o++) store(Ty.i8, Addr(a.base, a.off + o), konst(Ty.i8, pat));
         }
         else
-            libCall(RTLSYM.MEMSET8, s, ext(Op.zext, Ty.i32, v, 8), ext(Op.zext, Ty.i64, n, tysize(p.E1.Ety) * 8), Ty.none);
+            smallOrCall(RTLSYM.MEMSET8, s, ext(Op.zext, Ty.i32, v, 8), ext(Op.zext, Ty.i64, n, tysize(p.E1.Ety) * 8));
         r.lo = s;
         return r;
     }
@@ -1370,7 +1766,7 @@ private V lowerMemOp(elem* e)
     if (e.Eoper == OPmemcpy)
     {
         if (isConst(n) && constVal(n) <= inlineCopyMax) aggCopy(s1, s2, cast(uint)constVal(n));
-        else libCall(RTLSYM.MEMCPY, s1, s2, ext(Op.zext, Ty.i64, n, tysize(p.E2.Ety) * 8), Ty.none);
+        else smallOrCall(RTLSYM.MEMCPY, s1, s2, ext(Op.zext, Ty.i64, n, tysize(p.E2.Ety) * 8));
         r.lo = s1;
     }
     else
@@ -1378,7 +1774,7 @@ private V lowerMemOp(elem* e)
     return r;
 }
 
-private V lower(elem* e)
+private V lower(elem* e, bool unused = false)
 {
     V r;
     if (bailed) return r;
@@ -1450,6 +1846,9 @@ private V lower(elem* e)
         if (ti.kind == K.void_ || ti.kind == K.bad) ti = tinfo(lhs);
         if (ti.kind == K.agg && (lhs.Eoper == OPvar || lhs.Eoper == OPind))
         {
+            uint fsi, foff;
+            if (fieldsLvalue(lhs, fsi, foff)) return fieldsAssign(fsi, foff, ti.size, e.E2, unused);
+            if (fieldsLvalue(e.E2, fsi, foff)) return fieldsToLvalue(lhs, e.E2, ti.size);
             V src = lower(e.E2);
             if (bailed) return r;
             uint avar;
@@ -1518,6 +1917,11 @@ private V lower(elem* e)
         if (ti.kind != K.agg && e.ET && tyaggregate(e.ET.Tty)) ti = TI(K.agg, Ty.i64, cast(uint)type_size(e.ET));
         if (ti.kind != K.agg) ti = tinfo(e.E1);
         if (ti.kind != K.agg) { bail("streq type"); return r; }
+        {
+            uint fsi, foff;
+            if (fieldsLvalue(e.E1, fsi, foff)) return fieldsAssign(fsi, foff, ti.size, e.E2, unused);
+            if (fieldsLvalue(e.E2, fsi, foff)) return fieldsToLvalue(e.E1, e.E2, ti.size);
+        }
         V src = lower(e.E2);
         if (bailed) return r;
         uint avar;
@@ -1675,7 +2079,7 @@ private V lower(elem* e)
         r.lo = binop(Op.and, t1.ty, binop(Op.shr, t1.ty, a, b), konst(t1.ty, 1));
         return r;
     }
-    case OPcomma: lower(e.E1); return lower(e.E2);
+    case OPcomma: lower(e.E1, true); return lower(e.E2, unused);
     case OPvoid: lower(e.E1); return r;
     case OPandand: case OPoror:
     {
@@ -1942,7 +2346,7 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 ehD = emitRaw(Op.ehreg, Ty.i32, 0, 0, a64 ? 15 : DX, Fpinned);
                 goto case BC.try_;
             case BC.try_:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 if (nsucc < 1) { bail("goto successors"); return; }
                 if (ehA != none && !e)
                 {   // the registers are read by the block behind an empty landing pad
@@ -1955,17 +2359,17 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 jumpTo(s0);
                 break;
             case BC.finally_:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 if (nsucc < 2) { bail("goto successors"); return; }
                 jumpTo(s1);
                 break;
             case BC.finRet:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 if (b.Bnext) jumpTo(inblk[b.Bnext.Bweight]);
                 else { endBlock(); B[cur].term = Term.exit; }
                 break;
             case BC.goto_:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 if (nsucc != 1 && !(hasTry && nsucc == 2)) { bail("goto successors"); return; }
                 jumpTo(s0);
                 break;
@@ -1974,7 +2378,7 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 lowerBranch(e, s0, s1);
                 break;
             case BC.ret:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 endBlock(); B[cur].term = Term.ret;
                 break;
             case BC.retexp:
@@ -2040,7 +2444,7 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 break;
             }
             case BC.exit:
-                if (e) lower(e);
+                if (e) lower(e, true);
                 endBlock(); B[cur].term = Term.exit;
                 break;
             case BC.switch_:
@@ -2128,6 +2532,23 @@ bool kernEnabled(bool optimizing)
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
             kernNoLoops = getenv("DMD_KERN_NOLOOPS") !is null;
+            kernNoUnroll = getenv("DMD_KERN_NOUNROLL") !is null;
+            kernNoFields = getenv("DMD_KERN_NOFIELDS") !is null;
+            kernNoRotate = getenv("DMD_KERN_NOROTATE") !is null;
+            kernNoStoreFwd = getenv("DMD_KERN_NOSTOREFWD") !is null;
+            kernNoIv = getenv("DMD_KERN_NOIV") !is null;
+            kernNoLoadHoist = getenv("DMD_KERN_NOLOADHOIST") !is null;
+            {
+                import dmd.backend.kern.alloc : noFloatWant;
+                import dmd.backend.kern.alloc : noPathLive;
+                noFloatWant = getenv("DMD_KERN_NOFLOATWANT") !is null;
+                noPathLive = getenv("DMD_KERN_NOPATHLIVE") !is null;
+            }
+            {
+                import dmd.backend.kern.unroll : unrollLog;
+                unrollLog = getenv("DMD_KERN_UNROLLLOG") !is null;
+            }
+            kernNoSmallCopy = getenv("DMD_KERN_NOSMALLCOPY") !is null;
             {
                 import dmd.backend.kern.inl : kernNoInline, inlLog;
                 kernNoInline = getenv("DMD_KERN_NOINLINE") !is null;
@@ -2197,7 +2618,23 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed)
     {
         cleanPhis();
+        if (!kernNoUnroll)
+        {
+            import dmd.backend.kern.unroll : unrollLoops;
+            uint rounds = 0;
+            while (rounds++ < 16 && unrollLoops()) { analyzeCfg(); cleanPhis(); }
+            if (kernDump && rounds > 1) ssaDump("unrolled");
+        }
+        if (!kernNoRotate)
+        {
+            import dmd.backend.kern.unroll : rotateLoops;
+            uint rounds = 0;
+            while (rounds++ < 24 && rotateLoops()) { analyzeCfg(); cleanPhis(); }
+            if (kernDump && rounds > 1) ssaDump("rotated");
+        }
+        reduceStrength();
         gvnLicm();
+        foreach (ri; 0 .. rpoList.n) resolveHoisted(B[rpoList[ri]]);     // operands that became copies
         if (!kernNoFold)
         {
             bool changed = foldBranches();

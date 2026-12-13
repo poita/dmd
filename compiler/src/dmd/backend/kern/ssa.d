@@ -76,7 +76,8 @@ bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 /// Is the value of instruction v a floating point one? (a comparison has the type of its operands)
 bool isFloatVal(uint v) { return isFloat(ins[v].ty) && ins[v].op != Op.fcmp; }
 
-enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16 }
+enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16,
+    Foffs = 32 }       // Foffs: an address that a load or store adds an offset to
 
 struct Ins { Op op; ubyte ty; ushort fl; uint a, b, c; }   // 16 bytes
 
@@ -188,7 +189,7 @@ void hashReset()
 /// Start a new function
 void ssaReset(uint nvars)
 {
-    lineOf.n = 0; linePos.n = 0; curLine = 0;
+    lineOf.n = 0; linePos.n = 0; curLine = 0; storeEpoch.n = 0;
     ins.n = 0; blockOf.n = 0; B.n = 0; edges.n = 0; phiops.n = 0; args.n = 0; calls.n = 0; swsucc.n = 0; swval.n = 0;
     nvar = nvars;
     hashReset();
@@ -435,6 +436,9 @@ uint cmpop(Cond c, ubyte ty, uint a, uint b)
         else if (c == Cond.uge) return konst(Ty.i32, 1);
         else if (c == Cond.ult) return konst(Ty.i32, 0);
     }
+    // (x ^ k) == 0 => x == k
+    if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq) && ins[a].op == Op.xor && ins[a].ty == ty && isConst(ins[a].b))
+        return cmpop(c, ty, ins[a].a, ins[a].b);
     // (cmp x) != 0 => cmp x ; (cmp x) == 0 => !cmp x
     if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq))
     {
@@ -782,10 +786,15 @@ uint load(ubyte ty, Addr a)
     hstamp[h] = hgen; htab[h] = v; hcount++;
     return v;
 }
+__gshared Vec!uint storeEpoch;      // per instruction, as far as set: the memory epoch of its block after the store
+__gshared bool kernNoStoreFwd;
+
 void store(ubyte ty, Addr a, uint val)
 {
-    emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
+    const s = emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
     B[cur].memEpoch++;
+    if (storeEpoch.n <= s) { const n0 = storeEpoch.n; storeEpoch.setLen(s + 1); foreach (k; n0 .. s) storeEpoch[k] = none; }
+    storeEpoch[s] = B[cur].memEpoch;
     // the stores before it that it cannot have overwritten still forward their values
     foreach (ref ls; lastStores)
         if (ls.blk == cur && mayAlias(ls.base, ls.off, tyBytes(ls.ty), a.base, a.off, tyBytes(ty))) ls.blk = none;
@@ -1051,10 +1060,17 @@ private bool storeClobbers(uint k, uint base, int off, uint size)
 private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory
 private __gshared bool kernNoLoadCse;
 
-/// Does the load v of block x read what the earlier load w of the same address read?
+/// Does the load v of block x read what the earlier load w of the same address read, or the earlier store w there wrote?
 private bool loadAvailable(uint w, uint v, uint x)
 {
-    const i = &ins[v], j = &ins[w];
+    const i = &ins[v];
+    Ins jj = ins[w];
+    if (jj.op == Op.store)
+    {
+        if (w >= storeEpoch.n || storeEpoch[w] == none) return false;
+        jj.b = storeEpoch[w];
+    }
+    const j = &jj;
     const base = i.a;
     const off = cast(int)i.c;
     const size = tyBytes(i.ty);
@@ -1192,6 +1208,20 @@ void cleanPhis()
     }
 }
 
+/// The same for the instructions that were moved to the end of a block
+void resolveHoisted(ref Blk blk)
+{
+    for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+    {
+        auto i = &ins[h];
+        const op = i.op;
+        if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi || op == Op.call) continue;
+        i.a = resolve(i.a);
+        if (hasB(op)) i.b = resolve(i.b);
+        if (op == Op.sel) i.c = resolve(i.c);
+    }
+}
+
 /// Replace the operands that are copies by what they are copies of
 void resolveAll()
 {
@@ -1220,12 +1250,7 @@ void resolveAll()
             if (op == Op.sel) i.c = resolve(i.c);
         }
         // (what if-conversion moved here)
-        for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
-        {
-            auto i = &ins[h];
-            if (i.op != Op.sel) continue;
-            i.a = resolve(i.a); i.b = resolve(i.b); i.c = resolve(i.c);
-        }
+        resolveHoisted(*blk);
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
         {
             blk.cond = resolve(blk.cond);
@@ -1374,10 +1399,186 @@ bool ifConvert()
     return any;
 }
 
+/* Is the value val, stored with type ty, what a load of that type there gives? A load of less than
+ * a register leaves the rest of the register clear, and its users count on that (see ext)
+ */
+private bool storedAsLoaded(uint val, ubyte ty)
+{
+    const j = &ins[val];
+    if (isFloat(ty)) return j.ty == ty;
+    if (isFloat(j.ty) && j.op != Op.fcmp) return false;
+    if (ty == Ty.i64) return true;
+    if (j.op == Op.load) return j.ty == ty;
+    if (ty != Ty.i32 || j.ty != Ty.i32) return false;
+    switch (j.op)
+    {
+        // made by instructions that write 32 bits, which clears the upper half
+        case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor: case Op.shl: case Op.shr: case Op.sar:
+        case Op.neg: case Op.not_: case Op.zext: case Op.sext: case Op.cmp: case Op.fcmp:
+            return true;
+        case Op.konst:
+            return (constVal(val) >> 32) == 0;
+        default:
+            return false;
+    }
+}
+
+/// Put the instructions made since there were n0 of them at the end of block b (as those moved out of loops are)
+private void appendHoisted(uint n0, uint b)
+{
+    hoistNext.setLen(ins.n + 64);
+    foreach (v; n0 .. ins.n)
+    {
+        if (isVirtual(ins[v].op)) continue;
+        ins[v].fl |= Fhoisted; blockOf[v] = b; hoistNext[v] = none;
+        if (B[b].hoistTail == none) B[b].hoistHead = v; else hoistNext[B[b].hoistTail] = v;
+        B[b].hoistTail = v;
+    }
+}
+
+__gshared bool kernNoIv;
+
+/* Strength reduction: where a loop counts i up by a constant and uses i * C + x, with x from before
+ * the loop, as an address (C not a scale that an addressing mode has), that address becomes a
+ * variable of the loop that is counted up by itself: p = i0 * C + x before the loop, p += C * step
+ * where i is counted. Call before gvnLicm, on loops as analyzeCfg found them.
+ */
+void reduceStrength()
+{
+    if (kernNoIv) return;
+    struct Mul { uint v; ulong c; }
+    struct Made { uint m, x, p; }
+    Mul[8] muls = void;
+    Made[8] made = void;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const h = rpoList[ri];
+        auto hb = &B[h];
+        if (hb.loop != h || preheader[h] == none || hb.npred != 2) continue;
+        const pre = preheader[h];
+        // which operand of the header's phis comes from before the loop
+        const kEntry = edges[hb.predHead].from == pre ? 0 : 1;
+        uint nphi = 0;
+        for (uint ph = hb.phiHead; ph != none; ph = phiNext[ph])
+        {
+            if (ins[ph].op != Op.phi || ins[ph].ty != Ty.i64 || ins[ph].b != 2) continue;
+            if (++nphi > 8) break;
+            const i0 = resolve(phiops[ins[ph].a + kEntry]), inc = resolve(phiops[ins[ph].a + 1 - kEntry]);
+            if (inc == none || ins[inc].op != Op.add || resolve(ins[inc].a) != ph || !isConst(resolve(ins[inc].b))) continue;
+            if (ins[inc].fl & Fhoisted) continue;
+            const incBlk = blockOf[inc];
+            const step = constVal(resolve(ins[inc].b));
+            uint nmul = 0, nmade = 0;
+            foreach (rj; ri .. loopEnd[h] + 1)
+            {
+                const b = rpoList[rj];
+                auto blk = &B[b];
+                foreach (v; blk.first .. blk.last)
+                {
+                    auto i = &ins[v];
+                    if (blockOf[v] != b || i.ty != Ty.i64) continue;
+                    if ((i.op == Op.mul || i.op == Op.shl) && resolve(i.a) == ph && isConst(resolve(i.b)))
+                    {
+                        const y = constVal(resolve(i.b));
+                        if (i.op == Op.shl ? (y > 3 && y < 32) : (y & (y - 1)) != 0)
+                        {
+                            if (nmul < muls.length) muls[nmul++] = Mul(v, i.op == Op.shl ? 1UL << y : y);
+                        }
+                        continue;
+                    }
+                    if (i.op != Op.add || !nmul) continue;
+                    const a = resolve(i.a), bb = resolve(i.b);
+                    uint k = none, x;
+                    foreach (q; 0 .. nmul)
+                    {
+                        if (muls[q].v == a) { k = q; x = bb; break; }
+                        if (muls[q].v == bb) { k = q; x = a; break; }
+                    }
+                    if (k == none || x == none || !definedOutside(x, h)) continue;
+                    uint p = none;
+                    foreach (q; 0 .. nmade) if (made[q].m == muls[k].v && made[q].x == x) p = made[q].p;
+                    if (p == none)
+                    {
+                        if (nmade == made.length) continue;
+                        const c = muls[k].c;
+                        const saveCur = cur;
+                        // its value on entry, made before the loop
+                        cur = pre;
+                        uint n0 = ins.n;
+                        const e0 = binop(Op.add, Ty.i64, binop(Op.mul, Ty.i64, i0, konst(Ty.i64, c)), x);
+                        appendHoisted(n0, pre);
+                        // the phi, and its value the next time round, made where i is counted
+                        cur = h;
+                        const first = phiops.n;
+                        phiops.push(none); phiops.push(none);
+                        p = emitRaw(Op.phi, Ty.i64, first, 2, 0);
+                        phiNext.setLen(ins.n);
+                        phiNext[p] = B[h].phiHead; B[h].phiHead = p;
+                        cur = incBlk;
+                        n0 = ins.n;
+                        const pn = emitRaw(Op.add, Ty.i64, p, konst(Ty.i64, c * step), 0);
+                        appendHoisted(n0, incBlk);
+                        phiops[first + kEntry] = e0;
+                        phiops[first + 1 - kEntry] = pn;
+                        cur = saveCur;
+                        made[nmade++] = Made(muls[k].v, x, p);
+                    }
+                    ins[v].op = Op.copy; ins[v].a = p;
+                }
+            }
+        }
+    }
+}
+
+private __gshared Vec!uint alwaysRun;       // per block: the loop (header) that runs it each time round before anything else can leave, or none
+private __gshared Vec!ubyte loopWrites;     // per loop header: 0 not looked at, 2 has a call or the like
+__gshared bool kernNoLoadHoist;
+
+/// Does nothing in the loop L write what a load of `size` bytes at base + off reads?
+private bool loopKeeps(uint L, uint base, int off, uint size)
+{
+    if (loopWrites[L] == 2) return false;
+    uint budget = 1024;
+    foreach (ri; B[L].rpo .. loopEnd[L] + 1)
+    {
+        const b = rpoList[ri];
+        auto blk = &B[b];
+        if (!blk.memEpoch) continue;
+        if (blk.last - blk.first > budget) return false;
+        budget -= blk.last - blk.first;
+        uint stores = 0;
+        foreach (k; blk.first .. blk.last)
+        {
+            const o = ins[k].op;
+            if (o == Op.call || o == Op.memcpy || o == Op.tlsaddr) { loopWrites[L] = 2; return false; }
+            if (o == Op.store) { if (storeClobbers(k, base, off, size)) return false; stores++; }
+        }
+        if (stores != blk.memEpoch) { loopWrites[L] = 2; return false; }     // a volatile access
+    }
+    return true;
+}
+
 /// One forward pass in reverse postorder: operands are resolved, pure instructions are value numbered
 /// against the dominator tree, and loop-invariant ones move to the preheader of the outermost loop they are invariant in.
+/// So does a load that a loop makes each time round, of what the loop does not write.
 void gvnLicm()
 {
+    alwaysRun.setLen(B.n); loopWrites.setLen(B.n);
+    foreach (b; 0 .. B.n) { alwaysRun[b] = none; loopWrites[b] = 0; }
+    if (!kernNoLoadHoist)
+        foreach (ri; 0 .. rpoList.n)
+        {
+            const h = rpoList[ri];
+            if (B[h].loop != h || preheader[h] == none) continue;
+            // the blocks from the header on, as long as there is only one way to go
+            for (uint x = h; ; )
+            {
+                alwaysRun[x] = h;
+                if (B[x].term != Term.jmp) break;
+                x = B[x].s0;
+                if (B[x].loop != h || x == h) break;
+            }
+        }
     hashReset();
     hoistNext.setLen(ins.n + 64);
     dirtyBefore.setLen(rpoList.n + 1);
@@ -1424,12 +1625,33 @@ void gvnLicm()
                     if (hstamp[h] != hgen) { hstamp[h] = hgen; htab[h] = v; hcount++; break; }
                     const w = htab[h];
                     const j = &ins[w];
-                    if (j.op == Op.load && j.ty == i.ty && j.a == i.a && j.c == i.c)
+                    if ((j.op == Op.load || j.op == Op.store) && j.ty == i.ty && j.a == i.a && j.c == i.c)
                     {
-                        if (loadAvailable(w, v, bi)) { i.op = Op.copy; i.a = w; }
+                        if (j.op == Op.store && !storedAsLoaded(resolve(j.b), i.ty)) htab[h] = v;
+                        else if (loadAvailable(w, v, bi)) { i.op = Op.copy; i.a = j.op == Op.store ? resolve(j.b) : w; }
                         else htab[h] = v;
                         break;
                     }
+                }
+                const L = alwaysRun[bi];
+                if (i.op == Op.load && L != none && definedOutside(i.a, L) && loopKeeps(L, i.a, cast(int)i.c, tyBytes(i.ty)))
+                {
+                    const target = preheader[L];
+                    i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
+                    i.b = B[target].memEpoch;
+                    if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
+                    B[target].hoistTail = v;
+                }
+                continue;
+            }
+            if (op == Op.store && !kernNoLoadCse && !kernNoStoreFwd && v < storeEpoch.n && storeEpoch[v] != none)
+            {   // a later load of the same address may read what is stored
+                uint h = hashKey(Op.load, i.ty, i.a, 0x10AD, i.c);
+                for (;; h = (h + 1) & HMASK)
+                {
+                    if (hstamp[h] != hgen) { hstamp[h] = hgen; htab[h] = v; hcount++; break; }
+                    const j = &ins[htab[h]];
+                    if ((j.op == Op.load || j.op == Op.store) && j.ty == i.ty && j.a == i.a && j.c == i.c) { htab[h] = v; break; }
                 }
                 continue;
             }

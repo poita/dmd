@@ -169,7 +169,7 @@ private const(char)* saveBody2(Symbol* sfunc)
             {   // a static cannot be reached from another object file
                 const sc = (cast(Symbol*)cast(size_t)(i.b | (cast(ulong)i.c << 32))).Sclass;
                 if (sc == SC.locstat || sc == SC.static_) { bad = true; return; }
-                if (i.op == Op.tlsaddr) cost++;
+                if (i.op == Op.tlsaddr) { cost++; hasCalls = true; }     // (the address comes from a call)
                 break;
             }
             case Op.frameaddr:
@@ -422,7 +422,7 @@ void inlineCalls()
     {
         hasCalls = false;
         foreach (k; 0 .. ins.n)
-            if (ins[k].op == Op.call) { hasCalls = true; break; }
+            if (ins[k].op == Op.call || ins[k].op == Op.tlsaddr) { hasCalls = true; break; }
     }
 }
 
@@ -497,6 +497,8 @@ private uint expand(uint v, uint bi, SavedBody* sb)
             if (blockOf[k] != bi || ins[k].op == Op.phi) continue;
             blockOf[k] = t;
             if (ins[k].op == Op.load) ins[k].b = ins[k].b >= epochAt + bump ? ins[k].b - epochAt - bump : 0;
+            else if (ins[k].op == Op.store && k < storeEpoch.n && storeEpoch[k] != none)
+                storeEpoch[k] = storeEpoch[k] >= epochAt + bump ? storeEpoch[k] - epochAt - bump : none;
         }
         foreach (k; 0 .. nsuccs(*tb))
             for (uint e = B[succ(*tb, k)].predHead; e != none; e = edges[e].next)
