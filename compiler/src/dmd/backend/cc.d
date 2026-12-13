@@ -293,9 +293,21 @@ nothrow:
 
             targ_size_t Boffset;        // code offset of start of this block
             targ_size_t Bsize;          // code size of this block
-            con_t       Bregcon;        // register state at block exit
+            con_t*      BregconP;       // register state at block exit, see Bregcon()
             targ_size_t Btryoff;        // BC.cpptry: offset of try block data
         }
+    }
+
+    /* The register state at the exit of the block, which the code generator makes on
+     * first use: it is large, and most blocks never get one
+     */
+    @trusted
+    ref con_t Bregcon() return
+    {
+        import dmd.backend.blockopt : blockRegconAlloc;
+        if (!BregconP)
+            BregconP = blockRegconAlloc();
+        return *BregconP;
     }
 }
 

@@ -61,7 +61,8 @@ struct Barray(T)
             assert(length < size_t.max / (2 * T.sizeof));       // conservative overflow check
             auto newcap = (barray.capacity == 0) ? length : length + (length >> 1);
             const oldcap = barray.capacity;
-            barray.capacity = (newcap + 15) & ~15;
+            // small arrays are common (the successors of a block): do not round those up to 16
+            barray.capacity = newcap <= 4 ? 4 : (newcap + 15) & ~15;
             T* p = cast(T*)realloc(barray.array.ptr, barray.capacity * T.sizeof);
             if (length && !p)
             {

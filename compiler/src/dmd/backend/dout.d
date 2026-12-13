@@ -963,7 +963,7 @@ __gshared uint[void*] irdumpGlob;
 extern (C) @trusted void irDumpClose() nothrow { if (irdumpFile) fclose(irdumpFile); }
 
 // --- temporary backend statistics (DMD_BSTAT=1) ---
-struct BStat { ulong tPre, tOpt, tCg, tPost, nFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, nOptFunc; ulong[8] hist; }
+struct BStat { ulong tPre, tOpt, tCg, tPost, nFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, nOptFunc, nSaved, nSavedElem, nSavedBlk; ulong[8] hist; }
 __gshared BStat bstat; __gshared int bstatOn = -1;
 @trusted ulong bstatCountElems(const(elem)* e) nothrow
 {
@@ -978,6 +978,7 @@ __gshared BStat bstat; __gshared int bstatOn = -1;
 @trusted extern (C) void bstatDump() nothrow
 {
     import core.stdc.stdio;
+    with (bstat) fprintf(stderr, "BSTAT kept for inlining: %llu functions, %llu elems, %llu blocks; sizes block %d elem %d Symbol %d\n", nSaved, nSavedElem, nSavedBlk, cast(int)block.sizeof, cast(int)elem.sizeof, cast(int)Symbol.sizeof);
     with (bstat) fprintf(stderr, "BSTAT funcs %llu optfuncs %llu elemsPre %llu elemsPost %llu blkPre %llu blkPost %llu bytes %llu  cyc: pre %llu opt %llu cg %llu post %llu\n",
         nFunc, nOptFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, tPre, tOpt, tCg, tPost);
 }
@@ -1232,6 +1233,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     bool saveForInlining = canInlineFunction(sfunc);
     if (saveForInlining)
     {
+        if (bstatOn) { bstat.nSaved++; bstatCount(bo.startblock, bstat.nSavedElem, bstat.nSavedBlk); }
         bo.startblock = null;
     }
     else

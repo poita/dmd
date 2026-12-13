@@ -1778,7 +1778,8 @@ private segidx_t elf_addsegment2(IDXSEC shtidx, IDXSYM symidx, IDXSEC relidx)
             pseg.SDbuf = cast(OutBuffer*) calloc(1, OutBuffer.sizeof);
             if (!pseg.SDbuf)
                 err_nomem();
-            pseg.SDbuf.reserve(1024);
+            // one section for each function in a COMDAT: start small
+            pseg.SDbuf.reserve(elfobj.SecHdrTab[shtidx].sh_type == SHT_GROUP ? 8 : seg < 16 ? 1024 : 64);
         }
     }
     if (pseg.SDrel)
