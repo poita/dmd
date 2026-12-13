@@ -876,7 +876,9 @@ FuncDeclaration buildXtoHash(StructDeclaration sd, Scope* sc)
         "    else " ~
         "        h = h * 33 + typeid(T).getHash(cast(const void*)&p.tupleof[i]);" ~
         "return h;";
-    fop.fbody = new MixinStatement(loc, new StringExp(loc, code));
+    fop.fbody = hashStatements(sd, loc);
+    if (!fop.fbody)
+        fop.fbody = new MixinStatement(loc, new StringExp(loc, code));
     Scope* sc2 = sc.push();
     sc2.stc = STC.none;
     sc2.linkage = LINK.d;
@@ -886,6 +888,48 @@ FuncDeclaration buildXtoHash(StructDeclaration sd, Scope* sc)
 
     //printf("%s fop = %s %s\n", sd.toChars(), fop.toChars(), fop.type.toChars());
     return fop;
+}
+
+/* The statements the code mixed in by `buildXtoHash` comes to for a struct whose
+ * fields all take its last branch (no class references, no bit fields, no context
+ * pointer), built
+ * directly: that code costs a parse, a loop over a tuple and two `static if`s for each
+ * field of each struct.
+ * Returns: null if a field of `sd` may take another branch
+ */
+private Statement hashStatements(StructDeclaration sd, Loc loc)
+{
+    if (sd.vthis || sd.isNested() || sd.toParent2().isFuncDeclaration())
+        return null;
+    foreach (v; sd.fields)
+    {
+        if (v.isThisDeclaration() || v.isBitFieldDeclaration() || (v.storage_class & (STC.ref_ | STC.manifest)) || !v.type || !v.ident)
+            return null;
+        switch (v.type.toBasetype().ty)
+        {
+            case Tclass, Terror, Tvoid, Tident, Tinstance, Ttypeof, Ttuple, Tnoreturn, Tnull:
+                return null;
+            default:
+                break;
+        }
+    }
+    auto idh = Identifier.idPool("h");
+    Statements stmts;
+    // .object.size_t h = 0;
+    auto h = new VarDeclaration(loc, Type.tsize_t, idh, new ExpInitializer(loc, new IntegerExp(loc, 0, Type.tsize_t)));
+    stmts.push(new ExpStatement(loc, h));
+    foreach (v; sd.fields)
+    {
+        // h = h * 33 + typeid(T).getHash(cast(const void*)&p.field);
+        Expression ef = new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false);
+        Expression ea = new CastExp(loc, new AddrExp(loc, ef), Type.tvoid.constOf().pointerTo());
+        Expression eti = new TypeidExp(loc, v.type.addMod(MODFlags.const_));
+        Expression call = new CallExp(loc, new DotIdExp(loc, eti, Identifier.idPool("getHash")), ea);
+        Expression sum = new AddExp(loc, new MulExp(loc, new IdentifierExp(loc, idh), new IntegerExp(loc, 33, Type.tint32)), call);
+        stmts.push(new ExpStatement(loc, new AssignExp(loc, new IdentifierExp(loc, idh), sum)));
+    }
+    stmts.push(new ReturnStatement(loc, new IdentifierExp(loc, idh)));
+    return new CompoundStatement(loc, stmts.move());
 }
 
 /*****************************************
