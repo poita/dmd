@@ -1164,6 +1164,20 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
             for (block* b = bo.startblock; b; b = b.Bnext)
                 if (b.Belem)
                     b.Belem = doptelem(b.Belem, bc_goal(b.bc) | Goal.struct_);
+            if (go.mfoptim)
+            {
+                // expand the calls of the functions compiled ahead for that, as optfunc() does
+                import dmd.backend.go : forwardReadonlyCopies, unifySameNameGlobals, pairSinCos;
+                const n = inlineCount;
+                scanForInlines(sfunc);
+                forwardReadonlyCopies(bo);
+                unifySameNameGlobals(bo);
+                pairSinCos(bo);
+                if (inlineCount != n)
+                    for (block* b = bo.startblock; b; b = b.Bnext)
+                        if (b.Belem)
+                            b.Belem = doptelem(b.Belem, bc_goal(b.bc) | Goal.struct_);
+            }
             kern = kernBuild(sfunc, bo.startblock);
         }
     }

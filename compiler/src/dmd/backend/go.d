@@ -299,7 +299,7 @@ void dbg_optprint(char* title)
  * .init to be read costs no stack
  */
 @trusted
-private void forwardReadonlyCopies(ref BlockOpt bo)
+void forwardReadonlyCopies(ref BlockOpt bo)
 {
     Barray!(Symbol*) source;    // for each local, the data all its copies are of
     Barray!bool excluded;       // for each local, whether it is written otherwise
@@ -525,7 +525,7 @@ private void forwardReadonlyCopies(ref BlockOpt bo)
  * first one seen.
  */
 @trusted
-private void unifySameNameGlobals(ref BlockOpt bo)
+void unifySameNameGlobals(ref BlockOpt bo)
 {
     Barray!(Symbol*) seen;
     scope (exit) seen.dtor();

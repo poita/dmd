@@ -217,9 +217,11 @@ private void access(Symbol* s, targ_size_t off, TI ti, bool write)
     auto fo = &frameObjs[si];
     if (fo.state == 1)
     {
-        // an integer may be read in part (its low bytes)
-        const partial = !write && ti.kind == K.int_ && !isFloat(fo.ty) && ti.size < fo.size;
+        // an integer part of an integer or of a small aggregate is read and written by shifts and masks
+        const field = ti.kind == K.int_ && !isFloat(ti.ty) && !isFloat(fo.ty) && off + ti.size <= fo.size && !kernNoSroa;
+        const partial = field || (!write && ti.kind == K.int_ && !isFloat(fo.ty) && ti.size < fo.size && off == 0);
         if (ti.kind == K.agg) { if (!fo.agg || off != 0 || ti.size != fo.size) fo.state = 0; }
+        else if (field) { }
         else if (off != 0 || (ti.kind != K.int_ && ti.kind != K.flt) || (ti.size != fo.size && !partial) || isFloat(ti.ty) != isFloat(fo.ty))
             fo.state = 0;
     }
@@ -574,8 +576,19 @@ private bool lvalueVar(elem* e, out uint var)
     if (!t) return false;
     const si = localIndex(t.Vsym);
     if (si == none || !frameObjs[si].state) return false;
-    var = frameObjs[si].var + (t.Voffset == 8);
+    var = frameObjs[si].var + (frameObjs[si].state == 2 && t.Voffset == 8);
     return true;
+}
+
+/// Is the lvalue e, an SSA variable, a part of a variable held in one register? Gives the bit offset and the variable's type.
+private bool fieldOf(elem* e, TI ti, out uint sh, out ubyte vty)
+{
+    elem* t = e.Eoper == OPvar ? e : e.E1;
+    auto fo = &frameObjs[localIndex(t.Vsym)];
+    if (fo.state != 1 || ti.kind != K.int_ || isFloat(fo.ty)) return false;
+    sh = cast(uint)t.Voffset * 8;
+    vty = fo.ty;
+    return ti.size < fo.size;
 }
 
 /// Address of an lvalue tree
@@ -604,6 +617,8 @@ private V readLvalue(elem* e, out Addr addr, out bool isVar)
     {
         isVar = true;
         r.lo = readVar(var, cur);
+        uint sh; ubyte vty;
+        if (fieldOf(e, ti, sh, vty) && sh) r.lo = binop(Op.shr, vty, r.lo, konst(vty, sh));
         if (ti.kind == K.pair || (ti.kind == K.agg && ti.size == 16)) r.hi = readVar(var + 1, cur);
         return r;
     }
@@ -633,6 +648,18 @@ private void writeLvalue(elem* e, V v, Addr addr, bool isVar)
     uint var;
     if (isVar && lvalueVar(e, var))
     {
+        uint sh; ubyte vty;
+        if (fieldOf(e, ti, sh, vty))
+        {
+            const bits = ti.size * 8;
+            ulong mask = ((1UL << bits) - 1) << sh;
+            if (vty != Ty.i64) mask |= ~0UL << (8u << vty);     // nothing above the variable
+            uint x = ext(Op.zext, vty, val(v.lo), bits);
+            if (sh) x = binop(Op.shl, vty, x, konst(vty, sh));
+            const keep = vty == Ty.i64 ? ~mask : cast(uint)~mask;
+            writeVar(var, cur, binop(Op.or, vty, binop(Op.and, vty, readVar(var, cur), konst(vty, keep)), x));
+            return;
+        }
         writeVar(var, cur, val(v.lo));
         if (ti.kind == K.pair) writeVar(var + 1, cur, val(v.hi));
         return;

@@ -154,6 +154,9 @@ bool canInlineFunction(Symbol* sfunc)
  *      sfunc = function to scan
  */
 
+/// Number of calls expanded inline so far
+__gshared uint inlineCount;
+
 @trusted
 void scanForInlines(Symbol* sfunc)
 {
@@ -338,6 +341,7 @@ private elem* tryInliningCall(elem* e)
 @trusted
 private elem* inlineCall(elem* e,Symbol* sfunc)
 {
+    ++inlineCount;
     if (debugc)
         printf("inline %s\n", prettyident(sfunc));
     if (log) printf("inlineCall(e = %p, func %p = '%s')\n", e, sfunc, prettyident(sfunc));

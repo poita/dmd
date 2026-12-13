@@ -1251,10 +1251,16 @@ private void reachStart(bool oneobj, bool writeLibrary)
 {
     import dmd.backend.cgen : hook = reachHook;
     const e = getenv("DMD_REACH");
-    reachMode = e && e[0] && e[0] != '0' && oneobj && !writeLibrary && driverParams.link &&
-        !driverParams.userObjects && !outputPartSuffix.length && !global.params.cov &&
-        !driverParams.dll;
-    reachStats = reachMode && e[0] == '2';
+    /* DMD_REACH=app (app2 with statistics): the one object file holds the program with its
+     * main function, to be linked later with libraries and other object files that refer
+     * to nothing in it but by pointers it hands out, as a build tool does that compiles
+     * with -c and then links
+     */
+    const app = e && e[0] == 'a';
+    const whole = app ? global.hasMainFunction : driverParams.link && !driverParams.userObjects;
+    reachMode = e && e[0] && e[0] != '0' && oneobj && !writeLibrary && whole &&
+        !outputPartSuffix.length && !global.params.cov && !driverParams.dll;
+    reachStats = reachMode && (e[0] == '2' || (app && e[1] == 'p' && e[2] == 'p' && e[3] == '2'));
     hook = reachMode ? &reachHook : null;
 }
 
