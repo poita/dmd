@@ -705,7 +705,9 @@ private int tryMain(const(char)[][] argv, out Param params)
         }
     }
 
-    if (params.useInline)
+    // (DMD_NOFEINLINE leaves all inlining to the backend: for testing)
+    import core.stdc.stdlib : getenv;
+    if (params.useInline && !getenv("DMD_NOFEINLINE"))
     {
         // Scan for functions to inline
         foreach (m; modules)

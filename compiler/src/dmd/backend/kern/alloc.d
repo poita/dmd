@@ -559,7 +559,10 @@ private void shareSlots()
         if (ins[a].op == Op.phi)
         {   // the place of a loop's phi is kept to the end of the loop for what did get a register only
             const h = blockOf[a];
-            if (loopEnd[h] != none && pos[b] < bEnd[rpoList[loopEnd[h]]]) e = rend[a];
+            // (but not for what is made in the header itself when the phi is read after the loop:
+            // that read sees the phi as it is when the header is left)
+            if (loopEnd[h] != none && pos[b] < bEnd[rpoList[loopEnd[h]]]
+                && (blockOf[b] != h || iend[a] <= bEnd[rpoList[loopEnd[h]]])) e = rend[a];
         }
         return e <= pos[b];
     }
@@ -580,6 +583,16 @@ private void shareSlots()
                 for (uint b = slotHead[so]; b != none; b = slotNext[b])
                     if (++n > 400 || !apart(a, b)) { ok = false; break; }
             if (!ok) continue;
+            {
+                __gshared int mx = -2, cnt;
+                if (mx == -2) { auto e = getenv("DMD_KERN_SHAREMAX"); import core.stdc.stdlib : atoi; mx = e ? atoi(e) : -1; }
+                if (mx >= 0)
+                {
+                    if (cnt >= mx) continue;
+                    cnt++;
+                    if (cnt == mx) { import core.stdc.stdio : printf; printf("SHARE phi %u (slot %d, pos %u end %u rend %u blk %u) with %u (slot %d, pos %u end %u op %d blk %u)\n", v, sv, pos[v], iend[v], rend[v], blockOf[v], o, so, pos[o], iend[o], cast(int)ins[o].op, blockOf[o]); }
+                }
+            }
             // the values of o's slot join v's
             uint last = none;
             for (uint b = slotHead[so]; b != none; b = slotNext[b]) { slotOf[b] = sv; last = b; }

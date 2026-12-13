@@ -36,6 +36,12 @@ import dmd.backend.ee : eecontext;
 import dmd.backend.debugprint : oper_str;
 
 import dmd.backend.kern.ssa;
+import dmd.backend.go : sinCosSymKind, sinCosFoldValue, sinCosStret, go;
+
+private struct SinCosCall { uint arg, call, hi, res, blk; ubyte kind; }
+private __gshared SinCosCall[8] scTab;      // the sin and cos calls a later one can pair with
+private __gshared uint scN;
+private __gshared bool kernSinCos;
 
 nothrow:
 
@@ -106,6 +112,13 @@ private uint realSuccs(block* b, ref block*[2] two)
         case BC.finRet: if (!b.Bnext) return 0; two[0] = b.Bnext; return 1;
         default: return 0;
     }
+}
+
+private uint pushCall(ref CallInfo ci)
+{
+    ci.epoch = B[cur].memEpoch;
+    ci.inTry = ehHandlers.n != 0;
+    return calls.push(ci);
 }
 
 /// After a call in a try block: the call ends its block, which the handlers are successors of
@@ -375,7 +388,7 @@ private uint classifySymbols(block* startblock)
     return nv;
 }
 
-private uint newTemp(uint size, uint alignment = 8)
+uint newTemp(uint size, uint alignment = 8)
 {
     FrameObj fo;
     fo.local = true; fo.size = size; fo.alignment = alignment; fo.offset = -1;
@@ -560,7 +573,7 @@ private uint libCall(RTLSYM id, uint a0, uint a1, uint a2, ubyte rty)
     CallInfo ci;
     ci.sym = cast(void*)getRtlsym(id);
     ci.reg1 = rty == Ty.none ? noReg : a64 ? 0 : AX; ci.reg2 = noReg;
-    const r = emitRaw(Op.call, rty, first, 6, calls.push(ci), Fpinned);
+    const r = emitRaw(Op.call, rty, first, 6, pushCall(ci), Fpinned);
     hasCalls = true;
     invokeSplit();
     clobberMemory();
@@ -979,7 +992,10 @@ private V lowerCall(elem* e)
             if (holdsAggregate(ep.Ety, ep.ET)) aarch64StackAggregate(ep.ET, sz, al);
             if (al > 16) al = 16;
             numpara = (numpara + (al - 1)) & ~(al - 1);
-            argTmp[abase + i * 3] = NOREG; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = numpara;
+            // (an aggregate takes exactly its size: what follows it can be nearer than a register's width)
+            argTmp[abase + i * 3] = NOREG;
+            argTmp[abase + i * 3 + 1] = holdsAggregate(ep.Ety, ep.ET) ? 0x4000_0000 | sz : NOREG;
+            argTmp[abase + i * 3 + 2] = numpara;
             numpara += sz;
             continue;
         }
@@ -1063,6 +1079,27 @@ private V lowerCall(elem* e)
         else
         {
             if (npend + 2 > pstack.length) { bail("many stack arguments"); break; }
+            const slot1 = argTmp[abase + i * 3 + 1];
+            const exact = (a64 && slot1 != NOREG && (slot1 & 0x4000_0000)) ? slot1 & 0xFFFF : 0;
+            if (exact && ti.kind != K.agg && exact != ti.size && (ti.kind == K.int_ || ti.kind == K.flt || ti.kind == K.pair))
+            {   // held as a value wider than the aggregate: only its bytes go to the stack
+                static bool pow2(uint n) { return n == 1 || n == 2 || n == 4 || n == 8; }
+                if (ti.kind == K.pair && exact > 8 && pow2(exact - 8))
+                {
+                    pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, Ty.i64);
+                    pstack[npend++] = Pend(PSTORE, val(v.hi), off + 8, 0, ityOfSize(exact - 8));
+                }
+                else if (ti.kind == K.int_ && pow2(exact) && exact < ti.size)
+                    pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, ityOfSize(exact));
+                else
+                {
+                    V t;
+                    t.lo = val(v.lo);
+                    if (ti.kind == K.pair) t.hi = val(v.hi);
+                    pstack[npend++] = Pend(PCOPY, aggToMemory(t), off, exact, Ty.none);
+                }
+                continue;
+            }
             final switch (ti.kind)
             {
                 case K.int_:
@@ -1129,7 +1166,7 @@ private V lowerCall(elem* e)
     {   // the callee need not return the address
         if (ti.kind != K.agg && ti.kind != K.int_ && ti.kind != K.void_) { bail("result type"); return r; }
         ci.reg1 = ci.reg2 = noReg;
-        emitRaw(Op.call, Ty.none, first, nreg * 2, calls.push(ci), Fpinned);
+        emitRaw(Op.call, Ty.none, first, nreg * 2, pushCall(ci), Fpinned);
         hasCalls = true;
         if (ti.kind != K.void_) { r.lo = hiddenVal; r.addr = ti.kind == K.agg; }
         invokeSplit();
@@ -1148,7 +1185,7 @@ private V lowerCall(elem* e)
             ci.hfaN = cast(ubyte)hn; ci.hfaEsz = cast(ubyte)he;
             ci.hfaObj = newTemp(ti.kind == K.agg ? (ti.size + 7) & ~7 : 16);
             const fa = frameAddr(ci.hfaObj, 0);     // made before the call, so that the temporary is known to be used
-            emitRaw(Op.call, Ty.none, first, nreg * 2, calls.push(ci), Fpinned);
+            emitRaw(Op.call, Ty.none, first, nreg * 2, pushCall(ci), Fpinned);
             hasCalls = true;
             invokeSplit();
             clobberMemory();
@@ -1176,9 +1213,64 @@ private V lowerCall(elem* e)
         case K.agg: if (q1 != NOREG) ty1 = rty(q1, ti.size < 8 ? ti.size : 8); break;
         case K.bad: assert(0);
     }
-    const c = emitRaw(Op.call, ty1, first, nreg * 2, calls.push(ci), Fpinned);
+    /* Darwin: the sine and the cosine of one value in straight-line code come from one call of
+     * __sincos_stret, and those of a constant are folded, as pairSinCos() of the optimizer has it
+     */
+    bool scDbl;
+    const sck = (kernSinCos && sf && nreg == 1 && ti.kind == K.flt && q1 == fpBase && q2 == NOREG &&
+                 ins[args[first]].ty == ti.ty) ? sinCosSymKind(sf, ti.size, scDbl) : 0;
+    if (sck)
+    {
+        const av = args[first];
+        if (ins[av].op == Op.konst)
+        {
+            double x, y;
+            if (scDbl) { ulong u = ins[av].a | (cast(ulong)ins[av].b << 32); x = *cast(double*)&u; }
+            else { uint u = ins[av].a; x = *cast(float*)&u; }
+            if (sinCosFoldValue(x, sck == 2, y))
+            {
+                args.n = first;
+                float yf = cast(float)y;
+                r.lo = konst(ti.ty, scDbl ? *cast(ulong*)&y : *cast(uint*)&yf);
+                return r;
+            }
+        }
+        foreach (ref g; scTab[0 .. scN])
+        {
+            if (g.arg != av || g.kind == sck || !g.kind || ins[g.call].ty != ti.ty) continue;
+            // the code from that call to here is straight-line
+            uint x = g.blk;
+            for (uint n = 0; x != cur && n < 16; n++)
+            {
+                if (B[x].term == Term.inv) x = swsucc[B[x].s0];
+                else if (B[x].term == Term.jmp) x = B[x].s0;
+                else break;
+                // (a block with that one way in)
+                if (!B[x].sealed || B[x].predHead == none || edges[B[x].predHead].next != none) { x = none; break; }
+            }
+            if (x != cur) continue;
+            calls[ins[g.call].c].sym = cast(void*)sinCosStret(scDbl);
+            calls[ins[g.call].c].reg2 = cast(ubyte)(fpBase + 1);
+            ins[g.hi] = Ins(Op.callhi, ti.ty, Fpinned, g.call, 0, fpBase + 1);
+            if (g.kind == 2) ins[g.res].a = g.hi;
+            g.kind = 0;
+            args.n = first;
+            r.lo = sck == 1 ? g.call : g.hi;
+            return r;
+        }
+    }
+    const c = emitRaw(Op.call, ty1, first, nreg * 2, pushCall(ci), Fpinned);
     hasCalls = true;
     if (ty1 != Ty.none) r.lo = c;
+    if (sck)
+    {   // room for the second result, and the value as one that can become it
+        if (scN == scTab.length) scN = 0;
+        auto g = &scTab[scN++];
+        g.arg = args[first]; g.call = c; g.kind = cast(ubyte)sck; g.blk = cur;
+        g.hi = emitRaw(Op.nop, Ty.none, 0, 0, 0);
+        g.res = emitRaw(Op.copy, ti.ty, c, 0, 0);
+        r.lo = g.res;
+    }
     if (q2 != NOREG)
         r.hi = emitRaw(Op.callhi, ti.kind == K.agg ? rty(q2, ti.size - 8) : Ty.i64, c, 0, q2, Fpinned);
     if (ti.kind == K.agg && q1 == NOREG)
@@ -1660,6 +1752,8 @@ private void buildSsa(Symbol* sfunc, block* startblock)
     if (cast(ulong)(nblk * 4 + 64) * nv > (1 << 23)) { bail("too many variables"); return; }
     ssaReset(nv);
     maxOutArgs = 0; hasCalls = false;
+    scN = 0;
+    kernSinCos = a64 && config.exe == EX_OSX64 && go.mfoptim != 0;
     retReg1 = retReg2 = noReg;
     paramTmp.n = 0; argTmp.n = 0; pendTmp.n = 0;
     inblk.setLen(nblk); predsLeft.setLen(nblk); saveWeight.setLen(nblk);
@@ -1992,6 +2086,10 @@ private __gshared
 private extern (C) void kernStats()
 {
     fprintf(stderr, "KERN compiled %llu, left to the old code generator %llu\n", statDone, statBailed);
+    {
+        import dmd.backend.kern.inl : statInlined, statKept, statRejected;
+        fprintf(stderr, "KERN bodies kept for inlining %llu, calls expanded %llu, not fitting %llu\n", statKept, statInlined, statRejected);
+    }
     foreach (ref w; whys)
         if (w.why) fprintf(stderr, "  %6u %s\n", w.n, w.why);
 }
@@ -2014,6 +2112,10 @@ bool kernEnabled(bool optimizing)
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
+            {
+                import dmd.backend.kern.inl : kernNoInline;
+                kernNoInline = getenv("DMD_KERN_NOINLINE") !is null;
+            }
             kernNoMagic = getenv("DMD_KERN_NOMAGIC") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
@@ -2063,6 +2165,9 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed && kernDump) ssaDump("built");
     if (!bailed)
     {
+        import dmd.backend.kern.inl : inlineCalls;
+        inlineCalls();
+        if (kernDump) ssaDump("inlined");
         mergeReturns();
         analyzeCfg();
         if (irreducible()) bail("irreducible control flow");
@@ -2079,6 +2184,10 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         }
         dce();
         if (kernDump) ssaDump("optimized");
+        {
+            import dmd.backend.kern.inl : saveBody;
+            saveBody(sfunc);
+        }
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);
     }
     if (bailed)

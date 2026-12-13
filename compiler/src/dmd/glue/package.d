@@ -1257,7 +1257,22 @@ private void reachStart(bool oneobj, bool writeLibrary)
      * with -c and then links
      */
     const app = e && e[0] == 'a';
-    const whole = app ? global.hasMainFunction : driverParams.link && !driverParams.userObjects;
+    bool whole = app ? global.hasMainFunction : driverParams.link && !driverParams.userObjects;
+    if (app && whole)
+    {   /* A module that is not compiled here and imports one that is belongs to the program
+         * as well, and can call its functions: the object file is only a part of the program,
+         * as when a build tool compiles each module on its own
+         */
+        foreach (m; Module.amodules)
+        {
+            if (m.isRoot())
+                continue;
+            foreach (mi; m.aimports)
+                if (mi.isRoot()) { whole = false; break; }
+            if (!whole)
+                break;
+        }
+    }
     reachMode = e && e[0] && e[0] != '0' && oneobj && !writeLibrary && whole &&
         !outputPartSuffix.length && !global.params.cov && !driverParams.dll;
     reachStats = reachMode && (e[0] == '2' || (app && e[1] == 'p' && e[2] == 'p' && e[3] == '2'));

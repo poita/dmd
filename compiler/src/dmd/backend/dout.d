@@ -1169,6 +1169,10 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                 // expand the calls of the functions compiled ahead for that, as optfunc() does
                 import dmd.backend.go : forwardReadonlyCopies, unifySameNameGlobals, pairSinCos;
                 const n = inlineCount;
+                import core.stdc.stdlib : getenv;
+                __gshared int noTree = -1;
+                if (noTree < 0) noTree = getenv("DMD_KERN_NOTREEINLINE") !is null;  // for testing the kernel's inliner
+                if (!noTree)
                 scanForInlines(sfunc);
                 forwardReadonlyCopies(bo);
                 unifySameNameGlobals(bo);
@@ -1254,6 +1258,9 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     {
         sfunc.Sfunc.Fstartblock = null;
         blocklist_free(bo, &bo.startblock);
+        // the backend kernel expands calls of it from its own form of the function
+        if (kern && sfunc.Sfunc.Fkernbody)
+            sfunc.Sfunc.Fflags |= Finline;
     }
 
     objmod.func_term(sfunc);

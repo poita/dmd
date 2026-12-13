@@ -412,6 +412,7 @@ enum
 struct func_t
 {
     block* Fstartblock;         // list of blocks comprising function
+    void* Fkernbody;            // backend kernel: its optimized SSA form, kept for inlining
     symtab_t Flocsym;           // local Symbol table
     Srcpos Fstartline;          // starting line # of function
     Srcpos Fendline;            // line # of closing brace of function

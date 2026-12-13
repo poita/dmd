@@ -132,6 +132,8 @@ struct CallInfo
     bool variadic;
     ubyte hfaN, hfaEsz; // AArch64: the result is hfaN floating point registers of hfaEsz bytes, stored to hfaObj
     uint hfaObj;        // the frame object
+    uint epoch;         // memory epoch of its block before the call
+    bool inTry;         // the call ends its block, which the handlers around it are successors of
 }
 enum ubyte noReg = 0xFF;
 
@@ -1215,6 +1217,7 @@ void resolveAll()
             }
             i.a = resolve(i.a);
             if (hasB(op)) i.b = resolve(i.b);
+            if (op == Op.sel) i.c = resolve(i.c);
         }
         // (what if-conversion moved here)
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
@@ -1374,6 +1377,7 @@ void gvnLicm()
             }
             i.a = resolve(i.a);
             if (hasB(op)) i.b = resolve(i.b);
+            if (op == Op.sel) i.c = resolve(i.c);       // (in a body expanded here)
             // a scaled index is the second operand of an address
             if (op == Op.add && ins[i.a].op == Op.shl && ins[i.b].op != Op.shl) { const t = i.a; i.a = i.b; i.b = t; }
             if (hcount > (1 << (HBITS - 1))) hashReset();

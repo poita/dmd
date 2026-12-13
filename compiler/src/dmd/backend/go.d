@@ -862,14 +862,22 @@ private int sinCosKind(const(elem)* e, out bool dbl)
     if (e.Eoper != OPcall || e.E1.Eoper != OPvar || e.E2.Eoper == OPparam)
         return 0;
     const s = e.E1.Vsym;
+    const ty = tybasic(e.Ety);
+    if (!tyfloating(ty) || tycomplex(ty) || tyimaginary(ty) || tybasic(e.E2.Ety) != ty)
+        return 0;
+    return sinCosSymKind(s, tysize(ty), dbl);
+}
+
+/* Which of sin or cos the C function s is, for a result of sz bytes: 1 for sine,
+ * 2 for cosine, 0 for neither, with whether it is the double function
+ */
+@trusted
+int sinCosSymKind(const(Symbol)* s, uint sz, out bool dbl)
+{
     if (!s.Stype || !tyfunc(s.Stype.Tty) || type_mangle(s.Stype) != Mangle.c)
         return 0;
     if (s.Sclass != SC.extern_ && s.Sclass != SC.global)
         return 0;
-    const ty = tybasic(e.Ety);
-    if (!tyfloating(ty) || tycomplex(ty) || tyimaginary(ty) || tybasic(e.E2.Ety) != ty)
-        return 0;
-    const sz = tysize(ty);
     const(char)[] name = s.Sident.ptr[0 .. strlen(s.Sident.ptr)];
     if (sz == 4)
     {
@@ -893,18 +901,10 @@ private int sinCosKind(const(elem)* e, out bool dbl)
 @trusted
 private void sinCosFold(elem* e, bool isCos)
 {
-    import core.stdc.errno : errno, EDOM, ERANGE;
-    import core.stdc.fenv : feclearexcept, fetestexcept, FE_ALL_EXCEPT, FE_INEXACT;
-    import core.stdc.math : cos, sin;
-
     const isFloat = tysize(e.Ety) == 4;
     const double x = isFloat ? e.E2.Vfloat : e.E2.Vdouble;
-    if (x != x || x - x != 0)
-        return;                         // NaN or infinity
-    feclearexcept(FE_ALL_EXCEPT);
-    errno = 0;
-    const double r = isCos ? cos(x) : sin(x);
-    if (errno == EDOM || errno == ERANGE || fetestexcept(FE_ALL_EXCEPT & ~FE_INEXACT))
+    double r;
+    if (!sinCosFoldValue(x, isCos, r))
         return;
     el_free(e.E1);
     el_free(e.E2);
@@ -914,6 +914,43 @@ private void sinCosFold(elem* e, bool isCos)
         e.Vfloat = cast(float) r;
     else
         e.Vdouble = r;
+}
+
+/// The sine or cosine of the constant x as sinCosFold() has it; false if the call stays
+@trusted
+bool sinCosFoldValue(double x, bool isCos, out double r)
+{
+    import core.stdc.errno : errno, EDOM, ERANGE;
+    import core.stdc.fenv : feclearexcept, fetestexcept, FE_ALL_EXCEPT, FE_INEXACT;
+    import core.stdc.math : cos, sin;
+
+    if (x != x || x - x != 0)
+        return false;                   // NaN or infinity
+    feclearexcept(FE_ALL_EXCEPT);
+    errno = 0;
+    r = isCos ? cos(x) : sin(x);
+    return !(errno == EDOM || errno == ERANGE || fetestexcept(FE_ALL_EXCEPT & ~FE_INEXACT));
+}
+
+/// Darwin's function giving both the sine and the cosine: __sincos_stret (dbl) or __sincosf_stret
+@trusted
+Symbol* sinCosStret(bool dbl)
+{
+    const i = dbl;
+    if (!sinCosType[i])
+    {
+        const tyf = dbl ? TYdouble : TYfloat;
+        const esz = dbl ? 8 : 4;
+        type* te = tstypes[tyf];
+        type* t = type_struct_class(dbl ? "__double2" : "__float2", esz, 2 * esz, te, te,
+            false, false, true, false);
+        sinCosType[i] = t;
+        type*[1] params = [te];
+        type* tf = type_function(TYnfunc, params[], false, t);
+        tf.Tmangle = Mangle.c;
+        sinCosFunc[i] = symbol_name(dbl ? "__sincos_stret" : "__sincosf_stret", SC.extern_, tf);
+    }
+    return sinCosFunc[i];
 }
 
 /* Whether e is an argument a pair can share: arithmetic on variables and
@@ -1278,17 +1315,7 @@ private void sinCosFuse(ref SinCosGroup g)
     const i = g.dbl;
     const tyf = g.dbl ? TYdouble : TYfloat;
     const esz = g.dbl ? 8 : 4;
-    if (!sinCosType[i])
-    {
-        type* te = tstypes[tyf];
-        type* t = type_struct_class(g.dbl ? "__double2" : "__float2", esz, 2 * esz, te, te,
-            false, false, true, false);
-        sinCosType[i] = t;
-        type*[1] params = [te];
-        type* tf = type_function(TYnfunc, params[], false, t);
-        tf.Tmangle = Mangle.c;
-        sinCosFunc[i] = symbol_name(g.dbl ? "__sincos_stret" : "__sincosf_stret", SC.extern_, tf);
-    }
+    sinCosStret(g.dbl);
     type* t = sinCosType[i];
     Symbol* tmp = symbol_genauto(t);
     tmp.Sfl = FL.auto_;
