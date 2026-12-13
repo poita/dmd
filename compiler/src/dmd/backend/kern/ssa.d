@@ -399,6 +399,20 @@ uint cmpop(Cond c, ubyte ty, uint a, uint b)
             return pure_(Op.fcmp, ins[a].ty, ins[a].a, ins[a].b, ins[a].c ^ condNeg);
         }
     }
+    // ((x > y) - (x < y)) rel 0 => x rel y: the result of a three-way comparison is only tested
+    if (isConst(b) && constVal(b) == 0 && c <= Cond.ge && ins[a].op == Op.sub)
+    {
+        const p = &ins[ins[a].a], q = &ins[ins[a].b];
+        if (p.op == Op.cmp && q.op == Op.cmp && p.ty == q.ty && p.a == q.a && p.b == q.b)
+        {
+            const uns = p.c == Cond.ugt || p.c == Cond.ult;
+            static immutable Cond[6] u = [Cond.eq, Cond.ne, Cond.ult, Cond.ule, Cond.ugt, Cond.uge];
+            if ((p.c == Cond.gt && q.c == Cond.lt) || (p.c == Cond.ugt && q.c == Cond.ult))
+                return cmpop(uns ? u[c] : c, p.ty, p.a, p.b);
+            if ((p.c == Cond.lt && q.c == Cond.gt) || (p.c == Cond.ult && q.c == Cond.ugt))
+                return cmpop(uns ? u[c] : c, p.ty, p.b, p.a);
+        }
+    }
     return pure_(Op.cmp, ty, a, b, c);
 }
 

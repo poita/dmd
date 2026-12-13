@@ -31,6 +31,7 @@ __gshared
     Vec!uint order;          // live instructions in emission order
     Vec!uint pos;            // per instruction: index in order
     Vec!uint iend;           // per instruction: last position where its value is needed
+    Vec!ubyte hint;
     Vec!uint want, takenUntil;
     Vec!uint rend;           // per phi: last real use, before the extension over its loop
     Vec!ubyte regOf;         // per instruction: register (floating point registers as fpBase + n), or NOREG
@@ -44,6 +45,7 @@ __gshared
     uint frameSize, usedCallee, usedCalleeF, spillBase, nSpill, npush;
     // the target's registers: general registers are numbered below fpBase, floating point registers from it
     uint gpCallerSaved, gpCalleeSaved, fpCallerSaved, fpCalleeSaved;
+    bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
 }
 
@@ -108,6 +110,15 @@ void layout()
         {   // a compare whose only use is the branch of its block is emitted with the branch
             const c = blk.cond;
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi && !(ins[c].fl & Fhoisted)) ins[c].fl |= Ffused;
+        }
+        // (x & constant) compared with zero: the compare tests the bits
+        if (fuseTests) foreach (v; blk.first .. blk.last)
+        {
+            auto c = &ins[v];
+            if (c.op != Op.cmp || !(c.fl & Flive) || (c.fl & Fhoisted) || (c.c != Cond.eq && c.c != Cond.ne) || (c.ty != Ty.i32 && c.ty != Ty.i64)) continue;
+            if (!isConst(c.b) || constVal(c.b) != 0) continue;
+            auto a = &ins[c.a];
+            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi) a.fl |= Ffused;
         }
         // a load whose only use is the next instruction becomes that instruction's memory operand
         foreach (v; blk.first .. blk.last)
@@ -274,6 +285,45 @@ void regalloc()
     // want[v]: the phi that v (eventually, through two-address destinations) flows into
     want.setLen(ins.n); takenUntil.setLen(ins.n);
     foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
+    // hint[v]: the register the only use of v needs it in (an argument of a call, the function's result)
+    hint.setLen(ins.n);
+    foreach (v; 0 .. ins.n) hint[v] = NOREG;
+    foreach (p; 0 .. order.n)
+    {
+        const v = order[p];
+        if (v == none)
+        {
+            continue;
+        }
+        if (ins[v].op != Op.call) continue;
+        for (uint k = 0; k < ins[v].b; k += 2)
+        {
+            const o = args[ins[v].a + k], r = args[ins[v].a + k + 1];
+            if (r < 64 && !isVirtual(ins[o].op) && uses[o] == 1) hint[o] = cast(ubyte)r;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        if (blk.term != Term.retv) continue;
+        if (retReg1 != noReg && !isVirtual(ins[blk.cond].op) && uses[blk.cond] == 1) hint[blk.cond] = retReg1;
+        if (blk.retHi != none && retReg2 != noReg && !isVirtual(ins[blk.retHi].op) && uses[blk.retHi] == 1) hint[blk.retHi] = retReg2;
+    }
+    // a constant kept in a register gives it up when registers run out: its uses make it again
+    bool isKept(uint w) { return ins[w].op == Op.kreg || ins[w].op == Op.greg; }
+    bool evictKept(uint v, bool flt, bool crossing)
+    {
+        foreach (k; 0 .. nact)
+        {
+            const w = act[k];
+            const r = regOf[w];
+            if (!isKept(w) || (r >= fpBase) != flt) continue;
+            if (crossing && !(((flt ? fpCalleeSaved : gpCalleeSaved) >> (flt ? r - fpBase : r)) & 1)) continue;
+            regOf[v] = r; regOf[w] = NOREG; act[k] = v;
+            return true;
+        }
+        return false;
+    }
     foreach (p; 0 .. order.n)
     {
         const v = order[p];
@@ -323,6 +373,7 @@ void regalloc()
             const fcand = crossing ? fpFree & fpCalleeSaved : fpFree;
             if (!fcand)
             {
+                if (isKept(v) || evictKept(v, true, crossing)) continue;
                 // spill the active float value that ends last if it outlives this one
                 uint best = none;
                 foreach (k; 0 .. nact)
@@ -341,6 +392,8 @@ void regalloc()
             }
             uint hint = NOREG;
             if (i.op == Op.param && i.c >= fpBase && i.c < fpBase + 32 && (fcand >> (i.c - fpBase)) & 1) hint = i.c;
+            if (.hint[v] != NOREG && .hint[v] >= fpBase && (fcand >> (.hint[v] - fpBase)) & 1) hint = .hint[v];
+            else
             if (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp && !isVirtual(ins[i.a].op) && regOf[i.a] >= fpBase && regOf[i.a] != NOREG && (fcand >> (regOf[i.a] - fpBase)) & 1) hint = regOf[i.a];
             const r = hint != NOREG ? hint : cast(ubyte)(fpBase + ((fcand & fpCallerSaved) ? bsfU(fcand & fpCallerSaved) : bsfU(fcand)));
             fpFree &= ~(1u << (r - fpBase));
@@ -369,8 +422,9 @@ void regalloc()
         if (cand)
         {
             uint r = NOREG;
-            // prefer the register of an operand that dies here, or the incoming argument register
-            if (i.op == Op.phi)
+            // prefer the register its use needs, the register of an operand that dies here, or the incoming argument register
+            if (hint[v] < fpBase && (cand >> hint[v]) & 1) r = hint[v];
+            else if (i.op == Op.phi)
             {
                 foreach (k; 0 .. i.b) { const o = phiops[i.a + k]; if (!isVirtual(ins[o].op) && pos[o] < p && regOf[o] < fpBase && (cand >> regOf[o]) & 1) { r = regOf[o]; break; } }
             }
@@ -386,6 +440,7 @@ void regalloc()
             regOf[v] = cast(ubyte)r; act[nact++] = v;
             continue;
         }
+        if (isKept(v) || evictKept(v, false, crossing)) continue;
         uint best = none;
         foreach (k; 0 .. nact)
         {

@@ -42,7 +42,7 @@ enum uint a64FpCalleeSaved = 0x0000_FF00;       // v8..v15 (their low halves)
 struct Reloc { uint at; void* sym; ubyte kind; }    // kind 0: call, 1: page of the address (adrp), 2: offset in the page
 /// A branch to resolve
 struct Fix { uint at; uint tgt; ubyte kind; }
-enum : ubyte { FixCond = 1, FixLocal = 2 }          // 19 bit displacement, not 26; tgt is a code position, not a block
+enum : ubyte { FixCond = 1, FixLocal = 2, FixTest = 4 }          // 19 bit displacement, not 26; tgt is a code position, not a block
 struct Cfa { uint at; ubyte kind; ubyte reg; int off; }     // kind 0: the CFA is reg + off; 1: reg is saved at CFA + off
 
 __gshared
@@ -50,6 +50,8 @@ __gshared
     Vec!Fix fixups;
     Vec!Reloc relocs;
     Vec!Cfa cfas;
+    bool useTbz;
+    Vec!uint stubs;         // landing pads with moves: handler, offset, length of the moves
     Vec!uint ehStub;        // per block: the landing pad without moves that leads to it, or none
     uint saveSize;          // frame record and saved registers
     bool needRecord;
@@ -273,8 +275,9 @@ Mem addrMem(uint base, int off)
 immutable ubyte[10] ccTab = [0, 1, 11, 13, 12, 10, 3, 9, 8, 2];
 
 /// What a branch tests: a condition on the flags (kind 0), a register being zero (1) or not zero (2)
-struct JC { ubyte kind; ubyte cc; ubyte reg; bool w; }
-JC jcNot(JC j) { if (j.kind == 0) j.cc ^= 1; else j.kind = cast(ubyte)(3 - j.kind); return j; }
+/// a bit of a register being clear (3) or set (4)
+struct JC { ubyte kind; ubyte cc; ubyte reg; bool w; ubyte bit; }
+JC jcNot(JC j) { if (j.kind == 0) j.cc ^= 1; else j.kind = cast(ubyte)((j.kind <= 2 ? 3 : 7) - j.kind); return j; }
 
 /// The value of v extended from its 8 or 16 bits, in scratch
 uint extNarrow(uint r, ubyte ty, bool signed, uint scratch)
@@ -311,11 +314,30 @@ JC emitCmp(uint v, bool forBranch)
     const w = i.ty == Ty.i64;
     const narrow = i.ty == Ty.i8 || i.ty == Ty.i16;
     const signed = cond >= Cond.lt && cond <= Cond.ge;
+    if (ins[i.a].op == Op.and && (ins[i.a].fl & Ffused))
+    {   // test bits
+        const x = gp(ins[i.a].a, TA);
+        const ulong mask = w ? constVal(ins[i.a].b) : cast(uint)constVal(ins[i.a].b);
+        if (forBranch && useTbz && mask && !(mask & (mask - 1)))
+        {
+            ubyte bit = 0;
+            while (!((mask >> bit) & 1)) bit++;
+            return JC(cond == Cond.eq ? 3 : 4, 0, cast(ubyte)x, w, bit);
+        }
+        if (!logImm(3, w, ZR, x, mask))
+        {
+            movImm(TB, mask);
+            w32(sf(w) | 0x6A00001F | (TB << 16) | (x << 5));
+        }
+        return jc;
+    }
     uint a = gp(i.a, TA);
     if (narrow) a = extNarrow(a, i.ty, signed, TA);
     if (isConst(i.b))
     {
         long c = sconstVal(i.b);
+        if (c == 0 && forBranch && useTbz && !narrow && (cond == Cond.lt || cond == Cond.ge))
+            return JC(cond == Cond.ge ? 3 : 4, 0, cast(ubyte)a, w, w ? 63 : 31);
         if (narrow && !signed) c &= i.ty == Ty.i8 ? 0xFF : 0xFFFF;
         if (c == 0 && forBranch && (cond == Cond.eq || cond == Cond.ne))
             return JC(cond == Cond.eq ? 1 : 2, 0, cast(ubyte)a, w);
@@ -425,9 +447,11 @@ void jmpTo(uint blk) { fixups.push(Fix(code.n, thread(blk), 0)); w32(0x14000000)
 __gshared uint patchAt = none;
 void jcc(JC jc, uint blk)
 {
-    if (blk == none) patchAt = fixups.push(Fix(code.n, none, FixCond | FixLocal));
-    else fixups.push(Fix(code.n, thread(blk), FixCond));
+    const fk = jc.kind >= 3 ? FixTest : FixCond;
+    if (blk == none) patchAt = fixups.push(Fix(code.n, none, fk | FixLocal));
+    else fixups.push(Fix(code.n, thread(blk), fk));
     if (jc.kind == 0) w32(0x54000000 | jc.cc);
+    else if (jc.kind >= 3) w32((jc.kind == 3 ? 0x36000000 : 0x37000000) | ((jc.bit >> 5) << 31) | ((jc.bit & 31) << 19) | jc.reg);
     else w32(sf(jc.w) | (jc.kind == 1 ? 0x34000000 : 0x35000000) | jc.reg);
 }
 void patchHere() { fixups[patchAt].tgt = code.n; patchAt = none; }
@@ -439,7 +463,12 @@ void resolveJumps()
         const t = (f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt];
         const d = (cast(int)t - cast(int)f.at) >> 2;
         uint* p = cast(uint*)(code.p + f.at);
-        if (f.kind & FixCond)
+        if (f.kind & FixTest)
+        {
+            if (d < -(1 << 13) || d >= (1 << 13)) { bail("branch range"); return; }
+            *p |= (d & 0x3FFF) << 5;
+        }
+        else if (f.kind & FixCond)
         {
             if (d < -(1 << 18) || d >= (1 << 18)) { bail("branch range"); return; }
             *p |= (d & 0x7FFFF) << 5;
@@ -493,7 +522,7 @@ void emitIns(uint v)
     const dbl = ty == Ty.f64 ? 0x400000 : 0;
     switch (i.op)
     {
-    case Op.param: case Op.phi: return;
+    case Op.param: case Op.phi: case Op.konst: case Op.globaddr: return;
     case Op.ehreg: resultFrom(v, i.c); return;
     case Op.kreg:
     {
@@ -921,6 +950,7 @@ void emit()
      */
     ehStub.setLen(B.n);
     foreach (b; 0 .. B.n) ehStub[b] = none;
+    stubs.n = 0;
     foreach (ref es; ehSites[])
     {
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
@@ -928,8 +958,22 @@ void emit()
         if (!mv && ehStub[es.handler] != none) { es.lpad = ehStub[es.handler]; continue; }
         es.lpad = code.n;
         if (!mv) ehStub[es.handler] = code.n;
+        const nr = relocs.n, nf = fixups.n;
         movRR(TIDX, X0); movRR(TBASE, X1);
         if (mv) phiMoves(es.blk, es.handler);
+        if (mv && nr == relocs.n && nf == fixups.n)
+        {   // the same moves as an earlier landing pad of this handler?
+            const len = code.n - es.lpad;
+            bool same = false;
+            for (uint k = 0; k + 3 <= stubs.n; k += 3)
+            {
+                if (stubs[k] != es.handler || stubs[k + 2] != len) continue;
+                import core.stdc.string : memcmp;
+                if (memcmp(code.p + stubs[k + 1], code.p + es.lpad, len) == 0) { code.n = es.lpad; es.lpad = stubs[k + 1]; same = true; break; }
+            }
+            if (same) continue;
+            stubs.push(es.handler); stubs.push(es.lpad); stubs.push(len);
+        }
         jmpTo(es.handler);
     }
     resolveJumps();
@@ -1028,11 +1072,19 @@ public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
     fpCallerSaved = a64FpCallerSaved; fpCalleeSaved = a64FpCalleeSaved; fuseLoads = false;
+    fuseTests = true;
     code.n = 0;
     keepConstants();
     layout();
+    useTbz = order.n < 1500;        // test-and-branch reaches 32 KB
     liveness();
     regalloc();
+    // the constants that did not get a register are made where they are used
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG) i.op = i.op == Op.kreg ? Op.konst : Op.globaddr;
+    }
     emit();
 }
 
