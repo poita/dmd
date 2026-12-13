@@ -502,6 +502,8 @@ private bool noReload()
     return noReloadInit != 0;
 }
 
+private uint spanOf(uint v) { return iend[v] > pos[v] ? iend[v] - pos[v] : 1; }
+
 /// the cost of keeping v in a frame slot: its uses and its definition, weighted by loop depth
 private uint spillCost(uint v)
 {
@@ -582,8 +584,8 @@ void regalloc()
     bool cheaperSpill(uint a, uint b)
     {
         if (!noSpillW)
-        {
-            const ca = spillCost(a), cb = spillCost(b);
+        {   // per position it frees: a value needed only briefly frees almost nothing
+            const ca = cast(ulong)spillCost(a) * spanOf(b), cb = cast(ulong)spillCost(b) * spanOf(a);
             if (ca != cb) return ca < cb;
         }
         return iend[a] > iend[b];

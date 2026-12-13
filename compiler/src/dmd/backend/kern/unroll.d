@@ -28,7 +28,7 @@ private __gshared
 }
 
 enum unrollMaxTrips = 8;
-enum unrollMaxIns = 256;
+enum unrollMaxIns = 384;
 enum unrollMaxBlocks = 64;
 
 /// The value of v in the copy being made

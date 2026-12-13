@@ -3157,7 +3157,6 @@ bool promoteFrameObjects()
                 int aoff;
                 if (op == Op.add && pObjOf(v, aoff) != none) continue;
             }
-            if (promoteWhy) printf("PROMOTE other use %%%u op %d a %%%u b %%%u\n", v, op, resolve(i.a), resolve(i.b));
             pOperands(v, &reject);
         }
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)

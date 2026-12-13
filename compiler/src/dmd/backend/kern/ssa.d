@@ -1678,7 +1678,16 @@ bool ifConvert()
         for (uint steps = 0; ; steps++)
         {
             auto b = &B[a];
-            if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || b.hoistHead != none || a == x || steps > 3) return none;
+            if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || (b.hoistHead != none && !haveSelF) || a == x || steps > 3) return none;
+            // (what an earlier if-conversion put at the end of the block: selects and what they need)
+            for (uint h = b.hoistHead; h != none; h = hoistNext[h])
+            {
+                const op = ins[h].op;
+                if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
+                const hok = op == Op.sel || op == Op.fcmp || op == Op.cmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub ||
+                    (op >= Op.add && op <= Op.zext && op != Op.mul && op != Op.umulh && op != Op.smulh && op != Op.bsf && op != Op.bsr);
+                if (!hok || ++n > max) return none;
+            }
             foreach (v; b.first .. b.last)
             {
                 auto i = &ins[v];
@@ -1686,7 +1695,7 @@ bool ifConvert()
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
                 if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
                 // (and with selects of floating point values, the cheap float operations: an absolute value, a difference)
-                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub);
+                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fcmp || op == Op.sel);
                 if (!fok && (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr)) return none;
                 if (++n > max) return none;
             }
@@ -1708,6 +1717,16 @@ bool ifConvert()
                 if (B[x].hoistTail == none) B[x].hoistHead = v; else hoistNext[B[x].hoistTail] = v;
                 B[x].hoistTail = v;
             }
+            for (uint h = b.hoistHead; h != none; )
+            {
+                const nx = hoistNext[h];
+                blockOf[h] = x; hoistNext[h] = none;
+                if (B[x].hoistTail == none) B[x].hoistHead = h; else hoistNext[B[x].hoistTail] = h;
+                B[x].hoistTail = h;
+                h = nx;
+            }
+            b = &B[a];
+            b.hoistHead = b.hoistTail = none;
             if (a == last) break;
         }
     }
