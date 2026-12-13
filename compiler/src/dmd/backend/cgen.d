@@ -268,6 +268,10 @@ struct Fixup
 
 private __gshared Barray!Fixup fixups;
 
+/// Called with each function Symbol the first time it is referenced while it has no
+/// definition in the object file, when set
+public __gshared void function(Symbol*) nothrow @system reachHook;
+
 /****************************
  * Add to the fix list.
  */
@@ -278,6 +282,11 @@ size_t addtofixlist(Symbol* s,targ_size_t offset,int seg,targ_size_t val,int fla
 
         //printf("addtofixlist(%p '%s')\n",s,s.Sident.ptr);
         //assert(I32 || flags); // add AArch64
+        if (reachHook && !(s.Sflags & SFLreached) && tyfunc(s.ty()))
+        {
+            s.Sflags |= SFLreached;
+            reachHook(s);
+        }
         Fixup* f = fixups.push();
         f.sym = s;
         f.offset = offset;

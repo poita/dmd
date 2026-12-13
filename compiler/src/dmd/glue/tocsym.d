@@ -659,6 +659,7 @@ Symbol* toSymbol(Dsymbol s)
     if (auto csym = cast(Symbol*)s.csym)
         return csym;
 
+    reachLocal(s);
     scope ToSymbol v = new ToSymbol();
     s.accept(v);
     s.csym = v.result;
@@ -758,6 +759,7 @@ Symbol* toVtblSymbol(ClassDeclaration cd, bool genCsymbol = true)
 {
     if (!cd.vtblsym || !cd.vtblsym.csym)
     {
+        reachLocal(cd);
         if (!cd.csym && genCsymbol)
             toSymbol(cd);
 
@@ -780,6 +782,7 @@ Symbol* toInitializer(EnumDeclaration ed)
 {
     if (!ed.sinit)
     {
+        reachLocal(ed);
         auto stag = fake_classsym(Id.ClassInfo);
         assert(ed.ident);
         auto s = toSymbolX(ed, "__init", SC.extern_, stag.Stype, "Z");
@@ -801,6 +804,7 @@ Symbol* toInitializer(AggregateDeclaration ad)
     //printf("toInitializer() %s\n", ad.toChars());
     if (!ad.sinit)
     {
+        reachLocal(ad);
         static structalign_t alignOf(Type t)
         {
             const explicitAlignment = t.alignment();
