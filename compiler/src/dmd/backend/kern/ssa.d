@@ -623,7 +623,7 @@ uint ext(Op op, ubyte ty, uint a, uint fromBits)
         // the bits are clear already
         if (op == Op.zext && j.op == Op.and && isConst(j.b) && fromBits < 64 && (constVal(j.b) >> fromBits) == 0) return a;
         // narrow loads are zero-extended to the full register by the emitter
-        if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) == fromBits && fromBits < 64) return a;
+        if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) <= fromBits && fromBits < 64) return a;
         // so are the results of comparisons
         if (op == Op.zext && (j.op == Op.cmp || j.op == Op.fcmp)) return a;
     }
@@ -1058,7 +1058,7 @@ private bool storeClobbers(uint k, uint base, int off, uint size)
 }
 
 private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory
-private __gshared bool kernNoLoadCse;
+private __gshared bool kernNoLoadCse, kernNoRefold;
 
 /// Does the load v of block x read what the earlier load w of the same address read, or the earlier store w there wrote?
 private bool loadAvailable(uint w, uint v, uint x)
@@ -1561,6 +1561,58 @@ private bool loopKeeps(uint L, uint base, int off, uint size)
 /// One forward pass in reverse postorder: operands are resolved, pure instructions are value numbered
 /// against the dominator tree, and loop-invariant ones move to the preheader of the outermost loop they are invariant in.
 /// So does a load that a loop makes each time round, of what the loop does not write.
+/* What the pure instruction v is, now that its operands are known better than when it was made (a
+ * variable of an unrolled loop is a constant in each copy): a constant or one of its operands, else none.
+ * Only constants are made here, which have no place.
+ */
+private uint foldedValue(uint v)
+{
+    const op = ins[v].op, ty = ins[v].ty;
+    const a = ins[v].a, b = ins[v].b;
+    if (op >= Op.add && op <= Op.ror)
+    {
+        if (isFloat(ty) || ty == Ty.none) return none;
+        const ca = isConst(a), cb = isConst(b);
+        if (!ca && !cb) return none;
+        const bits = 8u << (ty & 3);
+        const ulong mask = bits == 64 ? ulong.max : (1UL << bits) - 1;
+        const shift = op >= Op.shl;
+        if (ca && cb)
+        {
+            const y = constVal(b) & mask;
+            if (shift && y >= bits) return none;
+            if (op == Op.rol || op == Op.ror)
+            {   // (binop does not fold these, and what it makes instead must not be found by the value numbering)
+                const x = constVal(a) & mask;
+                const n = cast(uint)(op == Op.rol ? y : (bits - y) % bits);
+                return konst(ty, n ? (x << n | x >> (bits - n)) & mask : x);
+            }
+            return binop(op, ty, a, b);
+        }
+        if (cb)
+        {
+            const y = constVal(b) & mask;
+            if (y == 0) return op == Op.mul || op == Op.and ? konst(ty, 0) : a;
+            if (y == 1 && op == Op.mul) return a;
+            if (y == mask && op == Op.and) return a;
+            return none;
+        }
+        const x = constVal(a) & mask;
+        if (x == 0) return op == Op.add || op == Op.or || op == Op.xor ? b : op == Op.sub ? none : konst(ty, 0);
+        if (x == 1 && op == Op.mul) return b;
+        if (x == mask && op == Op.and) return b;
+        return none;
+    }
+    if (op == Op.sext || op == Op.zext)
+        return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
+    if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))
+    {
+        const r = cmpop(cast(Cond)ins[v].c, ty, a, b);
+        return isConst(r) ? r : none;
+    }
+    return none;
+}
+
 void gvnLicm()
 {
     alwaysRun.setLen(B.n); loopWrites.setLen(B.n);
@@ -1587,7 +1639,7 @@ void gvnLicm()
     {
         import core.stdc.stdlib : getenv;
         __gshared bool inited;
-        if (!inited) { inited = true; kernNoLoadCse = getenv("DMD_KERN_NOLOADCSE") !is null; }
+        if (!inited) { inited = true; kernNoLoadCse = getenv("DMD_KERN_NOLOADCSE") !is null; kernNoRefold = getenv("DMD_KERN_NOREFOLD") !is null; }
     }
     foreach (ri; 0 .. rpoList.n)
     {
@@ -1656,6 +1708,12 @@ void gvnLicm()
                 continue;
             }
             if (!isPureOp(op)) continue;
+            if (!kernNoRefold)
+            {
+                const f = foldedValue(v);
+                i = &ins[v];        // (a constant may have been made)
+                if (f != none && f != v) { i.op = Op.copy; i.a = f; continue; }
+            }
             // value numbering
             uint h = hashKey(op, i.ty, i.a, i.b, i.c);
             bool replaced = false;

@@ -537,18 +537,30 @@ private bool rotate(uint h)
     const exitSingle = B[exit_].npred == 1;
     // is v a value of the header?
     bool ofHeader(uint v) { v = resolve(v); return v != none && !isVirtual(ins[v].op) && blockOf[v] == h; }
-    // where a use in block b (for an operand of a phi: the block it comes from) finds the value: 0 as it is, 1 body, 2 exit, 3 nowhere
-    uint where(uint b)
+    /* where a use in block b (for an operand of a phi: the block it comes from) finds the value:
+     * 0 as it is, 1 body, 2 exit, 3 nowhere. Found for every block at once, in reverse postorder:
+     * a block the exit dominates has an immediate dominator that the exit dominates, or is the exit
+     */
+    whereOf.setLen(B.n);
+    foreach (b; 0 .. B.n) whereOf[b] = 3;
+    const exitRpo = B[exit_].rpo;
+    foreach (ri; 0 .. rpoList.n)
     {
-        if (b == h) return 0;
-        if (inLoop[b]) return 1;
-        if (exitSingle && dominates(exit_, b)) return 2;
-        // left from inside the body: all ways there come from the body
-        if (b == exit_) return 3;
-        for (uint e = B[b].predHead; e != none; e = edges[e].next)
-            if (B[edges[e].from].reach && (!inLoop[edges[e].from] || edges[e].from == h)) return 3;
-        return 1;
+        const b = rpoList[ri];
+        ubyte w;
+        if (b == h) w = 0;
+        else if (inLoop[b]) w = 1;
+        else if (exitSingle && ri >= exitRpo && (b == exit_ || whereOf[B[b].idom] == 2)) w = 2;
+        else if (b == exit_) w = 3;
+        else
+        {   // left from inside the body: all ways there come from the body
+            w = 1;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+                if (B[edges[e].from].reach && (!inLoop[edges[e].from] || edges[e].from == h)) { w = 3; break; }
+        }
+        whereOf[b] = w;
     }
+    uint where(uint b) { return whereOf[b]; }
     // can every use of the header's values be given its value?
     foreach (ri; 0 .. rpoList.n)
     {
@@ -569,7 +581,7 @@ private bool rotate(uint h)
                 else if (where(pr) == 3) return false;
             }
         }
-        if (wb != 3) continue;
+        if (wb != 3 || ri < hb.rpo) continue;      // (what comes before the header uses its values in phis only)
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
@@ -648,6 +660,7 @@ private bool rotate(uint h)
         return exitPhi[v];
     }
     const nrpo = rpoList.n;
+    const hrpo = B[h].rpo;
     foreach (ri; 0 .. nrpo)
     {
         const b = rpoList[ri];
@@ -666,7 +679,7 @@ private bool rotate(uint h)
                 phiops[ins[p].a + n] = nv;
             }
         }
-        if (b == h) continue;
+        if (b == h || ri < hrpo) continue;
         foreach (v; blk.first .. blk.last)
         {
             if (v >= nins || blockOf[v] != b) continue;
@@ -715,18 +728,35 @@ bool rotateLoops(bool first)
     const n0 = rotTried.n;
     rotTried.setLen(B.n);
     foreach (k; n0 .. B.n) rotTried[k] = 0;
-    foreach (ri; 0 .. rpoList.n)
+    /* Several loops are rotated before the control flow graph is analyzed again, in reverse postorder,
+     * as long as what is known of a loop still holds: not the loops inside or around one that was
+     * rotated, nor one next to a block made since. Those wait for the next round.
+     */
+    const nb0 = B.n;
+    const nrpo = rpoList.n;
+    uint done = 0, skipUntil = 0;
+    foreach (ri; 0 .. nrpo)
     {
         const b = rpoList[ri];
         if (B[b].loop != b || rotTried[b]) continue;
+        if (done)
+        {
+            if (ri <= skipUntil) continue;
+            bool fresh = B[b].s0 >= nb0 || B[b].s1 >= nb0;
+            for (uint e = B[b].predHead; e != none && !fresh; e = edges[e].next)
+                fresh = edges[e].from >= nb0;
+            if (fresh) continue;
+        }
         rotTried[b] = 1;        // each header is looked at once: a rotated loop has its test at the bottom
         const outer = loopParent[b];
+        const end = loopEnd[b];
         if (rotate(b))
         {
             for (uint L = outer, k = 0; L != none && k < 8; L = loopParent[L], k++) rotTried[L] = 0;    // may qualify now
-            return true;
+            if (end > skipUntil) skipUntil = end;
+            if (++done == 64) break;
         }
     }
-    return false;
+    return done != 0;
 }
-private __gshared Vec!ubyte rotTried;
+private __gshared Vec!ubyte rotTried, whereOf;

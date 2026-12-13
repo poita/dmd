@@ -34,6 +34,7 @@ nothrow:
 enum uint inlineMaxIns = 48;        // instructions of a body that is kept
 enum uint inlineMaxBlocks = 12;
 enum uint inlineMaxObjs = 8;
+enum uint inlineMaxLeaf = 80;       // instructions of a kept body that makes no calls but to report a failure
 enum uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls
 enum uint inlineBudget = 1500;      // instructions added to one function
 
@@ -66,10 +67,15 @@ struct SavedBody
     uint cost;
     ubyte retReg1, retReg2;
     bool hasCalls;
+    uint objGen;            // refers to a static symbol of the object file with this number, else 0
 }
+
+/// The number of the object file being written: a static symbol can only be referred to from its own
+__gshared uint kernObjGen = 1;
 
 __gshared
 {
+    private bool usesStatic;
     private Vec!uint num;           // per instruction of the function: its number in the body, or none
     private Vec!uint vmap;          // per instruction of the body: the value in the function inlined into
     private Vec!uint bmap;
@@ -170,7 +176,10 @@ private const(char)* saveBody2(Symbol* sfunc)
     tmp.n = 0;                  // the instructions in order
     uint cost = 0, nphiops = 0, nargs = 0, ncalls = 0, nsw = 0, npreds = 0, nret = 0;
     bool hasCalls = false;
+    bool tlsCalls = false;
+    uint coldCalls = 0;         // calls in blocks that do not return
     bool bad = false;
+    usesStatic = false;
     void take(uint v)
     {
         auto i = &ins[v];
@@ -182,8 +191,8 @@ private const(char)* saveBody2(Symbol* sfunc)
             case Op.globaddr: case Op.tlsaddr:
             {   // a static cannot be reached from another object file
                 const sc = (cast(Symbol*)cast(size_t)(i.b | (cast(ulong)i.c << 32))).Sclass;
-                if (sc == SC.locstat || sc == SC.static_) { bad = true; return; }
-                if (i.op == Op.tlsaddr) { cost++; hasCalls = true; }     // (the address comes from a call)
+                if (sc == SC.locstat || sc == SC.static_) usesStatic = true;
+                if (i.op == Op.tlsaddr) { cost++; hasCalls = true; tlsCalls = true; }     // (the address comes from a call)
                 break;
             }
             case Op.frameaddr:
@@ -195,7 +204,7 @@ private const(char)* saveBody2(Symbol* sfunc)
                 if (calls[i.c].sym)
                 {
                     const sc = (cast(Symbol*)calls[i.c].sym).Sclass;
-                    if (sc == SC.locstat || sc == SC.static_) { bad = true; return; }
+                    if (sc == SC.locstat || sc == SC.static_) usesStatic = true;
                 }
                 nargs += i.b; ncalls++; hasCalls = true; cost += 3;
                 break;
@@ -219,6 +228,7 @@ private const(char)* saveBody2(Symbol* sfunc)
     foreach (c; 0 .. heads.n)
     {
         const first = tmp.n;
+        const calls0 = ncalls;
         uint epoch = 0, bi = rpoList[heads[c]];
         for (uint e = B[bi].predHead; e != none; e = edges[e].next)
             if (B[edges[e].from].reach) npreds++;
@@ -253,7 +263,8 @@ private const(char)* saveBody2(Symbol* sfunc)
             default: bad = true; break;
         }
         if (bad) return "instruction";
-        if (cost > (heads.n == 1 && !hasCalls ? inlineMaxStraight : inlineMaxIns)) return "cost";
+        if (blk.term == Term.exit) coldCalls += ncalls - calls0;     // (the call that reports a failed check)
+        if (cost > (ncalls == coldCalls && !tlsCalls ? (heads.n == 1 ? inlineMaxStraight : inlineMaxLeaf) : inlineMaxIns)) return "cost";
     }
     if (bad) return "instruction"; if (!nret) return "no return";
     // every operand must have a number: a value that is not live would have none
@@ -266,6 +277,7 @@ private const(char)* saveBody2(Symbol* sfunc)
 
     auto sb = alloc!SavedBody(1);
     *sb = SavedBody.init;
+    sb.objGen = usesStatic ? kernObjGen : 0;
     sb.nins = tmp.n; sb.ins = alloc!Ins(tmp.n);
     sb.nblk = heads.n; sb.blks = alloc!SBlk(heads.n);
     sb.preds = alloc!uint(npreds);
@@ -425,6 +437,11 @@ void inlineCalls()
             if (!sb || sb.cost > budget)
             {
                 if (inlLog) printf("INL %s: %s %s\n", funcsym_p.Sident.ptr, sf.Sident.ptr, sb ? "over budget".ptr : "no body".ptr);
+                continue;
+            }
+            if (sb.objGen && sb.objGen != kernObjGen)
+            {
+                if (inlLog) printf("INL %s: %s has statics of another object file\n", funcsym_p.Sident.ptr, sf.Sident.ptr);
                 continue;
             }
             const t = expand(v, bi, sb);

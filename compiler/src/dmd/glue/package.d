@@ -2527,6 +2527,10 @@ private void obj_start(ref OutBuffer objbuf, const(char)* srcfile)
     rtlsym_reset();
     clearStringTab();
     objmod = Obj.initialize(&objbuf, srcfile, null);
+    {
+        import dmd.backend.kern.inl : kernObjGen;
+        kernObjGen++;       // bodies kept for inlining that refer to statics of the last object file are not for this one
+    }
 
     OutBuffer buf;
     buf.write("DMD ");
