@@ -981,7 +981,7 @@ __gshared BStat bstat; __gshared int bstatOn = -1;
     with (bstat) fprintf(stderr, "BSTAT funcs %llu optfuncs %llu elemsPre %llu elemsPost %llu blkPre %llu blkPost %llu bytes %llu  cyc: pre %llu opt %llu cg %llu post %llu\n",
         nFunc, nOptFunc, nElemPre, nElemPost, nBlkPre, nBlkPost, nBytes, tPre, tOpt, tCg, tPost);
 }
-@trusted ulong bstatTsc() nothrow { import core.sys.posix.time; timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1_000_000_000UL + ts.tv_nsec; }
+@trusted ulong bstatTsc() nothrow { import core.time : MonoTime; return MonoTime.currTime.ticks; }
 
 @trusted private
 void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)

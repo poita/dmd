@@ -160,7 +160,37 @@ TI tinfo(tym_t ety, type* et)
         default: return TI(K.bad, Ty.none, 0);
     }
 }
-TI tinfo(elem* e) { return tinfo(e.Ety, e.ET); }
+TI tinfo(elem* e)
+{
+    const tyb = tybasic(e.Ety);
+    if ((tyb == TYstruct || tyb == TYarray) && !e.ET)
+    {
+        /* An aggregate without its type, as an instance of a class on the stack:
+         * the size is that of the variable or of what is assigned
+         */
+        switch (e.Eoper)
+        {
+            case OPvar:
+            {
+                auto t = e.Vsym.Stype;
+                const tb = tybasic(t.Tty);
+                if (e.Voffset == 0 && (tb == TYstruct || tb == TYarray))
+                    return TI(K.agg, Ty.i64, cast(uint)type_size(t));
+                break;
+            }
+            case OPeq: case OPstreq:
+            {
+                const ti = tinfo(e.E1);
+                return ti.kind == K.agg ? ti : tinfo(e.E2);
+            }
+            case OPcomma:
+                return tinfo(e.E2);
+            default:
+                break;
+        }
+    }
+    return tinfo(e.Ety, e.ET);
+}
 
 ubyte ityOfSize(uint sz) { switch (sz) { case 1: return Ty.i8; case 2: return Ty.i16; case 4: return Ty.i32; default: return Ty.i64; } }
 
@@ -556,7 +586,12 @@ private V readLvalue(elem* e, out Addr addr, out bool isVar)
         case K.int_: case K.flt: r.lo = load(ti.ty, addr); break;
         case K.pair: r.lo = load(Ty.i64, addr); r.hi = load(Ty.i64, Addr(addr.base, addr.off + 8)); break;
         case K.agg: r.lo = joinAddr(addr); r.addr = true; break;
-        case K.void_: case K.bad: bail("type of lvalue"); break;
+        case K.void_: bail("type of lvalue"); break;
+        case K.bad:
+            // an aggregate of a size known to what it is assigned to
+            if (tybasic(e.Ety) == TYstruct || tybasic(e.Ety) == TYarray) { r.lo = joinAddr(addr); r.addr = true; }
+            else bail("type of lvalue");
+            break;
     }
     if (vol) clobberMemory();
     return r;
