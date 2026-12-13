@@ -155,6 +155,52 @@ __gshared size_t heappos = CHUNK_SIZE;
 __gshared void* heapp;
 __gshared size_t heapTotal = 0; // Total amount of memory allocated using malloc
 
+/* The chunks are never freed and nearly all of each is used, so on Linux they are cut from
+ * regions the kernel is asked to back with huge pages: the page faults of 4 KB pages are
+ * a tenth of the time of a compilation otherwise.
+ */
+version (linux) version (X86_64) version = HugeChunks;
+
+version (HugeChunks)
+{
+    private extern (C) void* mmap(void*, size_t, int, int, int, long) nothrow @nogc;
+    private extern (C) int madvise(void*, size_t, int) nothrow @nogc;
+    private __gshared size_t regionPos, regionEnd;
+    private __gshared bool regionFailed;
+
+    void* chunkAlloc() nothrow @nogc
+    {
+        enum HUGE = 2 << 20;
+        enum REGION = 32 << 20;
+        enum CHUNK = CHUNK_SIZE + 64;
+        if (regionPos + CHUNK > regionEnd && !regionFailed)
+        {
+            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+            void* p = mmap(null, REGION + HUGE, 1 | 2, 2 | 0x20, -1, 0);
+            if (p is cast(void*)-1)
+                regionFailed = true;
+            else
+            {
+                regionPos = (cast(size_t)p + HUGE - 1) & ~cast(size_t)(HUGE - 1);
+                regionEnd = regionPos + REGION;
+                madvise(cast(void*)regionPos, REGION, 14);     // MADV_HUGEPAGE
+            }
+        }
+        if (regionPos + CHUNK > regionEnd)
+            return Mem.check(malloc(CHUNK_SIZE));
+        void* r = cast(void*)regionPos;
+        regionPos += CHUNK;
+        return r;
+    }
+}
+else
+{
+    void* chunkAlloc() nothrow @nogc
+    {
+        return Mem.check(malloc(CHUNK_SIZE));
+    }
+}
+
 private void* _allocmemoryNoFree(size_t m_size, size_t alignment) nothrow @nogc
 {
     size_t pos = (heappos + alignment - 1) & -alignment;
@@ -171,7 +217,7 @@ private void* _allocmemoryNoFree(size_t m_size, size_t alignment) nothrow @nogc
         return Mem.check(malloc(m_size));
     }
 
-    heapp = Mem.check(malloc(CHUNK_SIZE));
+    heapp = chunkAlloc();
     heapTotal += CHUNK_SIZE;
     heappos = m_size;
     return heapp;
