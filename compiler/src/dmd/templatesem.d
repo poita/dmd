@@ -8319,9 +8319,8 @@ private __gshared int feDepth;
 
 private ulong feNow() nothrow @nogc @trusted
 {
-    import core.sys.posix.time : clock_gettime, timespec, CLOCK_MONOTONIC;
-    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1_000_000_000UL + t.tv_nsec;
+    import core.time : MonoTime;
+    return cast(ulong)(MonoTime.currTime.ticks * (1e9 / MonoTime.ticksPerSecond));
 }
 
 ulong feStatBegin()
