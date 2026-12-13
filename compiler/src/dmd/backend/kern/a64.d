@@ -1258,6 +1258,15 @@ void emit()
             case Term.ret: noteEndLine(code.n); leave(); break;
             case Term.retv:
             {
+                if (blk.retHfaN && hfaRetVal.n > bi * 4 && hfaRetVal[bi * 4] != none)
+                {   // the stored values go straight to the floating point registers
+                    const m0 = moves.n;
+                    foreach (k; 0 .. blk.retHfaN) moves.push(Move(V0 + k, hfaRetVal[bi * 4 + k]));
+                    parallelMoves(m0);
+                    noteEndLine(code.n);
+                    leave();
+                    break;
+                }
                 if (blk.retHfaN)
                 {   // floating point registers from memory
                     const esz = blk.retHfaEsz;
@@ -1459,6 +1468,8 @@ void keepConstants()
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) use(blk.cond, bi);
         if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
+        if (blk.term == Term.retv && blk.retHfaN && hfaRetVal.n > bi * 4 && hfaRetVal[bi * 4] != none)
+            foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
     }
     hoistNext.setLen(ins.n);
     foreach (v; 0 .. ins.n)

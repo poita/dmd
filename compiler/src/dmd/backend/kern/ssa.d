@@ -164,6 +164,7 @@ __gshared
     bool kernThenFirst;     // experiment: lay out the first successor of a branch right behind it
     Vec!bool headerExitOnly;    // per block: for loop headers, no other block of the loop leaves it
     Vec!uint loopParent;     // per block: for loop headers, the enclosing loop header
+    Vec!uint hfaRetVal;      // per block, 4 each: the values a retHfaN return gives in registers, or none (then from memory)
     Vec!uint preheader;      // per block: for loop headers, the block to hoist into, or none
     Vec!uint work;
     Vec!uint uses;           // per instruction: uses by live instructions
@@ -2242,6 +2243,8 @@ void dce()
         }
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) mark(blk.cond);
         if (blk.term == Term.retv && blk.retHi != none) mark(blk.retHi);
+        if (blk.term == Term.retv && blk.retHfaN && hfaRetVal.n > rpoList[ri] * 4 && hfaRetVal[rpoList[ri] * 4] != none)
+            foreach (k; 0 .. blk.retHfaN) mark(hfaRetVal[rpoList[ri] * 4 + k]);
     }
     while (work.n)
     {

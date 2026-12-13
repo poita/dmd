@@ -2791,6 +2791,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     import dmd.backend.kern.a64 : a64Generate;
 
     bailed = false; bailWhy = null;
+    hfaRetVal.n = 0;
     func_t* f = sfunc.Sfunc;
     const tyf = tybasic(sfunc.ty());
     a64 = config.target_cpu == TARGET_AArch64;
@@ -2872,6 +2873,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
             import dmd.backend.kern.inl : saveBody;
             saveBody(sfunc);
         }
+        if (a64) forwardHfaReturns();
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);
     }
     if (bailed)
@@ -2895,6 +2897,91 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     return true;
 }
 
+
+/* A floating point aggregate returned in registers that is only written by stores in the returning
+ * block: those values go to the registers, the stores are dropped (hfaRetVal)
+ */
+private void forwardHfaReturns()
+{
+    hfaRetVal.setLen(B.n * 4);
+    foreach (k; 0 .. B.n * 4) hfaRetVal[k] = none;
+    if (getenv("DMD_KERN_NOHFARET")) return;
+    bool any;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        auto blk = &B[b];
+        if (blk.term != Term.retv || !blk.retHfaN) continue;
+        const fa = resolve(blk.cond);
+        if (ins[fa].op != Op.frameaddr || ins[fa].c == outObj || ins[fa].c >= frameObjs.n || ins[fa].a != 0) continue;
+        const obj = ins[fa].c;
+        if (frameObjs[obj].pinned || frameObjs[obj].stackParam) continue;
+        const n = blk.retHfaN, esz = blk.retHfaEsz;
+        const fty = esz == 4 ? Ty.f32 : Ty.f64;
+        bool ok = true;
+        bool isObj(uint x) { x = resolve(x); return x != none && ins[x].op == Op.frameaddr && ins[x].c == obj; }
+        // the object is used nowhere else
+        void other(uint x) { if (isObj(x)) ok = false; }
+        foreach (rj; 0 .. rpoList.n)
+        {
+            const bj = rpoList[rj];
+            auto bb = &B[bj];
+            for (uint p = bb.phiHead; p != none; p = phiNext[p])
+                if (ins[p].op == Op.phi && (ins[p].fl & Flive))
+                    foreach (k; 0 .. ins[p].b) other(phiops[ins[p].a + k]);
+            void scan(uint v)
+            {
+                if (!(ins[v].fl & Flive)) return;
+                if (ins[v].op == Op.store && bj == b && isObj(ins[v].a)) { other(ins[v].b); return; }
+                pOperands(v, &other);
+            }
+            foreach (v; bb.first .. bb.last) if (blockOf[v] == bj) scan(v);
+            for (uint h = bb.hoistHead; h != none; h = hoistNext[h]) scan(h);
+            if (bj != b && (bb.term == Term.br || bb.term == Term.retv || bb.term == Term.sw)) { other(bb.cond); if (bb.retHi != none) other(bb.retHi); }
+            if (!ok) break;
+        }
+        if (!ok) continue;
+        // the stores in the block, in order (the last one of each element counts)
+        uint[4] val = none;
+        uint[4] last = none;
+        void take(uint v)
+        {
+            auto i = &ins[v];
+            if (!(i.fl & Flive) || i.op != Op.store || !isObj(i.a)) return;
+            const off = cast(int)i.c;
+            if (off < 0 || off % esz || off / esz >= n) { ok = false; return; }
+            uint x = resolve(i.b);
+            if (i.ty != fty)
+            {   // a constant stored as an integer of the same size
+                const ity = esz == 4 ? Ty.i32 : Ty.i64;
+                if (i.ty != ity || !isConst(x)) { ok = false; return; }
+                x = konst(fty, constVal(x));
+            }
+            val[off / esz] = x;
+            last[off / esz] = v;
+        }
+        foreach (v; blk.first .. blk.last) if (blockOf[v] == b && !(ins[v].fl & Fhoisted)) take(v);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) take(h);
+        if (!ok) continue;
+        foreach (k; 0 .. n) if (val[k] == none) ok = false;
+        if (!ok) continue;
+        // every store to it goes
+        void drop(uint v)
+        {
+            auto i = &ins[v];
+            if ((i.fl & Flive) && i.op == Op.store && isObj(i.a)) { i.op = Op.nop; i.fl = 0; }
+        }
+        foreach (v; blk.first .. blk.last) if (blockOf[v] == b && !(ins[v].fl & Fhoisted)) drop(v);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) drop(h);
+        foreach (k; 0 .. n) hfaRetVal[b * 4 + k] = val[k];
+        any = true;
+    }
+    if (any)
+    {   // count uses again: the new constants, the stores' address gone
+        foreach (v; 0 .. ins.n) ins[v].fl &= ~Flive;
+        dce();
+    }
+}
 
 // ---------------------------------------------------------------- promotion of frame objects to SSA variables
 
@@ -3195,7 +3282,24 @@ bool promoteFrameObjects()
                     if (wop == Op.load && dc && pObjOf(resolve(ins[w].a), woff) == c.dobj) { ok = false; break; }
                     if (wop != Op.store && wop != Op.memcpy) continue;
                     const wo = pObjOf(resolve(ins[w].a), woff);
-                    if (!pCand(wo) || wo == c.sobj) { ok = false; break; }
+                    if (!pCand(wo) || wo == c.sobj)
+                    {
+                        /* slots to a frame object: a store to another frame object, or to bytes of this one the
+                         * copy does not write, cannot be reordered with what the copy writes
+                         */
+                        bool fine = false;
+                        if (sc && !dc && wo != none && wo != c.sobj && c.dobj != none)
+                        {
+                            if (wo != c.dobj) fine = true;
+                            else
+                            {
+                                const long ws = wop == Op.memcpy ? woff : woff + cast(long)cast(int)ins[w].c;
+                                const long wz = wop == Op.memcpy ? ins[w].c : slotSize(ins[w].ty);
+                                fine = ws + wz <= c.doff || ws >= cast(long)c.doff + c.size;
+                            }
+                        }
+                        if (!fine) { ok = false; break; }
+                    }
                 }
                 if (!ok)
                 {
@@ -3233,7 +3337,25 @@ bool promoteFrameObjects()
                         changed = true;
                         n = 1;
                     }
-                    else if (covered != inObj) { pKill(o, 3195); changed = true; continue; }
+                    else if (covered != inObj)
+                    {   /* bytes no access gave a slot (written only by a constant over a wider range, as the
+                         * zeroing of a struct): slots of 4 bytes for them, if their offsets allow
+                         */
+                        bool done = (c.soff & 3) == 0 && (inObj & 3) == 0;
+                        for (uint off = c.soff; done && off < c.soff + inObj; off += 4)
+                        {
+                            bool has = false;
+                            foreach (k; 0 .. n)
+                            {
+                                const sl = pSlots[t0[k]];
+                                if (sl.off <= off && off < sl.off + slotSize(sl.ty)) has = true;
+                            }
+                            if (!has && !pAccess(c.sobj, off, Ty.i32, false)) done = false;
+                        }
+                        pKill(o, 3195);
+                        if (done) pState[o] = 1;    // (looked at again with the new slots)
+                        changed = true; continue;
+                    }
                 }
                 if (sc && n)
                 {   // stored where the load was: the address must be there already
