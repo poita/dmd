@@ -534,7 +534,7 @@ Symbol* toSymbol(Dsymbol s)
                      fd.toParent().isFuncDeclaration().needThis()) ||
                                 (fd.isSynchronized() ||
                                  fd.isImportedSymbol() ||
-                                 fd.hasNestedFrameRefs() ||
+                                 frameRefsBlock(fd) ||
                                  (fd.isVirtual() && !fd.isFinalFunc())))
                 { }
                 else
@@ -1037,4 +1037,19 @@ bool referencedFromNested(VarDeclaration v)
         if (cast(void*)p in nestedAnalyzed)
             return (cast(void*)v in nestedReadVars) !is null;
     return v.nestedrefs.length != 0;
+}
+
+/* Whether references to the frame of `fd` from functions nested in it keep it from being
+ * inlined in the backend. With the kernel, not when only function literals whose calls the
+ * front end inlined referred to it.
+ */
+private bool frameRefsBlock(FuncDeclaration fd)
+{
+    import dmd.inline : frameRefsBlockBackend;
+    if (!fd.hasNestedFrameRefs())
+        return false;
+    import dmd.inline : kernelInlining;
+    if (!kernelInlining())
+        return true;
+    return frameRefsBlockBackend(fd);
 }

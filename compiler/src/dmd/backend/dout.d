@@ -1169,14 +1169,12 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                 // expand the calls of the functions compiled ahead for that, as optfunc() does
                 import dmd.backend.go : forwardReadonlyCopies, unifySameNameGlobals, pairSinCos;
                 const n = inlineCount;
-                import core.stdc.stdlib : getenv;
-                __gshared int noTree = -1;
-                /* the kernel inlines (its own inliner, on the optimized code); the tree inliner
-                 * only with the old division of the work (DMD_KERN_OLDINLINE=1)
+                /* the kernel inlines most calls (its own inliner, on the optimized code); the tree
+                 * inliner takes nested functions, see treeInlineMode()
                  */
-                if (noTree < 0) noTree = getenv("DMD_KERN_NOTREEINLINE") !is null || getenv("DMD_KERN_OLDINLINE") is null;
-                if (!noTree)
-                scanForInlines(sfunc);
+                import dmd.backend.inliner : treeInlineMode;
+                if (treeInlineMode() != 2)
+                    scanForInlines(sfunc);
                 forwardReadonlyCopies(bo);
                 unifySameNameGlobals(bo);
                 pairSinCos(bo);

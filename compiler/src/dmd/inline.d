@@ -78,6 +78,21 @@ public void inlineScanPragmaInline(Module m, ErrorSink eSink)
 /// `pragma(inline, true)` ones), leaving the rest to the backend kernel's inliner
 public __gshared bool feInlineNestedOnly;
 
+/// Returns: true if the backend kernel does most of the inlining, the front end only what the
+/// kernel cannot (not with -profile, whose output depends on which calls are inlined;
+/// DMD_KERN_OLDINLINE=1 keeps the old division of the work)
+public bool kernelInlining()
+{
+    import core.stdc.stdlib : getenv;
+    import dmd.backend.kern.lower : kernEnabled;
+    import dmd.dmdparams : driverParams;
+    __gshared int on = -1;
+    if (on < 0)
+        on = driverParams.optimize && kernEnabled(true) && !global.params.trace &&
+            getenv("DMD_KERN_OLDINLINE") is null;
+    return on != 0;
+}
+
 /// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
 /// through the aggregates it is a member of
 public bool reachesOuterFrame(FuncDeclaration fd)
@@ -2866,6 +2881,16 @@ private FuncDeclaration attributeCastTarget(CastExp ce)
  * or functions given its variables as aliases: the literals, once inlined into
  * it, read its variables directly, not through its frame
  */
+/***********************************************************
+ * Whether functions nested in `fd` still refer to its frame, so that its body cannot be
+ * copied into other functions as it is. False when only function literals whose calls were
+ * all inlined referred to it.
+ */
+public bool frameRefsBlockBackend(FuncDeclaration fd)
+{
+    return fd.hasNestedFrameRefs() && !(onlyClosureVars(fd) && !refersToNested(fd));
+}
+
 private bool onlyClosureVars(FuncDeclaration fd)
 {
     if (!fd.closureVars.length || fd.fdrequire || fd.fdensure ||
@@ -3095,7 +3120,7 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
      * it is nested in, as that frame is laid out only when that function is compiled)
      */
     if (feInlineNestedOnly && fd.inlining != PINLINE.always && !reachesOuterFrame(fd) && !takesLargeAggregate(fd) &&
-        bodyEmittedHere(fd))
+        !fd.hasNestedFrameRefs() && bodyEmittedHere(fd))
         return false;
 
     if (fd.inlineNest)
@@ -3261,6 +3286,10 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
     // its variables are referred to only by nested functions whose calls are inlined
     if (fd.closureVars.length && refersToNested(fd))
         goto Lno;
+    // the backend takes it too, now that the calls of the function literals in it are inlined
+    if (feInlineNestedOnly && fd.inlining != PINLINE.always && !reachesOuterFrame(fd) && !takesLargeAggregate(fd) &&
+        bodyEmittedHere(fd) && !frameRefsBlockBackend(fd))
+        return false;
     static if (CANINLINE_LOG)
     {
         printf("\tcost = %d for %s\n", cost, fd.toChars());

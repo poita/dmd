@@ -1109,7 +1109,7 @@ private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
     if (g is f || !g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
         g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
         (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) ||
-        g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
+        !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
         g.isUnitTestDeclaration())
         return false;
     if (auto ti = g.isInstantiated())
@@ -1128,6 +1128,31 @@ private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
      * ahead whatever its rank, as that ends and gives the same code wherever it starts
      */
     return ranksBefore(g, f) || (kernelInlines() && inlineAcyclic(g) <= 6);
+}
+
+/* Whether the function literals and nested functions the front end inlined into `g` are all
+ * nested in `g` itself: their bodies then refer to no frame but that of `g`, which becomes
+ * part of the caller's when `g` is inlined
+ */
+private bool ownNestedCallees(FuncDeclaration g)
+{
+    if (!g.inlinedNestedCallees)
+        return true;
+    if (!kernelInlines() || reachesOuterFrame(g))
+        return false;
+    foreach (h; *g.inlinedNestedCallees)
+    {
+        bool own = false;
+        for (Dsymbol p = h.toParent2(); p; p = p.toParent2())
+            if (p is g)
+            {
+                own = true;
+                break;
+            }
+        if (!own)
+            return false;
+    }
+    return true;
 }
 
 private bool inlineShape(FuncDeclaration g)
@@ -1173,7 +1198,7 @@ private bool inlineCandidate(FuncDeclaration g)
 
     if (!g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
         g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
-        reachesOuterFrame(g) || g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
+        reachesOuterFrame(g) || !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
         g.isUnitTestDeclaration())
         return false;
     if (auto ti = g.isInstantiated())

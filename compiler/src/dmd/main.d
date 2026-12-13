@@ -717,9 +717,8 @@ private int tryMain(const(char)[][] argv, out Param params)
         /* With the backend kernel, which inlines the rest, the front end only inlines the functions
          * that reach the frame of a function they are nested in (DMD_KERN_OLDINLINE=1: all)
          */
-        import dmd.backend.kern.lower : kernEnabled;
-        feInlineNestedOnly = getenv("DMD_FEINLINE_NESTED") !is null ||
-            (driverParams.optimize && kernEnabled(true) && getenv("DMD_KERN_OLDINLINE") is null);
+        import dmd.inline : kernelInlining;
+        feInlineNestedOnly = getenv("DMD_FEINLINE_NESTED") !is null || kernelInlining();
         // Scan for functions to inline
         foreach (m; modules)
         {

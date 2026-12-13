@@ -8498,7 +8498,12 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
         case EXP.string_:
         {
             auto se = e.isStringExp();
-            b.printf("%s\"%d%c%d:", e.type.deco, se.committed, se.postfix ? se.postfix : '_', cast(int)se.sz);
+            b.writestring(e.type.deco);
+            b.writeByte('"');
+            b.writeByte(se.committed ? '1' : '0');
+            b.writeByte(se.postfix ? se.postfix : '_');
+            b.writeByte(cast(ubyte)('0' + se.sz));
+            b.writeByte(':');
             b.writestring(e.toChars());
             b.writeByte(',');
             return true;
@@ -8547,7 +8552,11 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
 {
     if (!sc || !deduceTdCacheable(td))
         return false;
-    b.printf("%p %p|", cast(void*)td, cast(void*)f);
+    /* pointers and numbers are written as raw bytes (fixed width, so the key stays unambiguous) */
+    void wp(const void* p) { b.write(&p, p.sizeof); }
+    wp(cast(void*)td);
+    wp(cast(void*)f);
+    b.writeByte('|');
     if (tiargs) foreach (o; *tiargs)
     {
         if (auto t = isType(o))
@@ -8572,7 +8581,10 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
             b.writestring(e.toChars());
         }
         else if (auto sym = isDsymbol(o))
-            b.printf("@%p", cast(void*)sym);
+        {
+            b.writeByte('@');
+            wp(cast(void*)sym);
+        }
         else
             return false;
         b.writeByte(',');
@@ -8592,7 +8604,7 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
     }
     if (argumentList.names) foreach (n; *argumentList.names)
     {
-        b.printf("%p,", n.name ? cast(void*)n.name : null);
+        wp(n.name ? cast(void*)n.name : null);
     }
     /* scope state that matching can see */
     uint fl = sc.ctor | sc.noAccessCheck << 1 | sc.condition << 2 | sc.debug_ << 3 | sc.inTemplateConstraint << 4
@@ -8603,14 +8615,21 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
     uint pv = sc.previews.dip1000 | sc.previews.in_ << 1 | sc.previews.rvalueRefParam << 2 | sc.previews.fixImmutableConv << 3
         | sc.previews.safer << 4 | sc.previews.fixAliasThis << 5 | sc.previews.noSharedAccess << 6 | sc.previews.dip25 << 7
         | sc.previews.dip1021 << 8 | sc.previews.dip1008 << 9 | sc.previews.bitfields << 10 | (cast(uint)sc.previews.systemVariables) << 11;
-    b.printf("|%x %x %d", fl, pv, sc._module ? cast(int)sc._module.edition : -1);
+    b.writeByte('|');
+    b.write4(fl);
+    b.write4(pv);
+    b.write4(sc._module ? cast(uint)sc._module.edition : uint.max);
     return true;
 }
 
 private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scope* sc, ref FuncDeclaration fd, Type tthis,
     ArgumentList argumentList, scope void delegate(const(char)*, Loc argloc = Loc.initial) scope errorHelper)
 {
-    OutBuffer b;
+    // the key is built in one buffer reused by all calls: deduceKey does no semantic, so
+    // it is not reentered before the key is copied
+    __gshared OutBuffer keyBuf;
+    keyBuf.setsize(0);
+    alias b = keyBuf;
     if (deduceCacheOff || !deduceKey(b, td, fd, ti.tiargs, tthis, sc, argumentList))
     {
         deduceUncacheable++;
@@ -8629,6 +8648,7 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
         return de.x;
     }
     deduceMisses++;
+    const key = b[].idup;
     auto de = new DeduceEntry;
     void record(const(char)* m, Loc l)
     {
@@ -8647,6 +8667,6 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     de.x = x;
     de.fd = fd;
     de.tiargs = ti.tiargs ? ti.tiargs.copy() : null;
-    deduceCache[b.extractSlice().idup] = de;
+    deduceCache[key] = de;
     return x;
 }

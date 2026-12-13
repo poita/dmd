@@ -213,6 +213,27 @@ extern (C++) struct Scope
 
     extern (D) __gshared Scope* freelist;
 
+    /// flags that `push` keeps
+    private static uint makePushKeepMask()
+    {
+        Scope s;
+        s.bitFields = 0;
+        s.contract = Contract.ensure;   // all bits of the field
+        s.debug_ = true;
+        s.ctfe = true;
+        s.traitsCompiles = true;
+        s.inTemplateConstraint = true;
+        s.noAccessCheck = true;
+        s.ignoresymbolvisibility = true;
+        s.inCfile = true;
+        s.ctfeBlock = true;
+        s.knownACompileTimeOnlyContext = true;
+        s.inIsDisabledTrait = true;
+        s.deferSemantic3InCompilerHook = true;
+        return s.bitFields;
+    }
+    private enum uint pushKeepMask = makePushKeepMask();
+
     extern (D) static Scope* alloc()
     {
         if (freelist)
@@ -259,22 +280,9 @@ extern (C++) struct Scope
         s.nofree = false;
         s.ctorflow.fieldinit = ctorflow.fieldinit.arraydup;
 
-        // Only keep persistent flags
-        s.resetAllFlags();
-        s.contract = this.contract;
-        s.debug_ = this.debug_;
-        s.ctfe = this.ctfe;
-        s.traitsCompiles = this.traitsCompiles;
-        s.inTemplateConstraint = this.inTemplateConstraint;
-        s.noAccessCheck = this.noAccessCheck;
-        s.ignoresymbolvisibility = this.ignoresymbolvisibility;
-        s.inCfile = this.inCfile;
-        s.ctfeBlock = this.ctfeBlock;
-        s.previews = this.previews;
+        // Only keep persistent flags (`*s = this` copied all of them and the previews)
+        s.bitFields &= pushKeepMask;
         s.lastdc = null;
-        s.knownACompileTimeOnlyContext = this.knownACompileTimeOnlyContext;
-        s.inIsDisabledTrait = this.inIsDisabledTrait;
-        s.deferSemantic3InCompilerHook = this.deferSemantic3InCompilerHook;
         assert(&this != s);
         return s;
     }

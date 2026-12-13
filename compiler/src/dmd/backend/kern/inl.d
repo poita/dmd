@@ -507,10 +507,11 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         uint a = none;
         for (uint n = 0; n < ins[v].b; n += 2)
             if (args[ins[v].a + n + 1] == i.c) { a = resolve(args[ins[v].a + n]); break; }
-        /* a 32 bit argument in a 64 bit register: the callee was compiled for the upper half
-         * being anything, as the calling conventions have it
+        /* a narrower integer argument in a 64 bit register: the callee was compiled for the
+         * upper bits being anything, as the calling conventions have it (a parameter of a
+         * narrow type read as i64 is one stored whole to its frame slot)
          */
-        if (a != none && i.ty == Ty.i64 && ins[a].ty == Ty.i32 && !isFloatVal(a)) { vmap[k] = a; continue; }
+        if (a != none && i.ty == Ty.i64 && ins[a].ty < Ty.i64 && !isFloatVal(a)) { vmap[k] = a; continue; }
         if (a == none || !fits(a, i.ty))
         {
             if (inlLog) printf("INL   param %u: %s (arg %s t%d op %d, param t%d)\n", k, a == none ? "no argument".ptr : "does not fit".ptr, "".ptr, a == none ? -1 : ins[a].ty, a == none ? -1 : ins[a].op, i.ty);
