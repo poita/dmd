@@ -1108,7 +1108,8 @@ private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
 
     if (g is f || !g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
         g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
-        frameRoot(g) !is g || g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
+        (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) ||
+        g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
         g.isUnitTestDeclaration())
         return false;
     if (auto ti = g.isInstantiated())
@@ -1118,15 +1119,119 @@ private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
     }
     else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
         return false;   // only on Mach-O is every function a weak definition
-    if (!(toSymbol(g).Sfunc.Fflags & Finline) || !ranksBefore(g, f))
+    if (!(toSymbol(g).Sfunc.Fflags & Finline))
         return false;
+    if (!inlineShape(g))
+        return false;
+    /* With the backend kernel, which keeps the code of more than single blocks: a function
+     * that reaches no cycle of calls among the functions that can be inlined is compiled
+     * ahead whatever its rank, as that ends and gives the same code wherever it starts
+     */
+    return ranksBefore(g, f) || (kernelInlines() && inlineAcyclic(g) <= 6);
+}
+
+private bool inlineShape(FuncDeclaration g)
+{
     if (auto p = cast(void*)g in inlineShapes)
         return *p;
     return inlineShapes[cast(void*)g] = backendInlineShape(g);
 }
 
+private bool kernelInlines()
+{
+    import dmd.backend.kern.lower : kernEnabled;
+    __gshared int on = -1;
+    if (on < 0)
+        on = kernEnabled(true) && !getenv("DMD_KERN_RANKONLY");
+    return on != 0;
+}
+
+/// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
+/// through the aggregates it is a member of
+private bool reachesOuterFrame(FuncDeclaration fd)
+{
+    if (fd.isNested())
+        return true;
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
+/// Whether `g` can be compiled ahead to be inlined, leaving aside what it is inlined into
+private bool inlineCandidate(FuncDeclaration g)
+{
+    import dmd.templatesem : needsCodegen;
+
+    if (!g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
+        g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
+        reachesOuterFrame(g) || g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
+        g.isUnitTestDeclaration())
+        return false;
+    if (auto ti = g.isInstantiated())
+    {
+        if (isError(ti) || !ti.needsCodegen())
+            return false;
+    }
+    return inlineShape(g);
+}
+
+/// For each function examined: 1 + the length of the longest chain of calls from it among
+/// the functions that can be inlined, 255 if a cycle is reached, 0 while it is being found
+private __gshared ubyte[void*] inlineChains;
+
+/// Returns: the length of the longest chain of calls from `g` among the functions that can
+/// be inlined, 254 or more if it reaches a cycle of them (or the chain is that long)
+private uint inlineAcyclic(FuncDeclaration g)
+{
+    if (auto p = cast(void*)g in inlineChains)
+        return *p ? *p - 1 : 254;       // being found: a cycle
+    inlineChains[cast(void*)g] = 0;
+    uint depth = 0;
+    foreach (h; directCallees(g))
+    {
+        if (h is g)
+        {
+            depth = 254;
+            break;
+        }
+        if (!inlineCandidate(h))
+            continue;
+        const d = inlineAcyclic(h) + 1;
+        if (d > depth)
+            depth = d;
+        if (depth >= 254)
+            break;
+    }
+    if (depth > 254)
+        depth = 254;
+    inlineChains[cast(void*)g] = cast(ubyte)(depth + 1);
+    return depth;
+}
+
 /// Returns: the functions the backend may inline into `f`, which are compiled before it
 private FuncDeclaration[] inlineCallees(FuncDeclaration f)
+{
+    FuncDeclaration[] callees;
+    foreach (g; directCallees(f))
+        if (backendInlinable(g, f))
+            callees ~= g;
+    return callees;
+}
+
+/// The functions `f` calls directly, each once
+private __gshared FuncDeclaration[][void*] directCalleeLists;
+
+/// Returns: the functions `f` calls directly, each once
+private FuncDeclaration[] directCallees(FuncDeclaration f)
 {
     import dmd.visitor : StoppableVisitor;
     import dmd.visitor.foreachvar : foreachExpAndVar;
@@ -1135,6 +1240,8 @@ private FuncDeclaration[] inlineCallees(FuncDeclaration f)
 
     if (!f.fbody)
         return null;
+    if (auto p = cast(void*)f in directCalleeLists)
+        return *p;
     FuncDeclaration[] callees;
     bool[void*] seen;
 
@@ -1186,13 +1293,16 @@ private FuncDeclaration[] inlineCallees(FuncDeclaration f)
         if (cast(void*)g in seen)
             return;
         seen[cast(void*)g] = true;
-        if (backendInlinable(g, f))
-            callees ~= g;
+        callees ~= g;
     }
     c.walk = &walkExp;
     c.var = &walkVar;
     c.call = &call;
     foreachExpAndVar(f.fbody, &walkExp, &walkVar);
+    // (kept for the functions that can be inlined, which are asked about again)
+    if (auto p = cast(void*)f in inlineShapes)
+        if (*p && kernelInlines())
+            directCalleeLists[cast(void*)f] = callees;
     return callees;
 }
 

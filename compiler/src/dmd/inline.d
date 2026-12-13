@@ -3349,6 +3349,24 @@ public bool hasInlinedCalls(FuncDeclaration fd)
     return (cast(void*)fd in inlinedInto) !is null;
 }
 
+/// Returns: true if `fd` is a member of an aggregate nested in a function, whose frame it
+/// reaches through the aggregate's context pointer
+private bool memberOfLocalAggregate(FuncDeclaration fd)
+{
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
 /***********************************************************
  * Expand a function call inline,
  *      ethis.fd(arguments)
@@ -3389,11 +3407,31 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
      * modules (through an enum holding it), so the caller records it to be
      * emitted even though its call here is gone.
      */
-    if (fd.isNested() || fd.isFuncLiteralDeclaration())
+    if (fd.isNested() || fd.isFuncLiteralDeclaration() || memberOfLocalAggregate(fd))
     {
         if (!parent.inlinedNestedCallees)
             parent.inlinedNestedCallees = new FuncDeclarations();
         parent.inlinedNestedCallees.push(fd);
+    }
+    /* What was inlined into `fd` comes along with its body, and with it the offsets
+     * into the frames of the functions enclosing those callees
+     */
+    if (fd.inlinedNestedCallees && fd !is parent)
+    {
+        if (!parent.inlinedNestedCallees)
+            parent.inlinedNestedCallees = new FuncDeclarations();
+        foreach (g; *fd.inlinedNestedCallees)
+        {
+            bool have = false;
+            foreach (h; *parent.inlinedNestedCallees)
+                if (h is g)
+                {
+                    have = true;
+                    break;
+                }
+            if (!have)
+                parent.inlinedNestedCallees.push(g);
+        }
     }
 
     // Set up eret

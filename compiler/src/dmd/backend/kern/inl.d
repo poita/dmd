@@ -15,6 +15,7 @@
 module dmd.backend.kern.inl;
 
 import core.stdc.string : memcpy;
+import core.stdc.stdio : printf;
 
 import dmd.backend.cc;
 import dmd.backend.cdef;
@@ -72,6 +73,7 @@ __gshared
     private Vec!uint bmap;
     private Vec!uint omap;
     private Vec!uint tmp, tmp2;
+    private Vec!uint chain, heads, eoff;
     ulong statInlined, statKept, statRejected;
     bool kernNoInline;
 }
@@ -97,18 +99,56 @@ private bool aIsValue(Op op)
  */
 void saveBody(Symbol* sfunc)
 {
+    const(char)* why = saveBody2(sfunc);
+    if (why && inlLog) printf("INL body of %s not kept: %s\n", sfunc.Sident.ptr, why);
+}
+
+__gshared bool inlLog;
+
+private const(char)* saveBody2(Symbol* sfunc)
+{
     auto f = sfunc.Sfunc;
     f.Fkernbody = null;
     if (kernNoInline || !(f.Fflags & Finline) || (config.flags & CFGnoinlines))
-        return;
+        return "not marked";
     auto t = sfunc.Stype;
     if ((t.Tflags & (TF.fixed | TF.prototype)) != (TF.fixed | TF.prototype) || (t.Tty & mTYimport))
-        return;
-    if (frameAnchor != none || rpoList.n > inlineMaxBlocks || rpoList.n == 0 || rpoList[0] != entry)
-        return;
+        return "prototype";
+    if (frameAnchor != none) return "frame anchor";
+    if (rpoList.n == 0 || rpoList[0] != entry) return "entry block";
+    /* A block that only follows another is kept as part of it: `chain` gives for each block
+     * (by its position in rpoList) the block of the body it goes in, `heads` the first block
+     * of each of those
+     */
+    chain.setLen(rpoList.n); heads.n = 0;
+    static bool follows(uint bi)
+    {
+        if (bi == entry) return false;
+        uint p = none, n = 0;
+        for (uint e = B[bi].predHead; e != none; e = edges[e].next)
+            if (B[edges[e].from].reach) { p = edges[e].from; n++; }
+        if (n != 1 || p == bi || B[p].term != Term.jmp) return false;
+        for (uint ph = B[bi].phiHead; ph != none; ph = phiNext[ph])
+            if (ins[ph].op == Op.phi && (ins[ph].fl & Flive)) return false;
+        return true;
+    }
+    foreach (ri; 0 .. rpoList.n) chain[ri] = none;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        if (follows(rpoList[ri])) continue;
+        const c = heads.push(ri);
+        for (uint x = rpoList[ri]; ; )
+        {
+            chain[B[x].rpo] = c;
+            if (B[x].term != Term.jmp || !follows(B[x].s0)) break;
+            x = B[x].s0;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n) if (chain[ri] == none) return "block order";
+    if (heads.n > inlineMaxBlocks) return "blocks";
     foreach (i; 0 .. nsym)
         if (frameObjs[i].stackParam)
-            return;
+            return "stack parameter";
 
     // number the instructions, block by block
     num.setLen(ins.n);
@@ -159,25 +199,36 @@ void saveBody(Symbol* sfunc)
     foreach (v; 0 .. ins.n)
         if (isVirtual(ins[v].op) && (ins[v].fl & Flive) && num[v] == none) take(v);
     const nvirt = tmp.n;
-    tmp2.n = 0;                 // per block: first, count
-    foreach (ri; 0 .. rpoList.n)
+    tmp2.n = 0;                 // per block of the body: first, count, last block, stores and clobbers
+    eoff.setLen(nvirt);         // per instruction: the stores and clobbers of the blocks before its own in the body's block
+    foreach (k; 0 .. nvirt) eoff[k] = 0;
+    foreach (c; 0 .. heads.n)
     {
-        const bi = rpoList[ri];
-        auto blk = &B[bi];
         const first = tmp.n;
-        for (uint p = blk.phiHead; p != none; p = phiNext[p])
-            if (ins[p].op == Op.phi && (ins[p].fl & Flive)) { take(p); nphiops += ins[p].b; }
-        foreach (v; blk.first .. blk.last)
-        {
-            const op = ins[v].op;
-            if (op == Op.phi || (ins[v].fl & Fhoisted) || blockOf[v] != bi) continue;
-            take(v);
-        }
-        // what was moved to the block follows its own instructions, as in the layout
-        for (uint v = blk.hoistHead; v != none; v = hoistNext[v]) take(v);
-        tmp2.push(first); tmp2.push(tmp.n - first);
-        for (uint e = blk.predHead; e != none; e = edges[e].next)
+        uint epoch = 0, bi = rpoList[heads[c]];
+        for (uint e = B[bi].predHead; e != none; e = edges[e].next)
             if (B[edges[e].from].reach) npreds++;
+        for (;;)
+        {
+            auto blk = &B[bi];
+            const n0 = tmp.n;
+            for (uint p = blk.phiHead; p != none; p = phiNext[p])
+                if (ins[p].op == Op.phi && (ins[p].fl & Flive)) { take(p); nphiops += ins[p].b; }
+            foreach (v; blk.first .. blk.last)
+            {
+                const op = ins[v].op;
+                if (op == Op.phi || (ins[v].fl & Fhoisted) || blockOf[v] != bi) continue;
+                take(v);
+            }
+            // what was moved to the block follows its own instructions, as in the layout
+            for (uint v = blk.hoistHead; v != none; v = hoistNext[v]) take(v);
+            foreach (k; n0 .. tmp.n) eoff.push(epoch);
+            epoch += blk.memEpoch;
+            if (blk.term != Term.jmp || chain[B[blk.s0].rpo] != c || blk.s0 == rpoList[heads[c]]) break;
+            bi = blk.s0;
+        }
+        auto blk = &B[bi];
+        tmp2.push(first); tmp2.push(tmp.n - first); tmp2.push(bi); tmp2.push(epoch);
         switch (blk.term)
         {
             case Term.jmp: case Term.br: case Term.exit: break;
@@ -188,9 +239,9 @@ void saveBody(Symbol* sfunc)
             case Term.sw: nsw += blk.s1; break;
             default: bad = true; break;
         }
-        if (bad || cost > inlineMaxIns) return;
+        if (bad) return "instruction"; if (cost > inlineMaxIns) return "cost";
     }
-    if (bad || !nret) return;
+    if (bad) return "instruction"; if (!nret) return "no return";
     // every operand must have a number: a value that is not live would have none
     uint operand(uint v)
     {
@@ -202,7 +253,7 @@ void saveBody(Symbol* sfunc)
     auto sb = alloc!SavedBody(1);
     *sb = SavedBody.init;
     sb.nins = tmp.n; sb.ins = alloc!Ins(tmp.n);
-    sb.nblk = rpoList.n; sb.blks = alloc!SBlk(rpoList.n);
+    sb.nblk = heads.n; sb.blks = alloc!SBlk(heads.n);
     sb.preds = alloc!uint(npreds);
     sb.phiops = alloc!uint(nphiops);
     sb.args = alloc!uint(nargs);
@@ -221,29 +272,28 @@ void saveBody(Symbol* sfunc)
         auto i = &ins[tmp[k]];
         if (i.op == Op.frameaddr && i.c != outObj && omap[i.c] == none) omap[i.c] = nobjs++;
     }
-    if (nobjs > inlineMaxObjs) return;
+    if (nobjs > inlineMaxObjs) return "frame objects";
     sb.objs = alloc!SObj(nobjs); sb.nobjs = nobjs;
     foreach (k; 0 .. frameObjs.n)
         if (omap[k] != none) sb.objs[omap[k]] = SObj(frameObjs[k].size, frameObjs[k].alignment);
 
     uint pp = 0, pa = 0, pc = 0, ps = 0, pe = 0;
-    foreach (ri; 0 .. rpoList.n)
+    foreach (ri; 0 .. heads.n)
     {
-        const bi = rpoList[ri];
-        auto blk = &B[bi];
+        auto blk = &B[tmp2[4 * ri + 2]];        // the last of its blocks
         auto s = &sb.blks[ri];
         *s = SBlk.init;
-        s.first = tmp2[2 * ri]; s.n = tmp2[2 * ri + 1];
-        s.term = blk.term; s.memEpoch = blk.memEpoch;
+        s.first = tmp2[4 * ri]; s.n = tmp2[4 * ri + 1];
+        s.term = blk.term; s.memEpoch = tmp2[4 * ri + 3];
         s.cond = none; s.retHi = none;
         s.pred = pe;
-        for (uint e = blk.predHead; e != none; e = edges[e].next)
-            if (B[edges[e].from].reach) sb.preds[pe++] = B[edges[e].from].rpo;
+        for (uint e = B[rpoList[heads[ri]]].predHead; e != none; e = edges[e].next)
+            if (B[edges[e].from].reach) sb.preds[pe++] = chain[B[edges[e].from].rpo];
         s.npred = pe - s.pred;
         final switch (blk.term)
         {
-            case Term.jmp: s.s0 = B[blk.s0].rpo; break;
-            case Term.br: s.cond = operand(blk.cond); s.s0 = B[blk.s0].rpo; s.s1 = B[blk.s1].rpo; break;
+            case Term.jmp: s.s0 = chain[B[blk.s0].rpo]; break;
+            case Term.br: s.cond = operand(blk.cond); s.s0 = chain[B[blk.s0].rpo]; s.s1 = chain[B[blk.s1].rpo]; break;
             case Term.retv:
                 s.cond = operand(blk.cond);
                 if (blk.retHi != none) s.retHi = operand(blk.retHi);
@@ -251,7 +301,7 @@ void saveBody(Symbol* sfunc)
             case Term.sw:
                 s.cond = operand(blk.cond);
                 s.s0 = ps; s.s1 = blk.s1;
-                foreach (k; 0 .. blk.s1) { sb.swsucc[ps] = B[swsucc[blk.s0 + k]].rpo; sb.swval[ps] = swval[blk.s0 + k]; ps++; }
+                foreach (k; 0 .. blk.s1) { sb.swsucc[ps] = chain[B[swsucc[blk.s0 + k]].rpo]; sb.swval[ps] = swval[blk.s0 + k]; ps++; }
                 break;
             case Term.ret: case Term.exit: break;
             case Term.none: case Term.inv: assert(0);
@@ -287,12 +337,17 @@ void saveBody(Symbol* sfunc)
                 }
                 i.a = first;
                 sb.calls[pc] = calls[i.c];
+                sb.calls[pc].epoch += eoff[k];
                 if (!sb.calls[pc].sym) sb.calls[pc].target = operand(sb.calls[pc].target);
                 i.c = pc++;
                 break;
             }
             case Op.sel:
                 i.a = operand(i.a); i.b = operand(i.b); i.c = operand(i.c);
+                break;
+            case Op.load:
+                i.a = operand(i.a);
+                i.b += eoff[k];
                 break;
             default:
                 if (aIsValue(i.op))
@@ -304,9 +359,10 @@ void saveBody(Symbol* sfunc)
         }
         sb.ins[k] = i;
     }
-    if (bad) return;
+    if (bad) return "operand";
     f.Fkernbody = sb;
     statKept++;
+    return null;
 }
 
 /// Can caller value v stand for a value of type ty of the body?
@@ -339,11 +395,23 @@ void inlineCalls()
             if (!ci.sym || ci.hfaN || ci.variadic) continue;
             auto sf = cast(Symbol*)ci.sym;
             if (!tyfunc(sf.ty()) || !sf.Sfunc) continue;
-            if ((sf.Sfunc.Fflags & (Finlinenest | Finlinecallee)) != Finlinecallee) continue;   // as the tree inliner: only those marked for this function
+            if ((sf.Sfunc.Fflags & (Finlinenest | Finlinecallee)) != Finlinecallee)   // as the tree inliner: only those marked for this function
+            {
+                if (inlLog) printf("INL %s: %s not offered\n", funcsym_p.Sident.ptr, sf.Sident.ptr);
+                continue;
+            }
             auto sb = cast(SavedBody*)sf.Sfunc.Fkernbody;
-            if (!sb || sb.cost > budget) continue;
+            if (!sb || sb.cost > budget)
+            {
+                if (inlLog) printf("INL %s: %s %s\n", funcsym_p.Sident.ptr, sf.Sident.ptr, sb ? "over budget".ptr : "no body".ptr);
+                continue;
+            }
             const t = expand(v, bi, sb);
-            if (t == none) { statRejected++; continue; }
+            if (t == none)
+            {
+                if (inlLog) printf("INL %s: %s does not fit\n", funcsym_p.Sident.ptr, sf.Sident.ptr);
+                statRejected++; continue;
+            }
             statInlined++;
             budget -= sb.cost;
             bi = t;

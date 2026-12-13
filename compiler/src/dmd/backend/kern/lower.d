@@ -2113,8 +2113,9 @@ bool kernEnabled(bool optimizing)
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
             {
-                import dmd.backend.kern.inl : kernNoInline;
+                import dmd.backend.kern.inl : kernNoInline, inlLog;
                 kernNoInline = getenv("DMD_KERN_NOINLINE") !is null;
+                inlLog = getenv("DMD_KERN_INLLOG") !is null;
             }
             kernNoMagic = getenv("DMD_KERN_NOMAGIC") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
