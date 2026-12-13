@@ -511,7 +511,7 @@ uint savedRegs(ref ubyte[20] sv)
     return n;
 }
 
-void epilogue()
+void epilogue(bool ret = true)
 {
     if (needRecord)
     {
@@ -532,7 +532,142 @@ void epilogue()
         w32(0xA8C00000 | ((saveSize / 8) << 15) | (X30 << 10) | (SP << 5) | X29);       // ldp x29, x30, [sp], #saveSize
     }
     else if (frameSize) addImm(SP, SP, frameSize);
-    w32(0xD65F03C0);
+    if (ret) w32(0xD65F03C0);
+}
+
+/* Tail calls. A call that ends a block, whose result (if any) is what the function then
+ * returns in the same register, takes the place of the frame of the function, unless
+ * something in the frame may still be referred to: the address of something in it was
+ * given away in a block the call can be reached from, or the call has arguments on the stack.
+ */
+__gshared Vec!ubyte tailTaint;
+__gshared bool tailTaintDone;
+
+private void computeTailTaint()
+{
+    tailTaintDone = true;
+    import core.stdc.string : memset;
+    tailTaint.setLen(B.n);
+    memset(tailTaint.p, 0, B.n);
+    static bool fa(uint v)
+    {
+        while (ins[v].op == Op.copy) v = ins[v].a;
+        return ins[v].op == Op.frameaddr;
+    }
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive)) continue;
+        bool t = false;
+        switch (i.op)
+        {
+            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.kreg: case Op.greg:
+            case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: case Op.callhi:
+            case Op.load: case Op.memcpy:       // the address is only used to reach the memory
+                break;
+            case Op.phi: foreach (k; 0 .. i.b) if (fa(phiops[i.a + k])) t = true; break;
+            case Op.call:
+                for (uint k = 0; k < i.b; k += 2) if (fa(args[i.a + k])) t = true;
+                if (!calls[i.c].sym && fa(calls[i.c].target)) t = true;
+                break;
+            case Op.store: t = fa(i.b); break;
+            case Op.sel: t = fa(i.a) || fa(i.b) || fa(i.c); break;
+            default:
+                t = fa(i.a) || (hasB(i.op) && fa(i.b));
+                break;
+        }
+        if (t) tailTaint[blockOf[v]] = 1;
+    }
+    for (bool changed = true; changed; )
+    {
+        changed = false;
+        foreach (ri; 0 .. rpoList.n)
+        {
+            const b = rpoList[ri];
+            if (tailTaint[b]) continue;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+                if (tailTaint[edges[e].from]) { tailTaint[b] = 1; changed = true; break; }
+        }
+    }
+}
+
+/// Returns: the call at the end of block bi that can be a tail call, or none
+private uint tailCallOf(uint bi)
+{
+    import core.stdc.stdlib : getenv;
+    __gshared int off = -1;
+    if (off < 0) off = getenv("DMD_KERN_NOTAIL") !is null;
+    if (off || maxOutArgs || bStart[bi] == bEnd[bi]) return none;
+    auto blk = &B[bi];
+    uint v = order[bEnd[bi] - 1];
+    /* The result widened from the type it is returned as: the function called has done
+     * that as well, as every function does for what it returns
+     */
+    uint ext = none;
+    if ((ins[v].op == Op.sext || ins[v].op == Op.zext) && bEnd[bi] - bStart[bi] >= 2)
+    {
+        const w = order[bEnd[bi] - 2];
+        uint a = ins[v].a;
+        while (ins[a].op == Op.copy) a = ins[a].a;
+        if (a != w || ins[w].ty > Ty.i32 || ins[v].c != (8u << ins[w].ty) || uses[w] != 1) return none;
+        ext = v;
+        v = w;
+    }
+    auto i = &ins[v];
+    if (i.op != Op.call) return none;
+    auto ci = &calls[i.c];
+    if (ci.hfaN || ci.variadic) return none;
+    auto rb = blk;
+    uint c = ext != none ? ext : v;     // what must be returned
+    if (blk.term == Term.jmp)
+    {
+        // through empty blocks to one that only returns; phis carry the value along
+        uint from = bi, s = blk.s0;
+        for (uint n = 0; ; n++)
+        {
+            rb = &B[s];
+            if (n == 8) return none;
+            foreach (q; bStart[s] .. bEnd[s]) if (ins[order[q]].op != Op.phi) return none;
+            uint k = 0;
+            for (uint e = rb.predHead; e != none; e = edges[e].next, k++) if (edges[e].from == from) break;
+            for (uint ph = rb.phiHead; ph != none; ph = phiNext[ph])
+            {
+                if (ins[ph].op != Op.phi || !(ins[ph].fl & Flive)) continue;
+                uint o = phiops[ins[ph].a + k];
+                while (ins[o].op == Op.copy) o = ins[o].a;
+                if (o == c) { c = ph; break; }
+            }
+            if (rb.term != Term.jmp) break;
+            from = s; s = rb.s0;
+        }
+    }
+    if (rb.term == Term.retv)
+    {
+        uint r = rb.cond;
+        while (ins[r].op == Op.copy) r = ins[r].a;
+        if (r != c) return none;
+    }
+    if (rb.term == Term.retv)
+    {
+        if (rb.retHfaN || rb.retHi != none || ci.reg2 != noReg || ci.reg1 != retReg1) return none;
+    }
+    else if (rb.term != Term.ret || ext != none)
+        return none;
+    if (!tailTaintDone) computeTailTaint();
+    return tailTaint[bi] ? none : v;
+}
+
+private void emitTailCall(uint v)
+{
+    auto i = &ins[v];
+    auto ci = &calls[i.c];
+    if (!ci.sym) movRR(TB, gp(ci.target, TB));
+    const m0 = moves.n;
+    for (uint k = 0; k < i.b; k += 2) moves.push(Move(args[i.a + k + 1], args[i.a + k]));
+    parallelMoves(m0);
+    epilogue(false);
+    if (ci.sym) { relocs.push(Reloc(code.n, ci.sym, 0)); w32(0x14000000); }     // b
+    else w32(0xD61F0000 | (TB << 5));                                           // br x16
 }
 
 /// compare register r with the constant cv
@@ -979,6 +1114,7 @@ void emit()
     debugLocs();
     lineRecs.n = 0; lastLine = 0; endLine = 0;
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; ehSites.n = 0; patchAt = none; epilogueAt = none;
+    tailTaintDone = false;
     if (code.cap < 4096) code.grow(4096);
     if (needRecord)
     {
@@ -1030,13 +1166,16 @@ void emit()
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         blockLabel[bi] = code.n;
         if (bi != entry && isTrampoline(bi)) continue;
+        const tail = tailCallOf(bi);
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             if (code.n + 512 > code.cap) code.grow(code.n + 512);
             noteLine(order[p], code.n);
+            if (order[p] == tail) { emitTailCall(tail); break; }
             emitIns(order[p]);
         }
         if (bailed) return;
+        if (tail != none) continue;
         uint next = none;
         foreach (rj; ri + 1 .. rpoList.n) if (!isTrampoline(rpoList[rj])) { next = rpoList[rj]; break; }
         final switch (blk.term)
