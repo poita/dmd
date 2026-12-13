@@ -75,7 +75,10 @@ private void copyIns(uint v)
         case Op.nop: case Op.phi:
             return;
         case Op.copy:
-            if (vmap[v] == none) vmap[v] = m(i.a);     // (a phi of the header has its value already)
+            /* nothing: m() follows a copy when it is used. Its value may be made later in the copy
+             * being made (the result of a call that was inlined, made in the body's blocks after the
+             * block of the call), so it cannot be looked up here
+             */
             return;
         case Op.konst: case Op.frameaddr: case Op.globaddr:
             return;                 // the same value wherever it is
