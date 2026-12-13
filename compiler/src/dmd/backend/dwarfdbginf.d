@@ -59,6 +59,14 @@ else version (Posix)
 else
     static assert(0);
 
+/* Set for a function whose code the kernel generated (backend/kern): the frame base is
+ * register dwarfKernReg (a DWARF register number) plus dwarfKernOff, and the variables in
+ * the frame (DbgLoc.slot) are at Soffset from it
+ */
+public __gshared bool dwarfKernFrame;
+public __gshared uint dwarfKernReg;     /// ditto
+public __gshared int dwarfKernOff;      /// ditto
+
 static if (1)
 {
     import dmd.backend.aarray;
@@ -2179,7 +2187,40 @@ static if (1)
                         debug_info.buf.writeuLEB128(sa.lposscopestart.Scharnum);    // DW_AT_decl_column
                         soffset = cast(uint)debug_info.buf.length();
                         debug_info.buf.writeByte(2);                  // DW_FORM_block1
-                        if (sa.Sfl == FL.reg && sa.SdbgLoc == DbgLoc.none)
+                        if (dwarfKernFrame)
+                        {
+                            /* The frame base is what Soffset is relative to; a variable
+                             * that is not in the frame has an empty location: optimized out
+                             */
+                            if (sa.Sscope && vcode == variablecode)
+                            {
+                                if (sa.Sscope.SdbgLoc == DbgLoc.slot &&
+                                    sa.Sscope.Stype.Tnext && sa.Sscope.Stype.Tnext.Tty == TYstruct)
+                                {
+                                    targ_size_t memb_off = 0;
+                                    struct_t* st = sa.Sscope.Stype.Tnext.Ttag.Sstruct; // Sscope is __closptr
+                                    foreach (sf; st.Sfields[])
+                                    {
+                                        if (sf.Sclass == SC.member && strcmp(sa.Sident.ptr, sf.Sident.ptr) == 0)
+                                        {
+                                            memb_off = sf.Smemoff;
+                                            break;
+                                        }
+                                    }
+                                    debug_info.buf.writeByte(DW_OP_fbreg);
+                                    debug_info.buf.writesLEB128(cast(int)sa.Sscope.Soffset);
+                                    debug_info.buf.writeByte(DW_OP_deref);
+                                    debug_info.buf.writeByte(DW_OP_plus_uconst);
+                                    debug_info.buf.writeuLEB128(cast(uint)memb_off);
+                                }
+                            }
+                            else if (sa.SdbgLoc == DbgLoc.slot)
+                            {
+                                debug_info.buf.writeByte(DW_OP_fbreg);
+                                debug_info.buf.writesLEB128(cast(int)sa.Soffset);
+                            }
+                        }
+                        else if (sa.Sfl == FL.reg && sa.SdbgLoc == DbgLoc.none)
                         {
                             // an empty location: optimized out
                         }
@@ -2311,7 +2352,7 @@ static if (1)
 
         /* ============= debug_loc =========================== */
 
-        if (config.target_cpu == TARGET_AArch64)
+        if (config.target_cpu == TARGET_AArch64 || dwarfKernFrame)
         {
             /* One entry for the whole function: the top of the locals, above the
              * frame record at x29, or from the realigned SP
@@ -2319,7 +2360,18 @@ static if (1)
             dwarf_appreladdr(debug_loc.seg, debug_loc.buf, seg, cgstate.funcoffset);
             dwarf_appreladdr(debug_loc.seg, debug_loc.buf, seg, cgstate.funcoffset + sfunc.Ssize);
             OutBuffer expr;
-            if (cgstate.enforcealign)
+            if (dwarfKernFrame)
+            {
+                if (dwarfKernReg < 32)
+                    expr.writeByte(cast(ubyte)(DW_OP_breg0 + dwarfKernReg));
+                else
+                {
+                    expr.writeByte(DW_OP_bregx);
+                    expr.writeuLEB128(dwarfKernReg);
+                }
+                expr.writesLEB128(dwarfKernOff);
+            }
+            else if (cgstate.enforcealign)
             {
                 expr.writeByte(DW_OP_breg0 + 31);
                 expr.writesLEB128(cast(int)localsize);

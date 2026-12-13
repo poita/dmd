@@ -1217,7 +1217,11 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
         if (config.target_cpu == TARGET_AArch64) a64Write(sfunc); else kernWrite(sfunc);
     }
     else
+    {
+        import dmd.backend.dwarfdbginf : dwarfKernFrame;
+        dwarfKernFrame = false;
         codgen(sfunc);                  // generate code
+    }
     if (bstatOn) { t3 = bstatTsc(); bstat.nBytes += sfunc.Ssize; }
     //printf("after codgen for %s Coffset %x\n",sfunc.Sident.ptr,Offset(cseg));
     {

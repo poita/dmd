@@ -317,7 +317,13 @@ private uint classifySymbols(block* startblock)
             fo.alignment = Symbol_Salignsize(*s);
             if (fo.alignment > 16) bail("alignment");
             if (tyvector(tybasic(s.ty()))) bail("vector variable");
-            if (s.ty() & mTYvolatile) fo.state = 0;
+            /* Without optimization, the variables of the source stay in memory, where a
+             * debugger finds them
+             */
+            const keep = config.fulltypes && !(config.flags4 & CFG4optimized) &&
+                (!(s.Sident.ptr[0] == '_' && (s.Sident.ptr[1] == '_' || s.Sident.ptr[1] == 'T')) ||
+                 strcmp(s.Sident.ptr, "__closptr") == 0);   // which locates the variables of a closure
+            if ((s.ty() & mTYvolatile) || keep) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
             else if (ti.kind == K.agg && !kernNoSroa)
@@ -1119,6 +1125,7 @@ private V lower(elem* e)
 {
     V r;
     if (bailed) return r;
+    if (dbgLines) setLine(e.Esrcpos);
     const op = e.Eoper;
     switch (op)
     {
@@ -1591,6 +1598,7 @@ private void buildSsa(Symbol* sfunc, block* startblock)
     for (block* b = startblock; b; b = b.Bnext, bi++)
     {
         startBlock(inblk[bi]);
+        if (dbgLines) setLine(b.Bsrcpos);
         const nsucc = cast(uint)b.Bsucc.length;
         const s0 = nsucc > 0 ? inblk[b.Bsucc[0].Bweight] : none;
         const s1 = nsucc > 1 ? inblk[b.Bsucc[1].Bweight] : none;
@@ -1802,7 +1810,6 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     haveSel = a64; haveSelF = a64;
     cgstate.AArch64 = a64;      // the functions shared with the code generator that deal with calling conventions look at it
     if (a64 ? config.objfmt != OBJ_ELF && config.objfmt != OBJ_MACH : !I64 || config.objfmt != OBJ_ELF) bail("target");
-    else if (config.fulltypes) bail("debug info");
     else if (sfunc.ty() & mTYnaked) bail("naked");
     else if (tyf == TYifunc) bail("interrupt function");
     else if (variadic(sfunc.Stype)) bail("variadic function");
@@ -1818,7 +1825,9 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         import dmd.backend.debugprint : WRfunc;
         WRfunc("kern", sfunc, startblock);
     }
+    dbgLines = config.fulltypes != 0;
     if (!bailed) buildSsa(sfunc, startblock);
+    curLine = 0;
     if (!bailed && kernDump) ssaDump("built");
     if (!bailed)
     {

@@ -969,6 +969,9 @@ void emit()
         if (!fo.local || fo.offset < 0) continue;
         globsym[s].Soffset = fo.offset - anchor;
     }
+    frameAnchorOff = anchor;
+    debugLocs();
+    lineRecs.n = 0; lastLine = 0; endLine = 0;
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; ehSites.n = 0; patchAt = none; epilogueAt = none;
     if (code.cap < 4096) code.grow(4096);
     if (needRecord)
@@ -1024,6 +1027,7 @@ void emit()
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             if (code.n + 512 > code.cap) code.grow(code.n + 512);
+            noteLine(order[p], code.n);
             emitIns(order[p]);
         }
         if (bailed) return;
@@ -1032,13 +1036,14 @@ void emit()
         final switch (blk.term)
         {
             case Term.none: case Term.exit: w32(0xD4200020); break;
-            case Term.ret: leave(); break;
+            case Term.ret: noteEndLine(code.n); leave(); break;
             case Term.retv:
             {
                 const m0 = moves.n;
                 moves.push(Move(retReg1, blk.cond));
                 if (blk.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, blk.retHi));
                 parallelMoves(m0);
+                noteEndLine(code.n);
                 leave();
                 break;
             }
@@ -1265,6 +1270,7 @@ public void a64Write(Symbol* sfunc)
     if (code.n > p) objmod.bytes(seg, base + p, code.p[p .. code.n]);
     Offset(seg) = base + code.n;
     sfunc.Ssize = code.n;
+    writeDebug(sfunc, base, 31);
 
     foreach (ref c; cfas[])
     {

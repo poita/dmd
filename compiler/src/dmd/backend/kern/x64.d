@@ -431,6 +431,7 @@ void resolveJumps()
     }
     foreach (ref r; relocs[]) r.at = adj(r.at);
     foreach (ref c; cfas[]) c.at = adj(c.at);
+    foreach (ref l; lineRecs[]) l.at = adj(l.at);
     foreach (ref es; ehSites[]) { es.start = adj(es.start); es.end = adj(es.end); es.lpad = adj(es.lpad); }
     uint dst = 0, src = 0;
     foreach (k; 0 .. n)
@@ -805,6 +806,9 @@ void emit()
         if (!fo.local || fo.offset < 0) continue;
         globsym[s].Soffset = (fo.stackParam ? frameSize + 8 * npush + 8 + fo.offset : fo.offset) - anchor;
     }
+    frameAnchorOff = anchor;
+    debugLocs();
+    lineRecs.n = 0; lastLine = 0; endLine = 0;
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; ehSites.n = 0;
     if (code.cap < 4096) code.grow(4096);
     foreach (r; 0 .. 16) if ((usedCallee >> r) & 1) { if (r & 8) b8(0x41); b8(0x50 | (r & 7)); cfas.push(Cfa(code.n, cast(ubyte)r)); }
@@ -833,6 +837,7 @@ void emit()
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             if (code.n + 512 > code.cap) code.grow(code.n + 512);
+            noteLine(order[p], code.n);
             emitIns(order[p]);
         }
         uint next = none;
@@ -840,13 +845,14 @@ void emit()
         final switch (blk.term)
         {
             case Term.none: case Term.exit: b8(0x0F); b8(0x0B); break;      // ud2
-            case Term.ret: epilogue(); break;
+            case Term.ret: noteEndLine(code.n); epilogue(); break;
             case Term.retv:
             {
                 const m0 = moves.n;
                 moves.push(Move(retReg1, blk.cond));
                 if (blk.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, blk.retHi));
                 parallelMoves(m0);
+                noteEndLine(code.n);
                 epilogue();
                 break;
             }
@@ -987,6 +993,7 @@ public void kernWrite(Symbol* sfunc)
     if (code.n > p) objmod.bytes(seg, base + p, code.p[p .. code.n]);
     Offset(seg) = base + code.n;
     sfunc.Ssize = code.n;
+    writeDebug(sfunc, base, 7);
 
     // unwinding: the registers pushed and the frame
     uint cfa = 8;

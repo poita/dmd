@@ -19,6 +19,7 @@ module dmd.backend.kern.ssa;
 
 import core.stdc.stdlib : realloc, calloc;
 import core.stdc.string : memset;
+import dmd.backend.cc : Srcpos;
 
 nothrow:
 @nogc:
@@ -182,6 +183,7 @@ void hashReset()
 /// Start a new function
 void ssaReset(uint nvars)
 {
+    lineOf.n = 0; linePos.n = 0; curLine = 0;
     ins.n = 0; blockOf.n = 0; B.n = 0; edges.n = 0; phiops.n = 0; args.n = 0; calls.n = 0; swsucc.n = 0; swval.n = 0;
     nvar = nvars;
     hashReset();
@@ -229,7 +231,32 @@ uint emitRaw(Op op, ubyte ty, uint a, uint b, uint c, ushort fl = 0)
     pragma(inline, true);
     const v = ins.push(Ins(op, ty, fl, a, b, c));
     blockOf.push(cur);
+    if (dbgLines) lineOf.push(curLine);
     return v;
+}
+
+/* Line numbers for debug info: each instruction is made for a source position, which
+ * the code generator notes where it emits the instruction. No instruction is added, so
+ * the code is the same with and without debug info.
+ */
+__gshared
+{
+    bool dbgLines;              // source positions are recorded for this function
+    uint curLine;               // index + 1 in linePos of the position instructions are made for; 0: none
+    Vec!uint lineOf;            // per instruction: as curLine
+    Vec!Srcpos linePos;
+}
+
+void setLine(ref const Srcpos sp)
+{
+    if (!dbgLines || !sp.Slinnum) return;
+    if (linePos.n)
+    {
+        auto l = &linePos[linePos.n - 1];
+        if (l.Slinnum == sp.Slinnum && l.Sfilename is sp.Sfilename) { curLine = linePos.n; return; }
+    }
+    linePos.push(cast(Srcpos)sp);
+    curLine = linePos.n;
 }
 
 uint hashKey(Op op, ubyte ty, uint a, uint b, uint c)

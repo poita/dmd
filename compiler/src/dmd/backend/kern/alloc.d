@@ -49,6 +49,66 @@ __gshared
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
 }
 
+struct LineRec { uint at, line; }
+__gshared Vec!LineRec lineRecs;     // code offsets where the code of a source position starts
+__gshared uint lastLine, endLine;
+__gshared long frameAnchorOff;      // offset from the stack pointer of what Soffset of the variables is relative to
+
+/// The code of instruction v starts at code offset `at`
+void noteLine(uint v, uint at)
+{
+    pragma(inline, true);
+    if (!dbgLines) return;
+    const l = lineOf[v];
+    if (l && l != lastLine)
+    {
+        lastLine = l;
+        if (lineRecs.n && lineRecs[lineRecs.n - 1].at == at) lineRecs[lineRecs.n - 1].line = l;
+        else lineRecs.push(LineRec(at, l));
+    }
+}
+
+/// The code returning from the function starts at code offset `at`: the line the function ends at
+void noteEndLine(uint at)
+{
+    if (!dbgLines) return;
+    auto f = funcsym_p.Sfunc;
+    if (!f.Fendline.Slinnum) return;
+    if (!endLine) endLine = linePos.push(f.Fendline) + 1;
+    if (endLine == lastLine) return;
+    lastLine = endLine;
+    if (lineRecs.n && lineRecs[lineRecs.n - 1].at == at) lineRecs[lineRecs.n - 1].line = endLine;
+    else lineRecs.push(LineRec(at, endLine));
+}
+
+/// Tell the debug info where the variables are: in the frame at Soffset, or nowhere
+void debugLocs()
+{
+    if (!dbgLines) return;
+    foreach (s; 0 .. nsym)
+    {
+        auto fo = &frameObjs[s];
+        globsym[s].SdbgLoc = fo.local && fo.offset >= 0 ? DbgLoc.slot : DbgLoc.none;
+    }
+}
+
+/// Line numbers and frame base of the function written at offset `base` of its segment
+void writeDebug(Symbol* sfunc, targ_size_t base, uint dwarfSp)
+{
+    import dmd.backend.dwarfdbginf : dwarfKernFrame, dwarfKernReg, dwarfKernOff;
+    import dmd.backend.obj : objmod;
+    cgstate.funcoffset = base;
+    dwarfKernFrame = dbgLines;
+    if (!dbgLines) return;
+    dwarfKernReg = dwarfSp;
+    dwarfKernOff = cast(int)frameAnchorOff;
+    const seg = sfunc.Sseg;
+    if (!lineRecs.n || lineRecs[0].at != 0)
+        objmod.linnum(sfunc.Sfunc.Fstartline, seg, base);
+    foreach (ref l; lineRecs[])
+        objmod.linnum(linePos[l.line - 1], seg, base + l.at);
+}
+
 bool isCallLike(ref Ins i) { return i.op == Op.call || i.op == Op.tlsaddr; }
 bool producesValue(ref Ins i)
 {
@@ -156,6 +216,8 @@ void layout()
             const commut = j.op == Op.add || j.op == Op.mul || j.op == Op.and || j.op == Op.or || j.op == Op.xor || j.op == Op.fadd || j.op == Op.fmul;
             const okOp = commut || j.op == Op.sub || j.op == Op.fsub || j.op == Op.fdiv || isCmp;
             if (!okOp || j.ty != l.ty || j.a == j.b || addrOnly(u)) continue;
+            // an add used only as an address stays one whose operands are registers
+            if (j.op == Op.add && j.ty == Ty.i64 && addrUses[u] == uses[u]) continue;
             if (j.a == v && commut && !isConst(j.b)) { j.a = j.b; j.b = v; }
             if (j.b == v || (j.a == v && isCmp)) l.fl |= Ffused;
         }
