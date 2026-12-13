@@ -548,7 +548,7 @@ private void aggStore(uint dst, V v, uint size)
     if (v.hi != none) store(isFloat(ins[v.hi].ty) ? ins[v.hi].ty : ityOfSize(n2), Addr(a.base, a.off + 8), v.hi);
 }
 
-enum inlineCopyMax = 64;
+enum inlineCopyMax = 160;      // 16 bytes go with two instructions
 
 /// Copy size bytes from src to dst
 private void aggCopy(uint dst, uint src, uint size)

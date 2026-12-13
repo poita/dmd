@@ -625,18 +625,21 @@ void emitIns(uint v)
     case Op.fsqrt:
     {
         const d = dst(v); const a = fp(i.a, X15);
+        if (d != a) rr(0, 0x0F57, false, d - 16, d - 16);     // xorps d, d: the result does not wait for what d held
         rr(ty == Ty.f32 ? 0xF3 : 0xF2, 0x0F51, false, d - 16, a - 16);
         finish(v, d); return;
     }
     case Op.cvtff:
     {
         const d = dst(v); const a = fp(i.a, X15);
+        if (d != a) rr(0, 0x0F57, false, d - 16, d - 16);
         rr(ins[i.a].ty == Ty.f32 ? 0xF3 : 0xF2, 0x0F5A, false, d - 16, a - 16);
         finish(v, d); return;
     }
     case Op.i2f:
     {
         const d = dst(v); const a = gp(i.a, RAX);
+        rr(0, 0x0F57, false, d - 16, d - 16);                 // xorps d, d
         rr(ty == Ty.f32 ? 0xF3 : 0xF2, 0x0F2A, i.c == 64, d - 16, a);
         finish(v, d); return;
     }
@@ -645,6 +648,7 @@ void emitIns(uint v)
         const d = dst(v);
         const pfx = ty == Ty.f32 ? 0xF3 : 0xF2;
         movRR(RAX, gp(i.a, RAX));
+        rr(0, 0x0F57, false, d - 16, d - 16);           // xorps d, d
         rr(0, 0x85, true, RAX, RAX);                    // test rax, rax
         b8(0x78); const j1 = code.n; b8(0);             // js L1
         rr(pfx, 0x0F2A, true, d - 16, RAX);
@@ -753,6 +757,9 @@ void emitIns(uint v)
     {
         const s = gp(i.b, RCX), d = gp(i.a, RDX);
         uint o = 0;
+        // 16 bytes at a time through the scratch vector register: movups
+        if (i.c >= 16)
+            for (; o + 16 <= i.c; o += 16) { rm(0, 0x0F10, false, X15 - 16, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x0F11, false, X15 - 16, Mem(cast(ubyte)d, NOREG, 0, o)); }
         for (; o + 8 <= i.c; o += 8) { rm(0, 0x8B, true, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x89, true, RAX, Mem(cast(ubyte)d, NOREG, 0, o)); }
         for (; o + 4 <= i.c; o += 4) { rm(0, 0x8B, false, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x89, false, RAX, Mem(cast(ubyte)d, NOREG, 0, o)); }
         for (; o < i.c; o++) { rm(0, 0x0FB6, false, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x88, false, RAX, Mem(cast(ubyte)d, NOREG, 0, o), true); }
