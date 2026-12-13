@@ -3144,7 +3144,7 @@ private void findUnusedNested(FuncDeclaration fd)
     import dmd.visitor.postorder : walkPostorder;
     import dmd.visitor : StoppableVisitor;
     import dmd.dsymbolsem : toAlias;
-    import dmd.inline : hasInlinedCalls;
+    import dmd.inline : hasInlinedCalls, declaresNestedFunction;
 
     // needsClosure() is not asked, as buildClosure() diagnoses what it changes
     if (!fd.fbody || fd.hasInlineAsm)
@@ -3153,6 +3153,11 @@ private void findUnusedNested(FuncDeclaration fd)
      * leaving out; without it the scan would cost more than it saves
      */
     if (!hasInlinedCalls(fd))
+        return;
+    /* Without a function nested in it there is nothing to find, and none of its
+     * variables is referred to from one
+     */
+    if (!declaresNestedFunction(fd) && fd.closureVars.length == 0)
         return;
     bool simple = true;
     FuncDeclarations declared;

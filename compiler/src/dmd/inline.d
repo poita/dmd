@@ -3245,6 +3245,27 @@ Lno:
 /// The functions a call was inlined into, and the functions enclosing them
 private __gshared bool[void*] inlinedInto;
 
+/// The functions that have a function nested in them, directly or deeper, or in code inlined into them
+private __gshared bool[void*] declaresNested;
+
+/// Records that `nested` is declared inside the functions around it
+public void noteNestedFunction(FuncDeclaration nested)
+{
+    for (Dsymbol p = nested.toParent2(); p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+        {
+            if (cast(void*)f in declaresNested)
+                break;              // the ones around it are recorded already
+            declaresNested[cast(void*)f] = true;
+        }
+}
+
+/// Returns: whether a function may be nested in `fd` or in code inlined into it
+public bool declaresNestedFunction(FuncDeclaration fd)
+{
+    return (cast(void*)fd in declaresNested) !is null;
+}
+
 /***********************************************************
  * Find, without analyzing it, whether the body of a function may have a
  * pragma(inline) statement, which can mark the function to be inlined.
@@ -3399,9 +3420,14 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
     scope ids = new InlineDoState(parent, fd);
     ids.propagateNRVO = propagateNRVO;
 
+    const nestedToo = declaresNestedFunction(fd);
     for (Dsymbol p = parent; p; p = p.toParent2())
         if (auto f = p.isFuncDeclaration())
+        {
             inlinedInto[cast(void*)f] = true;
+            if (nestedToo)
+                declaresNested[cast(void*)f] = true;    // (its body comes with what it declares)
+        }
 
     /* A function literal outside any function can still be called from other
      * modules (through an enum holding it), so the caller records it to be
