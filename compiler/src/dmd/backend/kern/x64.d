@@ -780,7 +780,8 @@ void emit()
     {
         auto fo = &frameObjs[s];
         if (fo.stackParam || fo.offset != -2) continue;
-        const al = fo.alignment >= 16 ? 16 : 8;
+        // as the code generator has it: what is 16 bytes or more is aligned to 16 (core.atomic relies on it)
+        const al = fo.alignment >= 16 || fo.size >= 16 ? 16 : 8;
         if (al == 16) align16 = true;
         off = (off + al - 1) & ~(al - 1);
         fo.offset = off;

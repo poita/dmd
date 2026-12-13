@@ -96,6 +96,7 @@ struct Blk
                             // inv: the first is where the call returns to, the others are the
                             // handlers, innermost first, with the catch block (block*) or 0 in swval
     uint retHi;
+    ubyte retHfaN, retHfaEsz;   // AArch64 retv: cond is the address of retHfaN floating point values of retHfaEsz bytes to return
     uint rpo, idom, loop;   // loop: innermost loop header (block id) or none
     uint memEpoch;
 }
@@ -129,6 +130,8 @@ struct CallInfo
     ubyte reg1, reg2;   // result registers, noReg if none
     ubyte nxmm;         // variadic: number of XMM registers used
     bool variadic;
+    ubyte hfaN, hfaEsz; // AArch64: the result is hfaN floating point registers of hfaEsz bytes, stored to hfaObj
+    uint hfaObj;        // the frame object
 }
 enum ubyte noReg = 0xFF;
 

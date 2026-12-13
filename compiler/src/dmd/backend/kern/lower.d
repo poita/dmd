@@ -73,6 +73,7 @@ __gshared
     private Vec!(elem*) paramTmp;
     private Vec!uint argTmp;
     private Vec!uint pendTmp;
+    private Vec!uint byRefTmp;
     private Vec!uint inblk;          // SSA block of each input block
     private Vec!uint predsLeft;      // input predecessors not yet lowered
     private Vec!uint saveWeight;
@@ -242,6 +243,7 @@ private bool opSupported(uint op)
         case OPaddass: case OPminass: case OPmulass: case OPdivass: case OPmodass: case OPshrass: case OPshlass: case OPandass: case OPxorass: case OPorass: case OPashrass:
         case OPle: case OPgt: case OPlt: case OPge: case OPeqeq: case OPne:
         case OPd_s32: case OPs32_d: case OPd_u32: case OPu32_d: case OPd_s64: case OPs64_d: case OPd_u64: case OPu64_d: case OPd_f: case OPf_d:
+        case OPd_s16: case OPd_u16:
         case OPs16_32: case OPu16_32: case OP32_16: case OPu8_16: case OPs8_16: case OP16_8: case OPu32_64: case OPs32_64: case OP64_32:
         case OPu64_128: case OPs64_128: case OP128_64: case OPmsw:
         case OPparam: case OPcall: case OPucall: case OPcallns: case OPucallns: case OPstrpar:
@@ -311,7 +313,6 @@ private uint classifySymbols(block* startblock)
         {
             fo.local = true;
             fo.stackParam = cls == SC.parameter;
-            if (a64 && fo.stackParam) bail("stack parameter");
             const ti = tinfo(s.ty(), s.Stype);
             fo.size = cast(uint)type_size(s.Stype);
             fo.alignment = Symbol_Salignsize(*s);
@@ -339,7 +340,12 @@ private uint classifySymbols(block* startblock)
                 if (fo.state == 1 && (r2 != NOREG || (r1 >= fpBase) != isFloat(fo.ty))) fo.state = 0;
                 if (fo.state == 2 && (r2 >= fpBase || r1 >= fpBase)) fo.state = 0;
                 if (r2 != NOREG && r2 >= regLim) bail("fastpar register");
-                if (a64 && !a64RegsOk(s.ty(), s.Stype)) bail("aggregate parameter");
+                if (a64 && !a64RegsOk(s.ty(), s.Stype))
+                {
+                    uint hn, he;
+                    if (a64ByRef(s.ty(), s.Stype) || a64HfaMem(s.ty(), s.Stype, hn, he)) fo.state = 0;
+                    else bail("aggregate parameter");
+                }
             }
         }
         else if (cls == SC.static_ || cls == SC.locstat || cls == SC.global || cls == SC.extern_ || cls == SC.comdat || cls == SC.comdef)
@@ -433,6 +439,24 @@ private bool a64RegsOk(tym_t ty, type* t)
         case AggregateABI.Kind.hfa: return a.nregs == 1 || (a.nregs == 2 && a.esz == 8);
         case AggregateABI.Kind.byRef: return false;
     }
+}
+
+/// AArch64: whether a value of this type goes in up to four floating point registers that a64RegsOk() turns down
+private bool a64HfaMem(tym_t ty, type* t, out uint n, out uint esz)
+{
+    import dmd.backend.arm.cod1 : holdsAggregate, aarch64Aggregate, AggregateABI;
+    if (!holdsAggregate(ty, t) || a64RegsOk(ty, t)) return false;
+    const a = aarch64Aggregate(t);
+    if (a.kind != AggregateABI.Kind.hfa || (a.esz != 4 && a.esz != 8)) return false;
+    n = a.nregs; esz = a.esz;
+    return true;
+}
+
+/// AArch64: whether a value of this type is passed as the address of a copy
+private bool a64ByRef(tym_t ty, type* t)
+{
+    import dmd.backend.arm.cod1 : holdsAggregate, aarch64Aggregate, AggregateABI;
+    return holdsAggregate(ty, t) && aarch64Aggregate(t).kind == AggregateABI.Kind.byRef;
 }
 
 /// AArch64: the registers a value of this type is returned in. Returns false if the kernel does not handle it.
@@ -894,7 +918,15 @@ private V lowerCall(elem* e)
             argTmp[abase + i * 3] = 8; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = 0;
             continue;
         }
-        if (a64 && !a64RegsOk(ep.Ety, ep.ET)) { bail("aggregate argument"); break; }
+        uint special = 0;       // how an aggregate that a64RegsOk() turns down is passed
+        if (a64 && !a64RegsOk(ep.Ety, ep.ET))
+        {
+            uint hn, he;
+            if (i < nvariadic) { bail("aggregate argument"); break; }
+            if (a64ByRef(ep.Ety, ep.ET)) special = 0x8100_0000;
+            else if (a64HfaMem(ep.Ety, ep.ET, hn, he)) special = 0x8200_0000 | (hn << 8) | he;
+            else { bail("aggregate argument"); break; }
+        }
         if (i < nvariadic)
         {
             if (ti.kind == K.agg && !tyaggregate(ep.Ety)) { bail("variadic aggregate"); break; }
@@ -906,15 +938,28 @@ private V lowerCall(elem* e)
         if (FuncParamRegs_alloc(cgstate, fpr, ep.ET, ep.Ety, r1, r2))
         {
             if (r1 >= regLim || (r2 != NOREG && r2 >= regLim)) { bail("argument register"); break; }
-            if (a64 && (ti.kind == K.int_ || ti.kind == K.flt) && r2 != NOREG) { bail("argument class"); break; }
-            argTmp[abase + i * 3] = r1; argTmp[abase + i * 3 + 1] = r2; argTmp[abase + i * 3 + 2] = 0;
+            if (a64 && !special && (ti.kind == K.int_ || ti.kind == K.flt) && r2 != NOREG) { bail("argument class"); break; }
+            argTmp[abase + i * 3] = r1; argTmp[abase + i * 3 + 1] = r2; argTmp[abase + i * 3 + 2] = special;
+            continue;
+        }
+        if ((special >> 24) == 0x81) { bail("aggregate argument by reference on the stack"); break; }
+        if (a64)
+        {   // as cdfunc() of the code generator has it
+            import dmd.backend.arm.cod1 : holdsAggregate, aarch64StackAggregate;
+            uint sz = cast(uint)paramsize(ep, tyf);
+            if (sz == 0) sz++;
+            uint al = el_alignsize(ep);
+            if (holdsAggregate(ep.Ety, ep.ET)) aarch64StackAggregate(ep.ET, sz, al);
+            if (al > 16) al = 16;
+            numpara = (numpara + (al - 1)) & ~(al - 1);
+            argTmp[abase + i * 3] = NOREG; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = numpara;
+            numpara += sz;
             continue;
         }
         const psize = cast(uint)((paramsize(ep, tyf) + 7) & ~7);
         const alignsize = el_alignsize(ep);
         if (alignsize > 16) { bail("argument alignment"); break; }
         if (alignsize > 8) numpara = (numpara + (alignsize - 1)) & ~(alignsize - 1);
-        if (a64) { bail("stack argument"); break; }
         argTmp[abase + i * 3] = NOREG; argTmp[abase + i * 3 + 1] = NOREG; argTmp[abase + i * 3 + 2] = numpara;
         numpara += psize;
     }
@@ -939,7 +984,33 @@ private V lowerCall(elem* e)
         V v = ep.Eoper == OPstrpar ? lower(ep.E1) : lower(ep);
         if (bailed) break;
         if (ti.kind == K.agg && !v.addr && v.lo == none && ti.size) { bail("aggregate argument"); break; }
-        if (r1 != NOREG)
+        if (r1 != NOREG && (off & 0x8000_0000))
+        {
+            Addr src;
+            if (ti.kind == K.agg) src = splitAddr(aggToMemory(v));
+            else
+            {   // the aggregate as a value of another type
+                src = Addr(frameAddr(newTemp(16), 0), 0);
+                store(ti.ty, src, val(v.lo));
+                if (ti.kind == K.pair) store(Ty.i64, Addr(src.base, 8), val(v.hi));
+            }
+            if ((off >> 24) == 0x81)
+            {   // the address of a copy
+                const t = frameAddr(newTemp((ti.size + 7) & ~7, 16), 0);
+                aggCopy(t, joinAddr(src), ti.size);
+                pend.push(t); pend.push(r1); nreg++;
+            }
+            else
+            {   // its floating point members in consecutive registers
+                const hn = (off >> 8) & 0xFF, he = off & 0xFF;
+                foreach (k; 0 .. hn)
+                {
+                    pend.push(load(he == 4 ? Ty.f32 : Ty.f64, Addr(src.base, src.off + cast(int)(k * he))));
+                    pend.push(r1 + k); nreg++;
+                }
+            }
+        }
+        else if (r1 != NOREG)
         {
             final switch (ti.kind)
             {
@@ -967,7 +1038,11 @@ private V lowerCall(elem* e)
             if (npend + 2 > pstack.length) { bail("many stack arguments"); break; }
             final switch (ti.kind)
             {
-                case K.int_: pstack[npend++] = Pend(PSTORE, widen(val(v.lo), ep.Ety, ti.ty), off, 0, Ty.i64); break;
+                case K.int_:
+                    // AArch64: an argument takes the stack space of its type
+                    if (a64) pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, ti.ty);
+                    else pstack[npend++] = Pend(PSTORE, widen(val(v.lo), ep.Ety, ti.ty), off, 0, Ty.i64);
+                    break;
                 case K.flt: pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, ti.ty); break;
                 case K.pair:
                     pstack[npend++] = Pend(PSTORE, val(v.lo), off, 0, Ty.i64);
@@ -1037,7 +1112,27 @@ private V lowerCall(elem* e)
     if (ti.kind != K.void_)
     {
         if (!a64) allocretregs(cgstate, e.Ety, e.ET, tyf, q1, q2);
-        else if (!a64RetRegs(e.Ety, e.ET, tyf, q1, q2)) { bail("aggregate result"); return r; }
+        else if (!a64RetRegs(e.Ety, e.ET, tyf, q1, q2))
+        {
+            uint hn, he;
+            if (!a64HfaMem(e.Ety, e.ET, hn, he)) { bail("aggregate result"); return r; }
+            // floating point registers, which the call stores to a temporary
+            ci.reg1 = ci.reg2 = noReg;
+            ci.hfaN = cast(ubyte)hn; ci.hfaEsz = cast(ubyte)he;
+            ci.hfaObj = newTemp(ti.kind == K.agg ? (ti.size + 7) & ~7 : 16);
+            const fa = frameAddr(ci.hfaObj, 0);     // made before the call, so that the temporary is known to be used
+            emitRaw(Op.call, Ty.none, first, nreg * 2, calls.push(ci), Fpinned);
+            hasCalls = true;
+            invokeSplit();
+            clobberMemory();
+            if (ti.kind == K.agg) { r.lo = fa; r.addr = true; }
+            else
+            {   // the aggregate as a value of another type
+                r.lo = load(ti.ty, Addr(fa, 0));
+                if (ti.kind == K.pair) r.hi = load(Ty.i64, Addr(fa, 8));
+            }
+            return r;
+        }
         if ((q1 != NOREG && q1 >= regLim) || (q2 != NOREG && q2 >= regLim)) { bail("result register"); return r; }
         if (a64 && (ti.kind == K.int_ || ti.kind == K.flt) && q2 != NOREG) { bail("result class"); return r; }
         if (q1 == NOREG && !(ti.kind == K.agg && ti.size == 0)) { bail("result in memory"); return r; }
@@ -1085,7 +1180,50 @@ private V lowerMemOp(elem* e)
     if (e.Eoper == OPmemset)
     {
         // (s OPmemset (numbytes OPparam value))
-        if (tinfo(p.E2).kind != K.int_ || tysize(p.E2.Ety) != 1) { bail("memset of wide values"); return r; }
+        const tv = tinfo(p.E2);
+        if (tv.kind != K.int_ && tv.kind != K.flt) { bail("memset of wide values"); return r; }
+        if (tv.size != 1)
+        {   // count elements of 2, 4 or 8 bytes: a loop
+            const tn = tinfo(p.E1);
+            if (tn.kind != K.int_ || tn.size < 4) { bail("memset count"); return r; }
+            const s = val(lower(e.E1).lo);
+            uint n = val(lower(p.E1).lo);
+            const v = val(lower(p.E2).lo);
+            if (bailed) return r;
+            if (tn.size == 4) n = ext(Op.zext, Ty.i64, n, 32);
+            if (isConst(n) && constVal(n) * tv.size <= inlineCopyMax)
+            {
+                const a = splitAddr(s);
+                foreach (k; 0 .. cast(uint)constVal(n)) store(tv.ty, Addr(a.base, a.off + cast(int)(k * tv.size)), v);
+                r.lo = s;
+                return r;
+            }
+            if (cast(ulong)(B.n + 3) * nvar > (1 << 24)) { bail("too many variables"); return r; }
+            const h = newBlock(), body_ = newBlock(), x = newBlock();
+            const zero = konst(Ty.i64, 0);
+            jumpTo(h);
+            startBlock(h);
+            // the predecessors of a block are listed newest first: the body, then where the loop is entered from
+            const first = phiops.n; phiops.push(zero); phiops.push(zero);
+            const i = emitRaw(Op.phi, Ty.i64, first, 2, 0);
+            phiNext.setLen(ins.n);
+            phiNext[i] = B[h].phiHead; B[h].phiHead = i;
+            const c = cmpop(Cond.ult, Ty.i64, i, n);
+            endBlock();
+            B[cur].term = Term.br; B[cur].cond = c; B[cur].s0 = body_; B[cur].s1 = x;
+            addEdge(cur, body_); addEdge(cur, x);
+            sealBlock(body_); startBlock(body_);
+            uint sh = 0; while ((1u << sh) < tv.size) sh++;
+            const ad = binop(Op.add, Ty.i64, s, binop(Op.shl, Ty.i64, i, konst(Ty.i64, sh)));
+            store(tv.ty, Addr(ad, 0), v);
+            const i2 = binop(Op.add, Ty.i64, i, konst(Ty.i64, 1));
+            jumpTo(h);
+            phiops[first] = i2;
+            sealBlock(h);
+            sealBlock(x); startBlock(x);
+            r.lo = s;
+            return r;
+        }
         const s = val(lower(e.E1).lo);
         const n = val(lower(p.E1).lo);
         const v = val(lower(p.E2).lo);
@@ -1256,7 +1394,10 @@ private V lower(elem* e)
     }
     case OPstreq:
     {
-        const ti = tinfo(e);
+        auto ti = tinfo(e);
+        // the type of the assignment may be other than that of the aggregate copied
+        if (ti.kind != K.agg && e.ET && tyaggregate(e.ET.Tty)) ti = TI(K.agg, Ty.i64, cast(uint)type_size(e.ET));
+        if (ti.kind != K.agg) ti = tinfo(e.E1);
         if (ti.kind != K.agg) { bail("streq type"); return r; }
         V src = lower(e.E2);
         if (bailed) return r;
@@ -1354,14 +1495,15 @@ private V lower(elem* e)
         }
         return r;
     }
-    case OPd_s32: case OPd_s64: case OPd_u32: case OPd_u64:
+    case OPd_s32: case OPd_s64: case OPd_u32: case OPd_u64: case OPd_s16: case OPd_u16:
     {
         const t1 = tinfo(e.E1);
         if (t1.kind != K.flt || tinfo(e).kind != K.int_) { bail("float to int"); return r; }
         const a = val(lower(e.E1).lo);
         const isf = t1.ty == Ty.f32;
         if (op == OPd_u64) r.lo = pure_(Op.f2u, Ty.i64, a, 0, isf);
-        else r.lo = pure_(Op.f2i, op == OPd_s32 ? Ty.i32 : Ty.i64, a, 0, isf);
+        // 16 bits: converted to 32 bits, of which the consumers use the low ones
+        else r.lo = pure_(Op.f2i, op == OPd_s32 || op == OPd_s16 || op == OPd_u16 ? Ty.i32 : Ty.i64, a, 0, isf);
         return r;
     }
     case OPbsf: case OPbsr:
@@ -1553,8 +1695,25 @@ private void buildSsa(Symbol* sfunc, block* startblock)
             const r1 = s.Spreg, r2 = s.Spreg2;
             const sz = fo.size;
             ubyte pty(reg_t r, uint n) { return r >= fpBase ? (n <= 4 ? Ty.f32 : Ty.f64) : Ty.i64; }
-            if (r2 != NOREG && sz <= 8) { bail("two registers for a small parameter"); return; }
             const fa = frameAddr(i, 0);
+            if (a64 && !a64RegsOk(s.ty(), s.Stype))
+            {
+                uint hn, he;
+                if (a64HfaMem(s.ty(), s.Stype, hn, he))
+                {   // consecutive floating point registers
+                    foreach (k; 0 .. hn)
+                    {
+                        pendTmp.push(emitRaw(Op.param, he == 4 ? Ty.f32 : Ty.f64, 0, 0, r1 + k, Fpinned));
+                        pendTmp.push(fa); pendTmp.push(k * he);
+                    }
+                }
+                else
+                {   // the register has the address of the caller's copy
+                    byRefTmp.push(emitRaw(Op.param, Ty.i64, 0, 0, r1, Fpinned)); byRefTmp.push(fa); byRefTmp.push(sz);
+                }
+                continue;
+            }
+            if (r2 != NOREG && sz <= 8) { bail("two registers for a small parameter"); return; }
             const t1 = pty(r1, sz < 8 ? sz : 8);
             pendTmp.push(emitRaw(Op.param, t1, 0, 0, r1, Fpinned)); pendTmp.push(fa); pendTmp.push(0);
             if (r2 != NOREG)
@@ -1567,6 +1726,9 @@ private void buildSsa(Symbol* sfunc, block* startblock)
     for (uint k = 0; k < pendTmp.n; k += 3)
         store(ins[pendTmp[k]].ty, Addr(pendTmp[k + 1], pendTmp[k + 2]), pendTmp[k]);
     pendTmp.n = 0;
+    for (uint k = 0; k < byRefTmp.n; k += 3)
+        aggCopy(byRefTmp[k + 1], byRefTmp[k], byRefTmp[k + 2]);
+    byRefTmp.n = 0;
     {
         // parameters passed on the stack
         uint off = 0;
@@ -1575,11 +1737,35 @@ private void buildSsa(Symbol* sfunc, block* startblock)
             Symbol* s = globsym[i];
             auto fo = &frameObjs[i];
             if (s.Sclass != SC.parameter) continue;
-            const al = fo.alignment >= 16 ? 16 : 8;
-            off = (off + al - 1) & ~(al - 1);
-            fo.offset = off;
-            off += fo.size;
             if (s.Sflags & SFLdouble) { bail("float passed as double"); return; }
+            if (a64)
+            {   // as stackoffsets() of the code generator has it
+                import dmd.backend.arm.cod1 : aarch64StackAggregate;
+                uint al = fo.alignment > 16 ? 16 : fo.alignment;
+                uint slot = 0;
+                if (type_zeroSize(s.Stype, tybasic(sfunc.Stype.Tty)))
+                {
+                    off = (off + 7) & ~7;
+                    fo.offset = off;
+                    continue;
+                }
+                if (config.exe == EX_OSX64)
+                {
+                    if (tyaggregate(s.ty())) aarch64StackAggregate(s.Stype, slot, al);
+                    off = (off + al - 1) & ~(al - 1);
+                }
+                else if (al >= 16) off = (off + 15) & ~15;
+                else off = (off + 7) & ~7;
+                fo.offset = off;
+                off += slot ? slot : fo.size ? fo.size : 1;
+            }
+            else
+            {
+                const al = fo.alignment >= 16 ? 16 : 8;
+                off = (off + al - 1) & ~(al - 1);
+                fo.offset = off;
+                off += fo.size;
+            }
             if (fo.state == 1) writeVar(fo.var, entry, load(fo.ty, Addr(frameAddr(i, 0), 0)));
             else if (fo.state == 2)
             {
@@ -1668,7 +1854,26 @@ private void buildSsa(Symbol* sfunc, block* startblock)
                 else
                 {   // the function's return type says how the value is returned, which the type of e may no longer
                     type* tret = sfunc.Stype.Tnext;
-                    if (!a64RetRegs(e.Ety, tret && tyaggregate(tret.Tty) ? tret : e.ET, tyf, r1, r2)) { bail("aggregate result"); return; }
+                    type* tr = tret && tyaggregate(tret.Tty) ? tret : e.ET;
+                    if (!a64RetRegs(e.Ety, tr, tyf, r1, r2))
+                    {
+                        uint hn, he;
+                        if (!a64HfaMem(tr.Tty, tr, hn, he)) { bail("aggregate result"); return; }
+                        if (ti.kind == K.void_ || (!v.addr && v.lo == none)) { bail("aggregate result value"); return; }
+                        // the code returning loads the floating point registers
+                        uint src;
+                        if (ti.kind == K.agg) src = aggToMemory(v);
+                        else
+                        {   // the aggregate as a value of another type
+                            src = frameAddr(newTemp(16), 0);
+                            store(ti.ty, Addr(src, 0), val(v.lo));
+                            if (ti.kind == K.pair) store(Ty.i64, Addr(src, 8), val(v.hi));
+                        }
+                        endBlock();
+                        B[cur].term = Term.retv; B[cur].cond = src; B[cur].retHi = none;
+                        B[cur].retHfaN = cast(ubyte)hn; B[cur].retHfaEsz = cast(ubyte)he;
+                        break;
+                    }
                     if ((ti.kind == K.int_ || ti.kind == K.flt) && r2 != NOREG) { bail("return class"); return; }
                 }
                 if ((r1 != NOREG && r1 >= regLim) || (r2 != NOREG && r2 >= regLim)) { bail("return register"); return; }

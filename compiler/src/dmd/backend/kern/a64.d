@@ -196,6 +196,8 @@ void stSlot(uint r, int slot) { ldst(false, 3, r >= V0, r, slotMem(slot)); }
 Mem frameMem(uint obj, int off)
 {
     if (obj == outObj) return Mem(SP, NOREG, 0, off);
+    // a parameter passed on the stack is above the frame and the saved registers
+    if (frameObjs[obj].stackParam) return Mem(SP, NOREG, 0, cast(int)(frameSize + saveSize + frameObjs[obj].offset + off));
     return Mem(SP, NOREG, 0, frameObjs[obj].offset + off);
 }
 void* symOf(ref Ins i) { return cast(void*)cast(size_t)(i.b | (cast(ulong)i.c << 32)); }
@@ -898,6 +900,9 @@ void emitIns(uint v)
         // keep the second result from the move of the first
         if (ci.reg2 != noReg) { if (ci.reg2 >= V0) fmovRR(V31, ci.reg2); else movRR(TB, ci.reg2); }
         if (ty != Ty.none) resultFrom(v, ci.reg1);
+        if (ci.hfaN && frameObjs[ci.hfaObj].offset >= 0)
+            foreach (k; 0 .. ci.hfaN)
+                ldst(false, ci.hfaEsz == 4 ? 2 : 3, true, V0 + k, frameMem(ci.hfaObj, k * ci.hfaEsz));
         return;
     }
     case Op.callhi: resultFrom(v, i.c >= V0 ? V31 : TB); return;
@@ -938,17 +943,18 @@ void emit()
     foreach (v; 0 .. ins.n)
     {
         auto i = &ins[v];
-        if (i.op == Op.frameaddr && (i.fl & Flive) && i.c != outObj) frameObjs[i.c].offset = -2;
+        if (i.op == Op.frameaddr && (i.fl & Flive) && i.c != outObj && !frameObjs[i.c].stackParam) frameObjs[i.c].offset = -2;
     }
     // variables that nested functions refer to are in memory whether this function uses them or not
     foreach (s; 0 .. nsym)
-        if (frameObjs[s].local && frameObjs[s].state == 0 && (globsym[s].ty() & mTYvolatile))
+        if (frameObjs[s].local && !frameObjs[s].stackParam && frameObjs[s].state == 0 && (globsym[s].ty() & mTYvolatile))
             frameObjs[s].offset = -2;
     foreach (s; 0 .. frameObjs.n)
     {
         auto fo = &frameObjs[s];
-        if (fo.offset != -2) continue;
-        const al = fo.alignment >= 16 ? 16 : 8;
+        if (fo.stackParam || fo.offset != -2) continue;
+        // as the code generator has it: what is 16 bytes or more is aligned to 16 (core.atomic relies on it)
+        const al = fo.alignment >= 16 || fo.size >= 16 ? 16 : 8;
         off = (off + al - 1) & ~(al - 1);
         fo.offset = off;
         off += (fo.size + 7) & ~7;
@@ -967,7 +973,7 @@ void emit()
     {
         auto fo = &frameObjs[s];
         if (!fo.local || fo.offset < 0) continue;
-        globsym[s].Soffset = fo.offset - anchor;
+        globsym[s].Soffset = (fo.stackParam ? frameSize + saveSize + fo.offset : fo.offset) - anchor;
     }
     frameAnchorOff = anchor;
     debugLocs();
@@ -1039,6 +1045,19 @@ void emit()
             case Term.ret: noteEndLine(code.n); leave(); break;
             case Term.retv:
             {
+                if (blk.retHfaN)
+                {   // floating point registers from memory
+                    const esz = blk.retHfaEsz;
+                    Mem m = addrMem(blk.cond, 0);
+                    foreach (k; 0 .. blk.retHfaN)
+                    {
+                        Mem mk = m; mk.disp += k * esz;
+                        ldst(true, esz == 4 ? 2 : 3, true, V0 + k, mk);
+                    }
+                    noteEndLine(code.n);
+                    leave();
+                    break;
+                }
                 const m0 = moves.n;
                 moves.push(Move(retReg1, blk.cond));
                 if (blk.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, blk.retHi));
