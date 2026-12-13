@@ -148,7 +148,9 @@ extern (C) int _Dmain(const(char)[][] dargs)
             fputs(buf.peekChars(), stderr);
         }
 
-    return tryMain(dargs, global.params);
+    const rc = tryMain(dargs, global.params);
+    { import dmd.templatesem : feStatOn, feStatReport; if (feStatOn) feStatReport(); }
+    return rc;
 }
 
 /************************************************************************************/
@@ -170,6 +172,7 @@ private:
  */
 private int tryMain(const(char)[][] argv, out Param params)
 {
+    { import dmd.templatesem : feStatOn; import core.stdc.stdlib : getenv; feStatOn = getenv("DMD_FESTAT") !is null; }
     import dmd.common.charactertables;
     import dmd.sarif;
     import core.stdc.stdarg;

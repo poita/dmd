@@ -868,6 +868,8 @@ void templateDeclarationSemantic(Scope* sc, TemplateDeclaration tempdecl)
 
 void templateInstanceSemantic(TemplateInstance tempinst, Scope* sc, ArgumentList argumentList)
 {
+    if (feStatOn) feEnter(tempinst, 0);
+    scope (exit) if (feStatOn) feLeave();
     auto eSink = global.errorSink;
 
     void Lerror()
@@ -1473,6 +1475,8 @@ Laftersemantic:
 
 void templateInstanceSemantic3(TemplateInstance tempinst, Scope* sc, Scope* sc2)
 {
+    if (feStatOn) feEnter(tempinst, 1);
+    scope (exit) if (feStatOn) feLeave();
     if ((sc.func || sc.fullinst) && !tempinst.tinst)
     {
         /* If a template is instantiated inside function, the whole instantiation
@@ -6109,7 +6113,9 @@ void functionResolve(ref MatchAccumulator m, Dsymbol dstart, Loc loc, Scope* sc,
             ti.parent = td.parent;  // Maybe calculating valid 'enclosing' is unnecessary.
 
             auto fd = f;
+            const feT0 = feStatOn ? feStatBegin() : 0;
             MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
+            if (feStatOn) feStatEnd(feT0, td, f, tiargs, tthis, argumentList, x);
             MATCH mta = x.mta;
             MATCH mfa = x.mfa;
             //printf("match:t/f = %d/%d\n", mta, mfa);
@@ -8301,4 +8307,127 @@ private Expression getExpression(RootObject o)
 {
     auto s = isDsymbol(o);
     return s ? .getValue(s) : .getValue(isExpression(o));
+}
+
+
+/* ---- DMD_FESTAT=1: how often function template matching repeats the same question (measurement only) */
+__gshared bool feStatOn;
+private __gshared bool feStatInit;
+private __gshared int[string] feSeen;
+private __gshared ulong feCalls, feRepeats, feTime, feRepTime;
+private __gshared int feDepth;
+
+private ulong feNow() nothrow @nogc @trusted
+{
+    import core.sys.posix.time : clock_gettime, timespec, CLOCK_MONOTONIC;
+    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1_000_000_000UL + t.tv_nsec;
+}
+
+ulong feStatBegin()
+{
+    feDepth++;
+    return feNow();
+}
+
+extern (C) private void feStatPrint()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    fprintf(stderr, "FESTAT deduce calls %llu, repeats %llu (%.1f%%), time %.3f s (exclusive of nesting: no), repeat time %.3f s, distinct %llu\n",
+        feCalls, feRepeats, feCalls ? 100.0 * feRepeats / feCalls : 0.0, feTime / 1e9, feRepTime / 1e9, cast(ulong)feSeen.length);
+}
+
+void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, ArgumentList argumentList, MATCHpair x)
+{
+    import dmd.common.outbuffer : OutBuffer;
+    const dt = feNow() - t0;
+    feDepth--;
+    
+    OutBuffer b;
+    b.printf("%p %p|", cast(void*)td, cast(void*)f);
+    if (tiargs) foreach (o; *tiargs)
+    {
+        if (auto t = isType(o)) { b.writestring(t.deco ? t.deco : "?"); }
+        else if (auto e = isExpression(o)) { b.writestring(e.toChars()); if (e.type && e.type.deco) b.writestring(e.type.deco); }
+        else if (auto sym = isDsymbol(o)) b.printf("%p", cast(void*)sym);
+        else b.writestring("?");
+        b.writeByte(',');
+    }
+    b.writeByte('|');
+    if (tthis && tthis.deco) b.writestring(tthis.deco);
+    b.writeByte('|');
+    foreach (i, e; argumentList.arguments ? (*argumentList.arguments)[] : null)
+    {
+        if (!e) { b.writestring("null,"); continue; }
+        if (e.type && e.type.deco) b.writestring(e.type.deco);
+        b.printf(":%d", e.isLvalue());
+        if (e.isConst()) b.writestring(e.toChars());   // (literals convert implicitly by value)
+        b.writeByte(',');
+    }
+    if (argumentList.names) foreach (n; *argumentList.names) b.writestring(n.name ? n.name.toChars() : "-");
+    b.printf("|%d %d", x.mta, x.mfa);
+    const k = b.extractSlice().idup;
+    feCalls++;
+    if (feDepth == 0) feTime += dt;
+    if (auto p = k in feSeen) { feRepeats++; if (feDepth == 0) feRepTime += dt; (*p)++; }
+    else feSeen[k] = 1;
+}
+
+/* exclusive time per template: semantic of its instances (0) and semantic3 of their members (1) */
+private struct FeProf { ulong n0, n1, t0, t1; }
+private __gshared FeProf[void*] feProf;
+private __gshared void*[256] feStack;
+private __gshared ubyte[256] feKind;
+private __gshared uint feSp;
+private __gshared ulong feLast;
+
+private void feCharge(ulong now)
+{
+    if (feSp && feSp <= feStack.length)
+    {
+        auto p = feStack[feSp - 1] in feProf;
+        if (feKind[feSp - 1]) p.t1 += now - feLast; else p.t0 += now - feLast;
+    }
+    feLast = now;
+}
+
+void feEnter(TemplateInstance ti, ubyte kind)
+{
+    
+    const now = feNow();
+    feCharge(now);
+    void* key = ti.tempdecl ? cast(void*)ti.tempdecl : cast(void*)ti;
+    auto p = key in feProf;
+    if (!p) { feProf[key] = FeProf.init; p = key in feProf; }
+    if (kind) p.n1++; else p.n0++;
+    if (feSp < feStack.length) { feStack[feSp] = key; feKind[feSp] = kind; }
+    feSp++;
+}
+
+void feLeave()
+{
+    feCharge(feNow());
+    feSp--;
+}
+
+void feStatReport() { feStatPrint(); feProfPrint(); }
+
+extern (C) private void feProfPrint()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import core.stdc.stdlib : qsort;
+    static struct E { void* k; ulong t; }
+    E[] es;
+    ulong total = 0;
+    foreach (k, v; feProf) { es ~= E(cast(void*)k, v.t0 + v.t1); total += v.t0 + v.t1; }
+    static extern (C) int cmp(const void* a, const void* b) { const x = (cast(const(E)*)a).t, y = (cast(const(E)*)b).t; return x < y ? 1 : x > y ? -1 : 0; }
+    qsort(es.ptr, es.length, E.sizeof, &cmp);
+    fprintf(stderr, "FEPROF total in instances %.3f s, %d templates\n", total / 1e9, cast(int)es.length);
+    foreach (e; es[0 .. es.length < 60 ? es.length : 60])
+    {
+        auto v = feProf[e.k];
+        auto td = (cast(Dsymbol)e.k);
+        fprintf(stderr, "FEPROF %8.1f ms  sem %7.1f ms n=%6llu  sem3 %7.1f ms n=%6llu  %s  %s\n", e.t / 1e6, v.t0 / 1e6, v.n0, v.t1 / 1e6, v.n1,
+            td.toPrettyChars(), td.loc.toChars());
+    }
 }
