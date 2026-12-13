@@ -42,7 +42,7 @@ enum uint a64FpCalleeSaved = 0x0000_FF00;       // v8..v15 (their low halves)
 struct Reloc { uint at; void* sym; ubyte kind; }    // kind 0: call, 1: page of the address (adrp), 2: offset in the page
 /// A branch to resolve
 struct Fix { uint at; uint tgt; ubyte kind; }
-enum : ubyte { FixCond = 1, FixLocal = 2, FixTest = 4 }          // 19 bit displacement, not 26; tgt is a code position, not a block
+enum : ubyte { FixCond = 1, FixLocal = 2, FixTest = 4, FixTable = 8 }          // 19 bit displacement, not 26; tgt is a code position, not a block
 struct Cfa { uint at; ubyte kind; ubyte reg; int off; }     // kind 0: the CFA is reg + off; 1: reg is saved at CFA + off
 
 __gshared
@@ -50,6 +50,7 @@ __gshared
     Vec!Fix fixups;
     Vec!Reloc relocs;
     Vec!Cfa cfas;
+    Vec!uint swOrder, swDflt, swStub;
     bool useTbz;
     uint epilogueAt;        // where the epilogue is, or none
     Vec!uint stubs;         // landing pads with moves: handler, offset, length of the moves
@@ -480,6 +481,7 @@ void resolveJumps()
         const t = (f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt];
         const d = (cast(int)t - cast(int)f.at) >> 2;
         uint* p = cast(uint*)(code.p + f.at);
+        if (f.kind & FixTable) { *p = t - *p; continue; }   // a jump table entry: the offset from the table (which the entry holds)
         if (f.kind & FixTest)
         {
             if (d < -(1 << 13) || d >= (1 << 13)) { bail("branch range"); return; }
@@ -529,6 +531,125 @@ void epilogue()
     }
     else if (frameSize) addImm(SP, SP, frameSize);
     w32(0xD65F03C0);
+}
+
+/// compare register r with the constant cv
+void cmpConst(uint r, long cv)
+{
+    if (cv >= 0 && cv < 4096) w32(0xF100001F | (cast(uint)cv << 10) | (r << 5));
+    else if (cv < 0 && cv > -4096) w32(0xB100001F | (cast(uint)-cv << 10) | (r << 5));
+    else { movImm(TADDR, cv); w32(0xEB00001F | (TADDR << 16) | (r << 5)); }
+}
+
+/* The switch that ends block bi: a jump table when the case values are dense, otherwise a binary
+ * search that ends in short compare chains. Edges with phi moves go through stubs.
+ */
+void emitSwitch(uint bi, uint next)
+{
+    auto blk = &B[bi];
+    const r = gp(blk.cond, TB);
+    const ncase = blk.s1 - 1;
+    const dflt = swsucc[blk.s0];
+    if (code.n + ncase * 48 + 8192 > code.cap) code.grow(code.n + ncase * 48 + 8192);
+    // the cases in the order of their values
+    swOrder.setLen(ncase);
+    foreach (k; 0 .. ncase) swOrder[k] = blk.s0 + 1 + k;
+    for (uint gap = ncase / 2; gap; gap /= 2)
+        foreach (i; gap .. ncase)
+        {
+            const t = swOrder[i];
+            uint j = i;
+            for (; j >= gap && swval[swOrder[j - gap]] > swval[t]; j -= gap) swOrder[j] = swOrder[j - gap];
+            swOrder[j] = t;
+        }
+    swDflt.n = 0;
+    if (ncase >= 6)
+    {
+        const lo = swval[swOrder[0]], hi = swval[swOrder[ncase - 1]];
+        const ulong range = cast(ulong)(hi - lo) + 1;
+        if (hi > lo && range <= 3UL * ncase && range <= 2048)
+        {   // jump table of offsets from its own start, right behind the dispatch
+            uint idx = r;
+            if (lo > 0 && lo < 4096) { idx = TADDR; w32(0xD1000000 | (cast(uint)lo << 10) | (r << 5) | TADDR); }
+            else if (lo < 0 && lo > -4096) { idx = TADDR; w32(0x91000000 | (cast(uint)-lo << 10) | (r << 5) | TADDR); }
+            else if (lo != 0) { idx = TADDR; movImm(TADDR, cast(ulong)-lo); w32(0x8B000000 | (r << 16) | (TADDR << 5) | TADDR); }
+            w32(0xF100001F | (cast(uint)(range - 1) << 10) | (idx << 5));       // cmp idx, #range - 1
+            swDflt.push(fixups.push(Fix(code.n, none, FixCond | FixLocal))); w32(0x54000008);   // b.hi default
+            w32(0x10000000 | (4 << 5) | TIDX);                                  // adr x14, table
+            w32(0xB8A07800 | (idx << 16) | (TIDX << 5) | TBASE);                // ldrsw x15, [x14, idx, lsl #2]
+            w32(0x8B000000 | (TBASE << 16) | (TIDX << 5) | TIDX);               // add x14, x14, x15
+            w32(0xD61F0000 | (TIDX << 5));                                      // br x14
+            const table = code.n;
+            if (code.n + range * 4 + 4096 > code.cap) code.grow(code.n + cast(uint)range * 4 + 4096);
+            swStub.n = 0;
+            uint k = 0;
+            foreach (v; 0 .. cast(uint)range)
+            {
+                uint t = dflt;
+                if (swval[swOrder[k]] == lo + v) { t = swsucc[swOrder[k]]; k++; }
+                if (hasPhiMoves(bi, t)) { swStub.push(code.n); swStub.push(t); w32(0); }
+                else { fixups.push(Fix(code.n, thread(t), FixTable)); w32(table); }
+            }
+            // the stubs with the moves; the entries of one target share one
+            for (uint i = 0; i < swStub.n; i += 2)
+            {
+                const t = swStub[i + 1];
+                if (t == none) continue;
+                if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
+                foreach (j; 0 .. swStub.n / 2) if (swStub[j * 2 + 1] == t && j * 2 != i)
+                {
+                    if (j * 2 > i) { *cast(int*)(code.p + swStub[j * 2]) = cast(int)(code.n - table); swStub[j * 2 + 1] = none; }
+                }
+                *cast(int*)(code.p + swStub[i]) = cast(int)(code.n - table);
+                if (t == dflt) { foreach (f; swDflt[]) fixups[f].tgt = code.n; swDflt.n = 0; }
+                phiMoves(bi, t);
+                jmpTo(t);
+            }
+            if (swDflt.n)
+            {
+                if (hasPhiMoves(bi, dflt))
+                {
+                    foreach (f; swDflt[]) fixups[f].tgt = code.n;
+                    phiMoves(bi, dflt);
+                    jmpTo(dflt);
+                }
+                else foreach (f; swDflt[]) { fixups[f].tgt = thread(dflt); fixups[f].kind = FixCond; }
+            }
+            return;
+        }
+    }
+    void search(uint lo, uint hi, bool last)
+    {
+        if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
+        if (hi - lo <= 4)
+        {
+            foreach (k; lo .. hi)
+            {
+                cmpConst(r, swval[swOrder[k]]);
+                const t = swsucc[swOrder[k]];
+                if (hasPhiMoves(bi, t))
+                {   // b.ne over the moves and the jump
+                    const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x54000001);
+                    phiMoves(bi, t);
+                    jmpTo(t);
+                    fixups[fx].tgt = code.n;
+                }
+                else { fixups.push(Fix(code.n, thread(t), FixCond)); w32(0x54000000); }
+            }
+            if (!last) { swDflt.push(fixups.push(Fix(code.n, none, FixLocal))); w32(0x14000000); }
+            return;
+        }
+        const mid = (lo + hi) / 2;
+        cmpConst(r, swval[swOrder[mid]]);
+        const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x5400000B);    // b.lt
+        search(mid, hi, false);
+        fixups[fx].tgt = code.n;
+        search(lo, mid, last);
+    }
+    search(0, ncase, true);
+    foreach (f; swDflt[]) fixups[f].tgt = code.n;
+    phiMoves(bi, dflt);
+    if (thread(dflt) != next) jmpTo(dflt);
 }
 
 /// Return: the first one has the epilogue, the others jump to it when it is more than a few instructions
@@ -946,29 +1067,7 @@ void emit()
             }
             case Term.sw:
             {
-                // compare chain; edges with phi moves go through stubs
-                const r = gp(blk.cond, TB);
-                const ncase = blk.s1 - 1;
-                if (code.n + ncase * 32 + 4096 > code.cap) code.grow(code.n + ncase * 32 + 4096);
-                foreach (k; 0 .. ncase)
-                {
-                    const cv = swval[blk.s0 + 1 + k];
-                    if (cv >= 0 && cv < 4096) w32(0xF100001F | (cast(uint)cv << 10) | (r << 5));
-                    else if (cv < 0 && cv > -4096) w32(0xB100001F | (cast(uint)-cv << 10) | (r << 5));
-                    else { movImm(TADDR, cv); w32(0xEB00001F | (TADDR << 16) | (r << 5)); }
-                    const t = swsucc[blk.s0 + 1 + k];
-                    if (hasPhiMoves(bi, t))
-                    {   // b.ne over the moves and the jump
-                        const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x54000001);
-                        phiMoves(bi, t);
-                        jmpTo(t);
-                        fixups[fx].tgt = code.n;
-                    }
-                    else { fixups.push(Fix(code.n, thread(t), FixCond)); w32(0x54000000); }
-                }
-                const dflt = swsucc[blk.s0];
-                phiMoves(bi, dflt);
-                if (thread(dflt) != next) jmpTo(dflt);
+                emitSwitch(bi, next);
                 break;
             }
         }
