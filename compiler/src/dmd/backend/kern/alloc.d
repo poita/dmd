@@ -45,6 +45,8 @@ __gshared
     Vec!int slotOf;          // per instruction: spill slot, else -1
     Vec!uint bStart, bEnd;   // per block: positions
     Vec!uint callsBefore;    // per position: number of call-like instructions at earlier positions
+    Vec!ubyte coldCross;     // per instruction: needed after a call of a block that does not continue
+    uint coldCallAt = none;  // liveness: position of the last call so far in such a block, or none
     Vec!uint blockLabel;     // per block: code offset
     Vec!ubyte code;
     Vec!Move moves;
@@ -188,7 +190,7 @@ void layout()
         if (blk.term == Term.br)
         {   // a compare whose only use is the branch of its block is emitted with the branch
             const c = blk.cond;
-            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi && !(ins[c].fl & Fhoisted)) ins[c].fl |= Ffused;
+            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi) ins[c].fl |= Ffused;
         }
         // (x & constant) compared with zero: the compare tests the bits
         if (fuseTests) foreach (v; blk.first .. blk.last)
@@ -289,6 +291,7 @@ void useAt(uint v, uint p, uint useBlk)
         if (le > e) e = le;
     }
     if (e > iend[v]) iend[v] = e;
+    if (coldCallAt != none && pos[v] < coldCallAt) coldCross[v] = 1;
     /* What leaves a loop that only its header exits sees the values of the header's phis as
      * they are at the header: such a use does not keep the phi's value of the iteration alive
      */
@@ -377,18 +380,20 @@ void liveness()
     computeWant();
     scope (exit) if (ncand) candLiveness();
     callsBefore.setLen(order.n + 1);
+    coldCross.setLen(ins.n);
+    foreach (v; 0 .. ins.n) coldCross[v] = 0;
+    scope (exit) coldCallAt = none;
     uint ncalls = 0;
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
         auto blk = &B[bi];
-        /* Nothing follows the last call of a block that does not continue (a failed check, a throw
-         * out of the function): what is live around it in the layout need not survive it
+        /* The calls of a block that does not continue (a failed check, a throw out of the function)
+         * need not be survived by what is live around them in the layout, only by what the block
+         * itself uses after them (coldCross)
          */
-        uint lastCall = none;
-        if (blk.term == Term.exit || blk.term == Term.none)
-            foreach_reverse (p; bStart[bi] .. bEnd[bi])
-                if (ins[order[p]].op == Op.call) { lastCall = p; break; }
+        const cold = blk.term == Term.exit || blk.term == Term.none;
+        coldCallAt = none;
         foreach (p; bStart[bi] .. bEnd[bi])
         {
             callsBefore[p] = ncalls;
@@ -397,7 +402,7 @@ void liveness()
             switch (i.op)
             {
                 case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.trap: break;
-                case Op.tlsaddr: ncalls++; break;
+                case Op.tlsaddr: if (cold) coldCallAt = p; else ncalls++; break;
                 case Op.phi:
                 {
                     uint k = 0;
@@ -411,7 +416,7 @@ void liveness()
                 case Op.call:
                     for (uint k = 0; k < i.b; k += 2) useAt(args[i.a + k], p, bi);
                     if (!calls[i.c].sym) useAt(calls[i.c].target, p, bi);
-                    if (p != lastCall) ncalls++;
+                    if (cold) coldCallAt = p; else ncalls++;
                     break;
                 case Op.load: useAt(i.a, p, bi); break;
                 case Op.sel: useAt(i.a, p, bi); useAt(i.b, p, bi); useAt(i.c, p, bi); break;
@@ -423,6 +428,7 @@ void liveness()
         }
         const pe = bEnd[bi];
         callsBefore[pe] = ncalls;
+        coldCallAt = none;
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) useAt(blk.cond, pe, bi);
         if (blk.term == Term.retv && blk.retHi != none) useAt(blk.retHi, pe, bi);
     }
@@ -530,7 +536,7 @@ void regalloc()
                 if (B[pr].reach && bEnd[pr] > iend[v]) iend[v] = bEnd[pr];
             }
         }
-        const crossing = iend[v] > p + 1 && callsBefore[iend[v]] - callsBefore[p + 1] > 0;
+        const crossing = (iend[v] > p + 1 && callsBefore[iend[v]] - callsBefore[p + 1] > 0) || coldCross[v];
         // a value on its way into a loop phi takes over the phi's register once the phi itself is dead:
         // the phi keeps the register reserved up to its back edges
         if (want[v] != none && !(i.fl & Ffused))

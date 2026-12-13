@@ -2722,6 +2722,7 @@ bool kernEnabled(bool optimizing)
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
             kernNoPromote = getenv("DMD_KERN_NOPROMOTE") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
+            { import dmd.backend.kern.ssa : kernNoThread; kernNoThread = getenv("DMD_KERN_NOTHREAD") !is null; }
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
             kernNoLoops = getenv("DMD_KERN_NOLOOPS") !is null;
             kernNoUnroll = getenv("DMD_KERN_NOUNROLL") !is null;
@@ -2845,6 +2846,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         }
         if (scLate.n > 1) pairSinCosLate();
         dce();
+        if (!kernNoFold) sinkBranchConds();
         if (kernDump) ssaDump("optimized");
         {
             import dmd.backend.kern.inl : saveBody;

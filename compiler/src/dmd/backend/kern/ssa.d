@@ -1134,6 +1134,39 @@ void removeEdge(uint from, uint to)
     }
 }
 
+/// Returns: 1 if integer comparisons d and c always have the same value, -1 if always the
+/// opposite, 0 if that is not known
+private int condRelation(uint d, uint c)
+{
+    auto i = &ins[d], j = &ins[c];
+    if (i.op != Op.cmp || j.op != Op.cmp || i.ty != j.ty) return 0;
+    CmpKey x = cmpKey(d), y = cmpKey(c);
+    if (x.a == y.b && x.b == y.a && !y.bConst) { y.a = x.a; y.b = x.b; y.c = condSwap(y.c); }
+    if (x.a != y.a) return 0;
+    if (x.bConst != y.bConst || (x.bConst ? x.k != y.k : x.b != y.b)) return 0;
+    if (x.c == y.c) return 1;
+    if (condNot(x.c) == y.c) return -1;
+    return 0;
+}
+
+private struct CmpKey { uint a, b; Cond c; bool bConst; long k; }
+
+/// A comparison with a constant on the right; unsigned tests against 0 and 1 that are
+/// really (in)equality with 0 become that
+private CmpKey cmpKey(uint v)
+{
+    CmpKey r;
+    r.a = resolve(ins[v].a); r.b = resolve(ins[v].b); r.c = cast(Cond)ins[v].c;
+    if (isConst(r.a) && !isConst(r.b)) { const t = r.a; r.a = r.b; r.b = t; r.c = condSwap(r.c); }
+    if (isConst(r.b))
+    {
+        r.bConst = true; r.k = constVal(r.b);
+        if (r.k == 1 && (r.c == Cond.ult || r.c == Cond.uge)) { r.k = 0; r.c = r.c == Cond.ult ? Cond.eq : Cond.ne; }
+        else if (r.k == 0 && (r.c == Cond.ule || r.c == Cond.ugt)) r.c = r.c == Cond.ule ? Cond.eq : Cond.ne;
+    }
+    return r;
+}
+
 /// A branch on a constant, or on a condition that a dominating branch has decided, becomes a jump.
 /// Returns whether there was one: the control flow graph then has to be analyzed again.
 bool foldBranches()
@@ -1144,6 +1177,16 @@ bool foldBranches()
         const x = rpoList[ri];
         auto blk = &B[x];
         if (blk.term != Term.br || blk.s0 == blk.s1) continue;
+        // a branch on a comparison widened to an integer: on the comparison
+        {
+            uint w = resolve(blk.cond);
+            foreach (n; 0 .. 4)
+            {
+                if (ins[w].op != Op.zext && ins[w].op != Op.sext) break;
+                w = resolve(ins[w].a);
+            }
+            if (w != resolve(blk.cond) && (ins[w].op == Op.cmp || ins[w].op == Op.fcmp)) blk.cond = w;
+        }
         const c = blk.cond;
         int known = -1;
         if (isConst(c)) known = constVal(c) != 0;
@@ -1155,10 +1198,14 @@ bool foldBranches()
                 const d = B[child].idom;
                 if (d == child || d == none) break;
                 auto db = &B[d];
-                if (db.term == Term.br && db.cond == c && db.s0 != db.s1 && B[child].npred == 1)
+                if (db.term == Term.br && db.s0 != db.s1 && B[child].npred == 1)
                 {
-                    if (child == db.s0) { known = 1; break; }
-                    if (child == db.s1) { known = 0; break; }
+                    const rel = db.cond == c ? 1 : condRelation(resolve(db.cond), c);
+                    if (rel != 0)
+                    {
+                        if (child == db.s0) { known = rel > 0; break; }
+                        if (child == db.s1) { known = rel < 0; break; }
+                    }
                 }
                 child = d;
             }
@@ -1169,6 +1216,326 @@ bool foldBranches()
         blk.term = Term.jmp;
         removeEdge(x, dead);
         any = true;
+    }
+    if (!kernNoThread && threadBranches()) any = true;
+    return any;
+}
+
+private __gshared
+{
+    Vec!uint thrOwner;      // per instruction: the block it belongs to (phi or condition) if that may be jumped over, or none
+    Vec!uint thrCands;      // blocks that branch on what their phis bring
+    Vec!ubyte thrBad;       // per block: a value of it is used where jumping over it would break dominance
+    Vec!uint thrNext;       // per block: the candidate it jumps to (a block passing values on), or itself for a candidate
+    Vec!uint thrVals;
+    Vec!uint thrPlan;       // predecessor, block jumped over, target, first of the operands in thrVals
+    Vec!uint thrOwned;      // the blocks whose values are marked in thrOwner
+}
+__gshared bool kernNoThread;
+
+/* Evaluate the condition v of block y, made of zext/sext/cmp/and/or/xor with constants of phi
+ * p, for p = k. Returns: 0, 1, or -1 if it cannot be done.
+ */
+private int thrEval(uint y, uint v, uint p, ulong k)
+{
+    static ulong mask(ubyte ty, ulong u) { return ty == Ty.i8 ? u & 0xFF : ty == Ty.i16 ? u & 0xFFFF : ty == Ty.i32 ? u & 0xFFFF_FFFF : u; }
+    static long sext(ubyte ty, ulong u)
+    {
+        switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
+    }
+    bool val(uint w, out ulong r, int d)
+    {
+        if (d > 6) return false;
+        if (w == p) { r = mask(ins[p].ty, k); return true; }
+        if (isConst(w)) { r = constVal(w); return true; }
+        auto i = &ins[w];
+        if (w < B[y].first || w >= B[y].last) return false;
+        switch (i.op)
+        {
+            case Op.zext: case Op.sext:
+            {
+                ulong a;
+                if (!val(resolve(i.a), a, d + 1)) return false;
+                const bits = i.c;
+                if (bits < 64)
+                {
+                    a &= (1UL << bits) - 1;
+                    if (i.op == Op.sext && (a >> (bits - 1)) & 1) a |= ~((1UL << bits) - 1);
+                }
+                r = mask(i.ty, a);
+                return true;
+            }
+            case Op.and: case Op.or: case Op.xor:
+            {
+                ulong a, b;
+                if (!val(resolve(i.a), a, d + 1) || !val(resolve(i.b), b, d + 1)) return false;
+                r = mask(i.ty, i.op == Op.and ? a & b : i.op == Op.or ? a | b : a ^ b);
+                return true;
+            }
+            case Op.cmp:
+            {
+                ulong a, b;
+                if (!val(resolve(i.a), a, d + 1) || !val(resolve(i.b), b, d + 1)) return false;
+                a = mask(i.ty, a); b = mask(i.ty, b);
+                const sa = sext(i.ty, a), sb = sext(i.ty, b);
+                bool t;
+                final switch (cast(Cond)i.c)
+                {
+                    case Cond.eq: t = a == b; break; case Cond.ne: t = a != b; break;
+                    case Cond.lt: t = sa < sb; break; case Cond.le: t = sa <= sb; break;
+                    case Cond.gt: t = sa > sb; break; case Cond.ge: t = sa >= sb; break;
+                    case Cond.ult: t = a < b; break; case Cond.ule: t = a <= b; break;
+                    case Cond.ugt: t = a > b; break; case Cond.uge: t = a >= b; break;
+                }
+                r = t;
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+    ulong r;
+    if (!val(v, r, 0)) return -1;
+    return mask(ins[v].ty, r) != 0;
+}
+
+/// Does block x have only phis and copies, and nothing that the threading must keep?
+private bool thrPassBlock(uint x)
+{
+    auto blk = &B[x];
+    if (blk.loop == x || x == entry || blk.hoistHead != none || blk.ghost != none || blk.term != Term.jmp)
+        return false;
+    foreach (v; blk.first .. blk.last)
+        if (ins[v].op > Op.globaddr) return false;
+    return true;
+}
+
+/* Jump threading: a block y that only branches on a value computed from one of its phis, where
+ * that phi has a constant from predecessor P, is jumped over: P goes on to the successor that
+ * the constant selects. Also through a block x before y that only passes values on, when the
+ * constant comes into x. (Blocks that turn a test into 0 or 1 and test that again.)
+ * Returns whether there was one: the control flow graph then has to be analyzed again.
+ */
+private bool threadBranches()
+{
+    thrCands.n = 0;
+    {
+        const old = thrOwner.n;
+        thrOwner.setLen(ins.n);
+        if (ins.n > old) memset(thrOwner.p + old, 0xFF, (ins.n - old) * uint.sizeof);
+    }
+    thrNext.setLen(B.n);
+    thrBad.setLen(B.n);
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const y = rpoList[ri];
+        auto blk = &B[y];
+        if (blk.term != Term.br || blk.s0 == blk.s1 || blk.loop == y || y == entry || blk.hoistHead != none ||
+            blk.ghost != none)
+            continue;
+        // everything in the block computes the condition
+        bool ok = true;
+        foreach (v; blk.first .. blk.last)
+        {
+            const op = ins[v].op;
+            if (op <= Op.globaddr) continue;
+            if (op != Op.cmp && op != Op.zext && op != Op.sext && op != Op.and && op != Op.or && op != Op.xor)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        thrCands.push(y);
+    }
+    if (!thrCands.n) return false;
+    thrOwned.n = 0;
+    void own(uint x, uint y)
+    {
+        thrOwned.push(x);
+        thrNext[x] = y;
+        thrBad[x] = 0;
+        for (uint p = B[x].phiHead; p != none; p = phiNext[p]) thrOwner[p] = x;
+        foreach (v; B[x].first .. B[x].last) if (ins[v].op > Op.globaddr) thrOwner[v] = x;
+    }
+    foreach (n; 0 .. thrCands.n)
+    {
+        const y = thrCands[n];
+        own(y, y);
+        for (uint e = B[y].predHead; e != none; e = edges[e].next)
+        {
+            const x = edges[e].from;
+            if (x != y && thrPassBlock(x) && B[x].phiHead != none && thrOwner[B[x].phiHead] == none &&
+                (B[x].s0 == y))
+                own(x, y);
+        }
+    }
+    // uses of those values elsewhere than in the condition and the phis over the edges going on
+    void use(uint u, uint at)
+    {
+        u = resolve(u);
+        if (u >= thrOwner.n) return;
+        const o = thrOwner[u];
+        if (o != none && o != at && thrNext[o] != at) thrBad[o] = 1;
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        auto blk = &B[b];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            uint k = 0;
+            for (uint e = blk.predHead; e != none; e = edges[e].next, k++)
+            {
+                if (k >= ins[p].b) break;
+                const u = resolve(phiops[ins[p].a + k]);
+                if (u >= thrOwner.n) continue;
+                const o = thrOwner[u];
+                if (o == none) continue;
+                const from = edges[e].from, y = thrNext[o];
+                // over an edge leaving the block: to the candidate it passes values to, or on from a candidate
+                if (from == o && y != o && b == y) continue;
+                if (from == y && b != y && b != o && (b == B[y].s0 || b == B[y].s1)) continue;
+                thrBad[o] = 1;
+            }
+        }
+        void uses(uint v)
+        {
+            auto i = &ins[v];
+            const op = i.op;
+            if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) return;
+            if (op == Op.call)
+            {
+                for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], b);
+                auto ci = &calls[i.c];
+                if (!ci.sym) use(ci.target, b);
+                return;
+            }
+            use(i.a, b);
+            if (hasB(op)) use(i.b, b);
+            if (op == Op.sel) use(i.c, b);
+        }
+        foreach (v; blk.first .. blk.last) uses(v);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) uses(h);
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+        {
+            use(blk.cond, b);
+            if (blk.retHi != none) use(blk.retHi, b);
+        }
+    }
+    bool any = false;
+    foreach (n; 0 .. thrCands.n)
+    {
+        const y = thrCands[n];
+        if (thrBad[y]) continue;
+        const c = resolve(B[y].cond);
+        // the phi the condition depends on: of y, or of its only predecessor if that passes values on
+        uint p = none;
+        for (uint q = B[y].phiHead; q != none; q = phiNext[q])
+            if (ins[q].op == Op.phi && thrEval(y, c, q, 0) >= 0) { p = q; break; }
+        if (p == none && B[y].npred == 1)
+        {
+            const x = edges[B[y].predHead].from;
+            if (thrOwner.n > B[x].phiHead && B[x].phiHead != none && thrOwner[B[x].phiHead] == x && thrNext[x] == y && !thrBad[x])
+                for (uint q = B[x].phiHead; q != none; q = phiNext[q])
+                    if (ins[q].op == Op.phi && thrEval(y, c, q, 0) >= 0) { p = q; break; }
+        }
+        if (p == none) continue;
+        thrVals.n = 0;
+        thrPlan.n = 0;
+        /* the value of `w` coming over the edge into the target from y, for the path
+         * pb -> (x ->) y where pb is edge kx of x and x is edge ky of y
+         */
+        bool mapVal(ref uint w, uint x, uint kx, uint ky)
+        {
+            w = resolve(w);
+            if (w >= thrOwner.n || thrOwner[w] == none) return true;
+            if (thrOwner[w] == y)
+            {
+                if (ins[w].op != Op.phi) return false;
+                w = resolve(phiops[ins[w].a + ky]);
+                if (w >= thrOwner.n || thrOwner[w] == none) return true;
+            }
+            if (x != none && thrOwner[w] == x && ins[w].op == Op.phi)
+            {
+                w = resolve(phiops[ins[w].a + kx]);
+                return true;
+            }
+            return false;
+        }
+        void plan(uint pb, uint via, uint t, uint x, uint kx, uint ky)
+        {
+            auto pred = &B[pb];
+            if (pred.term != Term.jmp && !(pred.term == Term.br && pred.s0 != pred.s1)) return;
+            if (t == y || t == via || (pred.term == Term.br && (pred.s0 == t || pred.s1 == t))) return;
+            for (uint m = 0; m < thrPlan.n; m += 4)
+                if (thrPlan[m] == pb && thrPlan[m + 1] == via) return;
+            // the operands of the phis of t for the new edge
+            uint kt = 0, ke;
+            for (ke = B[t].predHead; ke != none; ke = edges[ke].next, kt++)
+                if (edges[ke].from == y) break;
+            if (ke == none) return;
+            const v0 = thrVals.n;
+            for (uint q = B[t].phiHead; q != none; q = phiNext[q])
+            {
+                if (ins[q].op != Op.phi) { thrVals.push(none); continue; }
+                uint w = phiops[ins[q].a + kt];
+                if (!mapVal(w, x, kx, ky)) { thrVals.n = v0; return; }
+                thrVals.push(w);
+            }
+            thrPlan.push(pb); thrPlan.push(via); thrPlan.push(t); thrPlan.push(v0);
+        }
+        const pInY = thrOwner[p] == y;
+        uint ky = 0;
+        for (uint e = B[y].predHead; e != none; e = edges[e].next, ky++)
+        {
+            const f = edges[e].from;
+            uint u = pInY ? resolve(phiops[ins[p].a + ky]) : p;
+            if (isConst(u))
+            {
+                const r = thrEval(y, c, p, constVal(u));
+                if (r >= 0) plan(f, y, r ? B[y].s0 : B[y].s1, none, 0, ky);
+                continue;
+            }
+            // through a block that passes values on
+            if (u >= thrOwner.n || thrOwner[u] != f || ins[u].op != Op.phi || thrNext[f] != y || thrBad[f]) continue;
+            uint kx = 0;
+            for (uint e2 = B[f].predHead; e2 != none; e2 = edges[e2].next, kx++)
+            {
+                const u2 = resolve(phiops[ins[u].a + kx]);
+                if (!isConst(u2)) continue;
+                const r = thrEval(y, c, p, constVal(u2));
+                if (r >= 0) plan(edges[e2].from, f, r ? B[y].s0 : B[y].s1, f, kx, ky);
+            }
+        }
+        for (uint m = 0; m < thrPlan.n; m += 4)
+        {
+            const pb = thrPlan[m], via = thrPlan[m + 1], t = thrPlan[m + 2], v0 = thrPlan[m + 3];
+            auto pred = &B[pb];
+            // pb -> t instead of pb -> via
+            if (pred.s0 == via) pred.s0 = t;
+            else pred.s1 = t;
+            removeEdge(pb, via);
+            addEdge(pb, t);     // (the first edge now: each phi gets its operand in front)
+            uint j = v0;
+            for (uint q = B[t].phiHead; q != none; q = phiNext[q], j++)
+            {
+                if (ins[q].op != Op.phi) continue;
+                const first = phiops.n, cnt = ins[q].b, old = ins[q].a;
+                phiops.push(thrVals[j]);
+                foreach (mm; 0 .. cnt) phiops.push(phiops[old + mm]);
+                ins[q].a = first; ins[q].b = cnt + 1;
+            }
+            any = true;
+        }
+    }
+    // clear the marks
+    foreach (n; 0 .. thrOwned.n)
+    {
+        const x = thrOwned[n];
+        for (uint p = B[x].phiHead; p != none; p = phiNext[p]) if (p < thrOwner.n) thrOwner[p] = none;
+        foreach (v; B[x].first .. B[x].last) if (v < thrOwner.n) thrOwner[v] = none;
     }
     return any;
 }
@@ -1613,6 +1980,43 @@ private uint foldedValue(uint v)
     return none;
 }
 
+/* (ext (cmp x y)) != 0 => cmp x y, == 0 => the opposite comparison, in place: a function that
+ * returns a comparison as bool was inlined and its result tested
+ */
+private void stripBoolTest(uint v)
+{
+    auto i = &ins[v];
+    const c = cast(Cond)i.c;
+    if ((c != Cond.eq && c != Cond.ne) || isFloat(i.ty)) return;
+    uint a = resolve(i.a), b = resolve(i.b);
+    if (isConst(a)) { const t = a; a = b; b = t; }
+    if (!isConst(b)) return;
+    const k = constVal(b);
+    if (k != 0 && k != 1) return;
+    uint x = a;
+    foreach (n; 0 .. 4)
+    {
+        const op = ins[x].op;
+        if (op != Op.zext && op != Op.sext) break;
+        if (op == Op.sext && ins[x].c < 2) return;  // sext of one bit makes 1 into -1
+        x = resolve(ins[x].a);
+    }
+    if (x == a && ins[x].op != Op.cmp && ins[x].op != Op.fcmp) return;
+    // the tested value is 0 or 1: != 0 and == 1 keep the comparison, == 0 and != 1 negate it
+    const keep = (c == Cond.ne) == (k == 0);
+    auto j = &ins[x];
+    if (j.op == Op.cmp)
+    {
+        i.ty = j.ty; i.a = resolve(j.a); i.b = resolve(j.b);
+        i.c = keep ? j.c : condNot(cast(Cond)j.c);
+    }
+    else if (j.op == Op.fcmp)
+    {
+        i.op = Op.fcmp; i.ty = j.ty; i.a = resolve(j.a); i.b = resolve(j.b);
+        i.c = keep ? j.c : j.c ^ condNeg;
+    }
+}
+
 void gvnLicm()
 {
     alwaysRun.setLen(B.n); loopWrites.setLen(B.n);
@@ -1710,6 +2114,12 @@ void gvnLicm()
             if (!isPureOp(op)) continue;
             if (!kernNoRefold)
             {
+                if (op == Op.cmp)
+                {
+                    stripBoolTest(v);
+                    i = &ins[v];
+                    if (i.op != op) continue;   // (became a floating point comparison)
+                }
                 const f = foldedValue(v);
                 i = &ins[v];        // (a constant may have been made)
                 if (f != none && f != v) { i.op = Op.copy; i.a = f; continue; }
@@ -1773,6 +2183,28 @@ private void mark(uint v, bool addr = false)
 }
 
 /// Mark live instructions from the roots (side effects and block terminators) and count uses
+/* A comparison made in the block before the one that branches on it, which only jumps there,
+ * moves to the end of the branching block, so that it can be emitted with the branch (blocks
+ * that inlining leaves). Call after dce().
+ */
+void sinkBranchConds()
+{
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        auto blk = &B[b];
+        if (blk.term != Term.br || blk.npred != 1) continue;
+        const c = blk.cond;
+        if ((ins[c].op != Op.cmp && ins[c].op != Op.fcmp) || uses[c] != 1 || (ins[c].fl & Fhoisted) || !(ins[c].fl & Flive))
+            continue;
+        const p = edges[blk.predHead].from;
+        if (p == b || blockOf[c] != p || B[p].term != Term.jmp || B[p].s0 != b) continue;
+        ins[c].fl |= Fhoisted; blockOf[c] = b; hoistNext[c] = none;
+        if (blk.hoistTail == none) blk.hoistHead = c; else hoistNext[blk.hoistTail] = c;
+        blk.hoistTail = c;
+    }
+}
+
 void dce()
 {
     const n = ins.n;
