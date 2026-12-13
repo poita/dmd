@@ -1171,7 +1171,10 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                 const n = inlineCount;
                 import core.stdc.stdlib : getenv;
                 __gshared int noTree = -1;
-                if (noTree < 0) noTree = getenv("DMD_KERN_NOTREEINLINE") !is null;  // for testing the kernel's inliner
+                /* the kernel inlines (its own inliner, on the optimized code); the tree inliner
+                 * only with the old division of the work (DMD_KERN_OLDINLINE=1)
+                 */
+                if (noTree < 0) noTree = getenv("DMD_KERN_NOTREEINLINE") !is null || getenv("DMD_KERN_OLDINLINE") is null;
                 if (!noTree)
                 scanForInlines(sfunc);
                 forwardReadonlyCopies(bo);

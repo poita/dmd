@@ -74,6 +74,60 @@ public void inlineScanPragmaInline(Module m, ErrorSink eSink)
  *    m = module to scan
  *    eSink = where to report errors
  */
+/// Inline only functions that reach the frame of a function they are nested in (and
+/// `pragma(inline, true)` ones), leaving the rest to the backend kernel's inliner
+public __gshared bool feInlineNestedOnly;
+
+/// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
+/// through the aggregates it is a member of
+public bool reachesOuterFrame(FuncDeclaration fd)
+{
+    if (fd.isNested())
+        return true;
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
+/// Returns: true if `fd` takes an aggregate of more than 16 bytes by value, which the backend's
+/// inliner does not take, as it is passed on the stack
+private bool takesLargeAggregate(FuncDeclaration fd)
+{
+    import dmd.typesem : size;
+    auto tf = fd.type ? fd.type.isTypeFunction() : null;
+    if (!tf)
+        return false;
+    foreach (i; 0 .. tf.parameterList.length)
+    {
+        auto p = tf.parameterList[i];
+        if (p.storageClass & (STC.ref_ | STC.out_ | STC.lazy_))
+            continue;
+        auto t = p.type ? p.type.toBasetype() : null;
+        if (t && (t.ty == Tstruct || t.ty == Tsarray) && t.size(fd.loc) > 16)
+            return true;
+    }
+    return false;
+}
+
+/// Returns: true if the body of `fd` is generated in this compilation, so the backend's
+/// inliner can see it. Functions of modules not being compiled are left to this inliner.
+private bool bodyEmittedHere(FuncDeclaration fd)
+{
+    if (auto ti = fd.isInstantiated())
+        return ti.minst && ti.minst.isRoot();
+    auto m = fd.getModule();
+    return m && m.isRoot();
+}
+
 public void inlineScanAllFunctions(Module m, ErrorSink eSink)
 {
     if (m.semanticRun != PASS.semantic3done && m.semanticRun != PASS.inlinePragma)
@@ -3035,6 +3089,13 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
     }
 
     if (fd.needThis() && !hasThis)
+        return false;
+
+    /* the backend inlines the rest (it cannot inline what reaches the frame of the function
+     * it is nested in, as that frame is laid out only when that function is compiled)
+     */
+    if (feInlineNestedOnly && fd.inlining != PINLINE.always && !reachesOuterFrame(fd) && !takesLargeAggregate(fd) &&
+        bodyEmittedHere(fd))
         return false;
 
     if (fd.inlineNest)

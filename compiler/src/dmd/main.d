@@ -172,7 +172,8 @@ private:
  */
 private int tryMain(const(char)[][] argv, out Param params)
 {
-    { import dmd.templatesem : feStatOn; import core.stdc.stdlib : getenv; feStatOn = getenv("DMD_FESTAT") !is null; }
+    { import dmd.templatesem : feStatOn; import core.stdc.stdlib : getenv; feStatOn = getenv("DMD_FESTAT") !is null;
+      import dmd.templatesem : deduceCacheOff; deduceCacheOff = getenv("DMD_NODEDUCECACHE") !is null; }
     import dmd.common.charactertables;
     import dmd.sarif;
     import core.stdc.stdarg;
@@ -712,6 +713,13 @@ private int tryMain(const(char)[][] argv, out Param params)
     import core.stdc.stdlib : getenv;
     if (params.useInline && !getenv("DMD_NOFEINLINE"))
     {
+        import dmd.inline : feInlineNestedOnly;
+        /* With the backend kernel, which inlines the rest, the front end only inlines the functions
+         * that reach the frame of a function they are nested in (DMD_KERN_OLDINLINE=1: all)
+         */
+        import dmd.backend.kern.lower : kernEnabled;
+        feInlineNestedOnly = getenv("DMD_FEINLINE_NESTED") !is null ||
+            (driverParams.optimize && kernEnabled(true) && getenv("DMD_KERN_OLDINLINE") is null);
         // Scan for functions to inline
         foreach (m; modules)
         {

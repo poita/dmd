@@ -15,7 +15,7 @@ module dmd.backend.kern.lower;
 
 import core.stdc.stdio;
 import core.stdc.stdlib : getenv, atexit, atoi;
-import core.stdc.string : strcmp, strncmp, strlen;
+import core.stdc.string : strcmp, strncmp, strlen, memset;
 
 import dmd.backend.cc;
 import dmd.backend.cdef;
@@ -93,6 +93,7 @@ struct FrameObj
     bool stackParam;    // passed on the stack: lives in the caller's frame
     bool agg;           // a struct or static array
     bool noFields;      // cannot be held as fields (state 3)
+    bool pinned;        // must stay in memory (volatile, a parameter, kept for the debugger)
     ubyte hfa;          // AArch64: the number of floats it is made of, which go in as many registers, else 0
     ubyte nf;           // state 3: number of fields, each an SSA variable
     uint fld;           // state 3: the first of them in `fields`
@@ -111,7 +112,7 @@ struct Acc { uint si, off, size; ubyte ty; }
 enum fieldsMaxSize = 64;
 enum fieldsMax = 16;
 
-__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops, kernNoSmallCopy, kernNoUnroll, kernNoFields, kernNoRotate, kernNoHfaFields;
+__gshared bool kernNoPromote, kernNoSroa, kernNoFold, kernNoSel, kernNoLoops, kernNoSmallCopy, kernNoUnroll, kernNoFields, kernNoRotate, kernNoHfaFields;
 __gshared
 {
     private Vec!Fld fields;     // the fields of the aggregates in state 3
@@ -555,6 +556,7 @@ private uint classifySymbols(block* startblock)
             const keep = config.fulltypes && !(config.flags4 & CFG4optimized) &&
                 (!(s.Sident.ptr[0] == '_' && (s.Sident.ptr[1] == '_' || s.Sident.ptr[1] == 'T')) ||
                  strcmp(s.Sident.ptr, "__closptr") == 0);   // which locates the variables of a closure
+            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.fastpar || cls == SC.parameter;
             if ((s.ty() & mTYvolatile) || keep) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
@@ -2718,6 +2720,7 @@ bool kernEnabled(bool optimizing)
             kernThenFirst = getenv("DMD_KERN_THENFIRST") !is null;
             kernNoRetOrder = getenv("DMD_KERN_NORETORDER") !is null;
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
+            kernNoPromote = getenv("DMD_KERN_NOPROMOTE") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
             kernNoLoops = getenv("DMD_KERN_NOLOOPS") !is null;
@@ -2802,6 +2805,11 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         mergeReturns();
         analyzeCfg();
         if (irreducible()) bail("irreducible control flow");
+        else if (!kernNoPromote && promoteFrameObjects())
+        {
+            resolveAll();
+            if (kernDump) ssaDump("promoted");
+        }
         else if (kernNoLoops)
         {
             foreach (bi; 0 .. B.n)
@@ -2862,5 +2870,549 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     statDone++;
     kernCount++;
     if (kernLog) fprintf(stderr, "KERN %d %s\n", cast(int)kernCount, sfunc.Sident.ptr);
+    return true;
+}
+
+
+// ---------------------------------------------------------------- promotion of frame objects to SSA variables
+
+/* A frame object in memory whose address is only used by loads, stores and copies, at constant
+ * offsets, is made of slots (offset, type) that do not overlap: after inlining, the locals of a
+ * caller that a callee reached through `this` or a `ref`, and the temporaries of the callee's
+ * results. Each slot becomes an SSA variable (Braun et al. again, over the finished blocks): a
+ * load is replaced by the value of its slot there, a store and a copy only define slots.
+ *
+ * Copies are memcpy, and words copied by a load whose only use is a store right after it (with
+ * no other store, copy or call in between): aggregates are copied a word at a time. A word
+ * copied between a promoted object and memory becomes loads or stores of the slots it holds.
+ */
+private struct PSlot { uint obj, off; ubyte ty; bool stored; uint next; }
+private struct PCopy { uint dobj, doff, sobj, soff, size, ld, st; }    // ld, st: a word copy, else none
+private __gshared
+{
+    Vec!ubyte pState;       // per frame object: 0 not a candidate, 1 candidate
+    Vec!uint pHead;         // per frame object: its slots, linked through PSlot.next, by offset
+    Vec!uint pCount;
+    Vec!PSlot pSlots;
+    Vec!PCopy pCopies;
+    Vec!bool pFilled;
+    Vec!uint pUses;         // per instruction: number of uses
+    Vec!uint pPair;         // per instruction: the load of a word copy: the index in pCopies
+}
+
+private uint slotSize(ubyte ty) { return isFloat(ty) ? (ty == Ty.f32 ? 4 : 8) : 1u << (ty & 3); }
+
+/// The frame object v (resolved) is the address of, or none
+private uint pObjOf(uint v, ref int off)
+{
+    off = 0;
+    if (v == none) return none;
+    const i = &ins[v];
+    if (i.op != Op.frameaddr || i.c == outObj) return none;
+    off = cast(int)i.a;
+    return i.c;
+}
+
+private bool pCand(uint o) { return o != none && o < pState.n && pState[o] != 0; }
+
+/* Note an access of ty at off of obj; false if obj cannot be promoted. An integer slot may also be
+ * read in part, from its low bytes, as long as no store writes that part only
+ */
+private bool pAccess(uint obj, long off, ubyte ty, bool store)
+{
+    if (off < 0 || off + slotSize(ty) > frameObjs[obj].size) return false;
+    uint* link = &pHead[obj];
+    while (*link != none && pSlots[*link].off < off) link = &pSlots[*link].next;
+    if (*link != none && pSlots[*link].off == off)
+    {
+        auto sl = &pSlots[*link];
+        if (sl.ty == ty) { sl.stored |= store; return true; }
+        if (isFloat(sl.ty) || isFloat(ty)) return false;
+        if (slotSize(ty) < slotSize(sl.ty)) return !store;     // a part read
+        if (sl.stored) return false;
+        sl.ty = ty; sl.stored = store;      // what was read in part so far is a part of this
+        return true;
+    }
+    if (pCount[obj] >= 32) return false;
+    pCount[obj]++;
+    *link = pSlots.push(PSlot(obj, cast(uint)off, ty, store, *link));
+    return true;
+}
+
+private uint pFind(uint obj, uint off)
+{
+    for (uint s = pHead[obj]; s != none; s = pSlots[s].next)
+        if (pSlots[s].off == off) return s;
+    return none;
+}
+
+/// The operands of instruction v (not phis)
+private void pOperands(uint v, scope void delegate(uint) nothrow f)
+{
+    const i = &ins[v];
+    const op = i.op;
+    if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) return;
+    if (op == Op.call)
+    {
+        const a = i.a, b = i.b, c = i.c;
+        for (uint k = 0; k < b; k += 2) f(args[a + k]);
+        if (!calls[c].sym) f(calls[c].target);
+        return;
+    }
+    const a = i.a, b = i.b, c = i.c;
+    f(a);
+    if (hasB(op)) f(b);
+    if (op == Op.sel) f(c);
+}
+
+/// The slots of obj in [off, off + size), at most max of them, which must lie inside; false if they do not
+private bool pSlotsIn(uint obj, uint off, uint size, uint max, ref uint n, uint[] out_)
+{
+    n = 0;
+    for (uint s = pHead[obj]; s != none; s = pSlots[s].next)
+    {
+        const sl = &pSlots[s];
+        if (sl.off + slotSize(sl.ty) <= off || sl.off >= off + size) continue;
+        if (sl.off < off || sl.off + slotSize(sl.ty) > off + size || n >= max) return false;
+        out_[n++] = s;
+    }
+    return true;
+}
+
+private __gshared int pMax = -2, pSeq;
+
+bool promoteFrameObjects()
+{
+    const nobj = frameObjs.n;
+    if (!nobj) return false;
+    if (pMax == -2)
+    {   // (bisecting: DMD_KERN_PROMOTEMAX=n promotes in the first n functions only, DMD_KERN_PROMOTELOG=1 names them)
+        const m = getenv("DMD_KERN_PROMOTEMAX");
+        pMax = m ? atoi(m) : -1;
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = &B[rpoList[ri]];
+        if (b.term == Term.inv || b.hoistHead != none) return false;
+    }
+    pState.setLen(nobj); pHead.setLen(nobj); pCount.setLen(nobj);
+    pSlots.n = 0; pCopies.n = 0;
+    bool any = false;
+    foreach (k; 0 .. nobj)
+    {
+        const fo = &frameObjs[k];
+        pHead[k] = none; pCount[k] = 0;
+        pState[k] = fo.local && !fo.pinned && !fo.stackParam && fo.state == 0 && fo.size > 0;
+        any |= pState[k] != 0;
+    }
+    if (!any) return false;
+    // (the calls that are left, not those that were inlined)
+    foreach (ri; 0 .. rpoList.n)
+        foreach (v; B[rpoList[ri]].first .. B[rpoList[ri]].last)
+            if (ins[v].op == Op.call)
+            {
+                const ci = &calls[ins[v].c];
+                if (ci.hfaN && ci.hfaObj < nobj) pState[ci.hfaObj] = 0;
+            }
+
+    // uses, and the word copies
+    pUses.setLen(ins.n); pPair.setLen(ins.n);
+    foreach (v; 0 .. ins.n) { pUses[v] = 0; pPair[v] = none; }
+    void use(uint x) { x = resolve(x); if (x != none) pUses[x]++; }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p])
+            if (ins[p].op == Op.phi)
+                foreach (k; 0 .. ins[p].b) use(phiops[ins[p].a + k]);
+        foreach (v; blk.first .. blk.last) pOperands(v, &use);
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+        {
+            use(blk.cond);
+            if (blk.retHi != none) use(blk.retHi);
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        uint lastCall = none;
+        foreach (v; blk.first .. blk.last)
+        {
+            const i = &ins[v];
+            if (i.op == Op.call) { lastCall = v; continue; }
+            if (i.op != Op.store) continue;
+            const l = resolve(i.b);
+            if (ins[l].op == Op.load && !isFloat(ins[l].ty) && ins[l].ty == i.ty && pUses[l] == 1 &&
+                blockOf[l] == rpoList[ri] && l >= blk.first && l < v && (lastCall == none || lastCall < l))
+            {
+                int soff, doff;
+                const so = pObjOf(resolve(ins[l].a), soff), d = pObjOf(resolve(i.a), doff);
+                if ((pCand(so) || pCand(d)) && so != d)
+                {
+                    pPair[l] = pCopies.push(PCopy(d, cast(uint)(doff + cast(int)i.c), so, cast(uint)(soff + cast(int)ins[l].c), slotSize(i.ty), l, v));
+                    if (d != none && pCand(d) && (doff + cast(int)i.c < 0)) pState[d] = 0;
+                    if (so != none && pCand(so) && (soff + cast(int)ins[l].c < 0)) pState[so] = 0;
+                }
+            }
+        }
+    }
+
+    void reject(uint v)
+    {
+        int off;
+        const o = pObjOf(resolve(v), off);
+        if (o != none) pState[o] = 0;
+    }
+    // what uses the addresses
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p])
+            if (ins[p].op == Op.phi)
+                foreach (k; 0 .. ins[p].b) reject(phiops[ins[p].a + k]);
+        foreach (v; blk.first .. blk.last)
+        {
+            auto i = &ins[v];
+            const op = i.op;
+            int off;
+            if (op == Op.load)
+            {
+                if (pPair[v] != none) continue;     // a word copy
+                const o = pObjOf(resolve(i.a), off);
+                if (pCand(o) && !pAccess(o, cast(long)off + cast(int)i.c, i.ty, false)) pState[o] = 0;
+                continue;
+            }
+            if (op == Op.store)
+            {
+                const val = resolve(i.b);
+                if (pPair[val] != none && pCopies[pPair[val]].st == v) continue;
+                reject(i.b);
+                const o = pObjOf(resolve(i.a), off);
+                if (pCand(o) && isConst(val) && !isFloat(i.ty) && i.ty != Ty.i8)
+                {   // a constant: its bytes go to the slots it covers, whatever they are
+                    pPair[v] = pCopies.push(PCopy(o, cast(uint)(off + cast(int)i.c), none, 0, slotSize(i.ty), none, v));
+                    if (off + cast(int)i.c < 0) pState[o] = 0;
+                    continue;
+                }
+                if (pCand(o))
+                {
+                    if (isFloat(i.ty) != isFloatVal(val) || (isFloat(i.ty) && ins[val].ty != i.ty) ||
+                        !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pState[o] = 0;
+                }
+                continue;
+            }
+            if (op == Op.memcpy)
+            {
+                int doff, soff;
+                const d = pObjOf(resolve(i.a), doff), s = pObjOf(resolve(i.b), soff);
+                if (d != none && s != none && doff >= 0 && soff >= 0)
+                    pCopies.push(PCopy(d, doff, s, soff, i.c, none, none));
+                else { reject(i.a); reject(i.b); }
+                continue;
+            }
+            pOperands(v, &reject);
+        }
+        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+        {
+            reject(blk.cond);
+            if (blk.retHi != none) reject(blk.retHi);
+        }
+    }
+    /* copies: both sides have the same slots over the bytes copied; until nothing changes, as a
+     * slot given to one object may have to be given to the objects it is copied to or from
+     */
+    uint[32] t0, t1;
+    foreach (round; 0 .. 10)
+    {
+        bool changed = false;
+        foreach (ref c; pCopies[])
+        {
+            const dc = pCand(c.dobj), sc = c.sobj != none && pCand(c.sobj);
+            if (!dc && !sc) continue;
+            if (c.ld == none && c.st != none)
+            {   // a constant stored
+                uint n;
+                if (c.doff + c.size > frameObjs[c.dobj].size || !pSlotsIn(c.dobj, c.doff, c.size, 32, n, t0[]))
+                { pState[c.dobj] = 0; changed = true; }
+                continue;
+            }
+            if (c.ld != none)
+            {   /* what is stored between the load and the store: only promoted objects, which
+                 * nothing else reaches, and not the one the word is copied from
+                 */
+                bool ok = true;
+                foreach (w; c.ld + 1 .. c.st)
+                {
+                    const wop = ins[w].op;
+                    int woff;
+                    if (wop == Op.load && dc && pObjOf(resolve(ins[w].a), woff) == c.dobj) { ok = false; break; }
+                    if (wop != Op.store && wop != Op.memcpy) continue;
+                    const wo = pObjOf(resolve(ins[w].a), woff);
+                    if (!pCand(wo) || wo == c.sobj) { ok = false; break; }
+                }
+                if (!ok)
+                {
+                    if (dc) pState[c.dobj] = 0;
+                    if (sc) pState[c.sobj] = 0;
+                    changed = true;
+                    continue;
+                }
+            }
+            if (c.ld == none && (!dc || !sc))
+            {   // memcpy: both or neither
+                pState[c.dobj] = pState[c.sobj] = 0;
+                changed = true;
+                continue;
+            }
+            // (a word may run past the end of an object, over its padding)
+            if (dc && (c.ld == none ? c.doff + c.size : c.doff + 1) > frameObjs[c.dobj].size) { pState[c.dobj] = 0; changed = true; continue; }
+            if (sc && (c.ld == none ? c.soff + c.size : c.soff + 1) > frameObjs[c.sobj].size) { pState[c.sobj] = 0; changed = true; continue; }
+            if (!dc || !sc)
+            {   // a word between a promoted object and memory: at most two slots
+                const o = dc ? c.dobj : c.sobj;
+                uint n;
+                if (!pSlotsIn(o, dc ? c.doff : c.soff, c.size, 2, n, t0[])) { pState[o] = 0; changed = true; continue; }
+                if (sc)
+                {   /* every byte of the word that is in the object must be in a slot: those
+                     * that no slot holds would not be written to memory
+                     */
+                    const fsz = frameObjs[c.sobj].size;
+                    const inObj = c.soff + c.size <= fsz ? c.size : fsz - c.soff;
+                    uint covered = 0;
+                    foreach (k; 0 .. n) covered += slotSize(pSlots[t0[k]].ty);
+                    if (!n && inObj == c.size)
+                    {
+                        if (!pAccess(c.sobj, c.soff, ins[c.st].ty, false)) { pState[o] = 0; changed = true; continue; }
+                        changed = true;
+                        n = 1;
+                    }
+                    else if (covered != inObj) { pState[o] = 0; changed = true; continue; }
+                }
+                if (sc && n)
+                {   // stored where the load was: the address must be there already
+                    const a = resolve(ins[c.st].a);
+                    if (!isVirtual(ins[a].op) && blockOf[a] == blockOf[c.ld] && a > c.ld) { pState[o] = 0; changed = true; }
+                }
+                continue;
+            }
+            foreach (dir; 0 .. 2)
+            {
+                const from = dir ? c.dobj : c.sobj, to = dir ? c.sobj : c.dobj;
+                const foff = dir ? c.doff : c.soff, toff = dir ? c.soff : c.doff;
+                uint n;
+                if (!pSlotsIn(from, foff, c.size, 32, n, t0[]))
+                { pState[from] = pState[to] = 0; changed = true; break; }
+                foreach (k; 0 .. n)
+                {
+                    const sl = pSlots[t0[k]];
+                    const n0 = pCount[to];
+                    if (!pAccess(to, sl.off - foff + toff, sl.ty, true)) { pState[from] = pState[to] = 0; changed = true; break; }
+                    if (pCount[to] != n0) changed = true;
+                }
+                if (!pState[from]) break;
+            }
+        }
+        // slots of an object must not overlap
+        foreach (k; 0 .. nobj)
+        {
+            if (!pState[k]) continue;
+            for (uint s = pHead[k]; s != none && pSlots[s].next != none; s = pSlots[s].next)
+                if (pSlots[s].off + slotSize(pSlots[s].ty) > pSlots[pSlots[s].next].off) { pState[k] = 0; changed = true; break; }
+        }
+        if (!changed) break;
+        if (round == 9) return false;
+    }
+    if (kernDump)
+        foreach (k; 0 .. nobj)
+        {
+            fprintf(stderr, "PROMOTE obj %u: %s, size %u,", k, pState[k] ? "yes".ptr : "no".ptr, frameObjs[k].size);
+            for (uint s = pHead[k]; s != none; s = pSlots[s].next) fprintf(stderr, " %u:t%u", pSlots[s].off, pSlots[s].ty);
+            fprintf(stderr, "\n");
+        }
+    // variables: one per slot of a promoted object
+    uint nv = 0;
+    foreach (s; 0 .. pSlots.n)
+        if (pState[pSlots[s].obj]) nv++;
+    if (!nv) return false;
+    // (pCount is reused: per slot, its variable)
+    pCount.setLen(pSlots.n > nobj ? pSlots.n : nobj);
+    varTy.setLen(nv);
+    nv = 0;
+    foreach (s; 0 .. pSlots.n)
+    {
+        if (!pState[pSlots[s].obj]) { pCount[s] = none; continue; }
+        pCount[s] = nv;
+        varTy[nv++] = pSlots[s].ty;
+    }
+    if (pMax >= 0 && pSeq >= pMax) return false;
+    if (getenv("DMD_KERN_PROMOTELOG")) printf("PROMOTE %d %s\n", pSeq, funcsym_p.Sident.ptr);
+    pSeq++;
+    nvar = nv;
+    const nb = B.n;
+    curdef.setLen(nb * nv);
+    memset(curdef.p, 0xFF, nb * nv * 4);
+    pFilled.setLen(nb);
+    foreach (bi; 0 .. nb)
+    {
+        pFilled[bi] = !B[bi].reach;
+        if (B[bi].reach) B[bi].sealed = false;
+        else foreach (k; 0 .. nv) curdef[bi * nv + k] = konst(varTy[k], 0);
+    }
+    bool allPredsFilled(uint b)
+    {
+        for (uint e = B[b].predHead; e != none; e = edges[e].next)
+            if (!pFilled[edges[e].from]) return false;
+        return true;
+    }
+    uint var(uint obj, uint off) { const s = pFind(obj, off); assert(s != none); return pCount[s]; }
+    void kill(uint v) { auto i = &ins[v]; i.op = Op.nop; i.a = i.b = i.c = 0; i.fl = 0; }
+    /// the value of a store of ty as a load of ty gives it back
+    uint asLoaded(uint v, uint val, ubyte ty)
+    {
+        if (storedAsLoaded(val, ty)) { kill(v); return val; }
+        if (isConst(val))
+        {
+            const bits = slotSize(ty) * 8;
+            kill(v);
+            return konst(ty, bits >= 64 ? constVal(val) : constVal(val) & ((1UL << bits) - 1));
+        }
+        auto i = &ins[v];   // the bits stored, the rest clear
+        i.op = Op.zext; i.a = val; i.b = 0; i.c = slotSize(ty) * 8; i.ty = ty == Ty.i32 ? Ty.i64 : Ty.i32; i.fl = 0;
+        return v;
+    }
+    const save = cur;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        cur = b;
+        if (!B[b].sealed && allPredsFilled(b)) sealBlock(b);
+        foreach (v; B[b].first .. B[b].last)
+        {
+            const op = ins[v].op;
+            int off;
+            if ((op == Op.load || op == Op.nop) && pPair[v] != none && pCopies[pPair[v]].st == v && pCopies[pPair[v]].ld != none)
+            {   // where a word copied from memory was stored: its slots, loaded at the load and here
+                auto c = pCopies[pPair[v]];
+                uint n;
+                pSlotsIn(c.dobj, c.doff, c.size, 2, n, t0[]);
+                if (n >= 1) writeVar(pCount[t0[0]], b, c.ld);
+                if (n >= 2) writeVar(pCount[t0[1]], b, v);
+                continue;
+            }
+            if (op == Op.load)
+            {
+                if (pPair[v] != none)
+                {
+                    auto c = pCopies[pPair[v]];
+                    const dc = pCand(c.dobj), sc = pCand(c.sobj);
+                    if (dc && !sc)
+                    {   // memory to slots: loads of them, here and at the store
+                        uint n;
+                        pSlotsIn(c.dobj, c.doff, c.size, 2, n, t0[]);
+                        uint[2] at = [c.ld, c.st];
+                        const base = ins[c.ld].a, epoch = ins[c.ld].b, off0 = ins[c.ld].c;
+                        foreach (k; 0 .. 2)
+                        {
+                            auto i = &ins[at[k]];
+                            if (k >= n) { kill(at[k]); continue; }
+                            const sl = pSlots[t0[k]];
+                            i.op = Op.load; i.ty = sl.ty; i.a = base; i.b = epoch; i.c = off0 + (sl.off - c.doff); i.fl = Fpinned;
+                        }
+                        pPair[c.st] = pPair[v];     // (the slots are defined where the word was stored)
+                    }
+                    else if (sc && !dc)
+                    {   // slots to memory: stores of them, here and at the store
+                        uint n;
+                        pSlotsIn(c.sobj, c.soff, c.size, 2, n, t0[]);
+                        uint[2] at = [c.ld, c.st];
+                        const base = ins[c.st].a, off0 = ins[c.st].c;
+                        uint[2] vals;
+                        foreach (k; 0 .. n) vals[k] = readVar(pCount[t0[k]], b);
+                        foreach (k; 0 .. 2)
+                        {
+                            auto i = &ins[at[k]];
+                            if (k >= n) { kill(at[k]); continue; }
+                            const sl = pSlots[t0[k]];
+                            i.op = Op.store; i.ty = sl.ty; i.a = base; i.b = vals[k]; i.c = off0 + (sl.off - c.soff); i.fl = Fpinned;
+                        }
+                    }
+                    else if (dc && sc)
+                        kill(v);    // done at the store
+                    continue;
+                }
+                const o = pObjOf(resolve(ins[v].a), off);
+                if (!pCand(o)) continue;
+                const sl = pFind(o, off + cast(int)ins[v].c);
+                const x = readVar(pCount[sl], b);
+                auto i = &ins[v];
+                if (pSlots[sl].ty != i.ty)
+                {   // the low bytes of the slot, as a load of them gives them
+                    const bits = slotSize(i.ty) * 8;
+                    i.op = Op.zext; i.a = x; i.b = 0; i.c = bits; i.ty = i.ty == Ty.i32 ? Ty.i64 : Ty.i32; i.fl = 0;
+                }
+                else
+                { i.op = Op.copy; i.a = x; i.b = 0; i.c = 0; i.fl = 0; }
+            }
+            else if (op == Op.store)
+            {
+                const val = resolve(ins[v].b);
+                if (val < pPair.n && pPair[val] != none && pCopies[pPair[val]].st == v)
+                {
+                    auto c = pCopies[pPair[val]];
+                    const dc = pCand(c.dobj), sc = pCand(c.sobj);
+                    if (dc && sc)
+                    {
+                        uint n;
+                        pSlotsIn(c.sobj, c.soff, c.size, 32, n, t0[]);
+                        foreach (k; 0 .. n) t1[k] = readVar(pCount[t0[k]], b);
+                        foreach (k; 0 .. n) writeVar(var(c.dobj, pSlots[t0[k]].off - c.soff + c.doff), b, t1[k]);
+                        kill(v);
+                    }
+                    continue;
+                }
+                if (pPair[v] != none)
+                {   // a constant: the bytes of each slot it covers
+                    auto c = pCopies[pPair[v]];
+                    if (!pCand(c.dobj)) continue;
+                    uint n;
+                    pSlotsIn(c.dobj, c.doff, c.size, 32, n, t0[]);
+                    const x = constVal(val);
+                    foreach (k; 0 .. n)
+                    {
+                        const sl = pSlots[t0[k]];
+                        const sh = (sl.off - c.doff) * 8, bits = slotSize(sl.ty) * 8;
+                        ulong y = x >> sh;
+                        if (bits < 64) y &= (1UL << bits) - 1;
+                        writeVar(pCount[t0[k]], b, konst(sl.ty, y));
+                    }
+                    kill(v);
+                    continue;
+                }
+                const o = pObjOf(resolve(ins[v].a), off);
+                if (!pCand(o)) continue;
+                const k = var(o, off + cast(int)ins[v].c);
+                writeVar(k, b, asLoaded(v, val, ins[v].ty));
+            }
+            else if (op == Op.memcpy)
+            {
+                int doff, soff;
+                const d = pObjOf(resolve(ins[v].a), doff), s = pObjOf(resolve(ins[v].b), soff);
+                if (!pCand(d)) continue;
+                uint n;
+                pSlotsIn(s, soff, ins[v].c, 32, n, t0[]);
+                foreach (k; 0 .. n) t1[k] = readVar(pCount[t0[k]], b);
+                foreach (k; 0 .. n) writeVar(var(d, pSlots[t0[k]].off - soff + doff), b, t1[k]);
+                kill(v);
+            }
+        }
+        pFilled[b] = true;
+        foreach (k; 0 .. nsuccs(B[b]))
+        {
+            const sb = succ(B[b], k);
+            if (!B[sb].sealed && allPredsFilled(sb)) sealBlock(sb);
+        }
+    }
+    cur = save;
+    foreach (bi; 0 .. nb) B[bi].sealed = true;
     return true;
 }

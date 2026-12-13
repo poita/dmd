@@ -50,7 +50,7 @@ struct SBlk
     ubyte retHfaN, retHfaEsz;   // retv: cond is the address of that many floating point values of that size, returned in registers
 }
 
-struct SObj { uint size, alignment; }
+struct SObj { uint size, alignment; bool pinned; }
 
 /// The optimized SSA form of a function, with everything numbered from 0
 struct SavedBody
@@ -301,7 +301,7 @@ private const(char)* saveBody2(Symbol* sfunc)
     if (nobjs > inlineMaxObjs) return "frame objects";
     sb.objs = alloc!SObj(nobjs); sb.nobjs = nobjs;
     foreach (k; 0 .. frameObjs.n)
-        if (omap[k] != none) sb.objs[omap[k]] = SObj(frameObjs[k].size, frameObjs[k].alignment);
+        if (omap[k] != none) sb.objs[omap[k]] = SObj(frameObjs[k].size, frameObjs[k].alignment, frameObjs[k].pinned);
 
     uint pp = 0, pa = 0, pc = 0, ps = 0, pe = 0;
     foreach (ri; 0 .. heads.n)
@@ -507,7 +507,15 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         uint a = none;
         for (uint n = 0; n < ins[v].b; n += 2)
             if (args[ins[v].a + n + 1] == i.c) { a = resolve(args[ins[v].a + n]); break; }
-        if (a == none || !fits(a, i.ty)) return none;
+        /* a 32 bit argument in a 64 bit register: the callee was compiled for the upper half
+         * being anything, as the calling conventions have it
+         */
+        if (a != none && i.ty == Ty.i64 && ins[a].ty == Ty.i32 && !isFloatVal(a)) { vmap[k] = a; continue; }
+        if (a == none || !fits(a, i.ty))
+        {
+            if (inlLog) printf("INL   param %u: %s (arg %s t%d op %d, param t%d)\n", k, a == none ? "no argument".ptr : "does not fit".ptr, "".ptr, a == none ? -1 : ins[a].ty, a == none ? -1 : ins[a].op, i.ty);
+            return none;
+        }
         vmap[k] = a;
     }
     // the results
@@ -572,7 +580,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
 
     // the frame objects of the body
     omap.setLen(sb.nobjs);
-    foreach (k; 0 .. sb.nobjs) omap[k] = newTemp(sb.objs[k].size, sb.objs[k].alignment);
+    foreach (k; 0 .. sb.nobjs) { omap[k] = newTemp(sb.objs[k].size, sb.objs[k].alignment); frameObjs[omap[k]].pinned = sb.objs[k].pinned; }
     if (sb.maxOutArgs > maxOutArgs) maxOutArgs = sb.maxOutArgs;
 
     // its blocks

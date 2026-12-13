@@ -6114,7 +6114,7 @@ void functionResolve(ref MatchAccumulator m, Dsymbol dstart, Loc loc, Scope* sc,
 
             auto fd = f;
             const feT0 = feStatOn ? feStatBegin() : 0;
-            MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
+            MATCHpair x = deduceCached(td, ti, sc, fd, tthis, argumentList, errorHelper);
             if (feStatOn) feStatEnd(feT0, td, f, tiargs, tthis, argumentList, x);
             MATCH mta = x.mta;
             MATCH mfa = x.mfa;
@@ -8334,6 +8334,7 @@ extern (C) private void feStatPrint()
     import core.stdc.stdio : fprintf, stderr;
     fprintf(stderr, "FESTAT deduce calls %llu, repeats %llu (%.1f%%), time %.3f s (exclusive of nesting: no), repeat time %.3f s, distinct %llu\n",
         feCalls, feRepeats, feCalls ? 100.0 * feRepeats / feCalls : 0.0, feTime / 1e9, feRepTime / 1e9, cast(ulong)feSeen.length);
+    fprintf(stderr, "FESTAT deduce cache hits %llu, misses %llu, uncacheable %llu\n", deduceHits, deduceMisses, deduceUncacheable);
 }
 
 void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, ArgumentList argumentList, MATCHpair x)
@@ -8429,4 +8430,223 @@ extern (C) private void feProfPrint()
         fprintf(stderr, "FEPROF %8.1f ms  sem %7.1f ms n=%6llu  sem3 %7.1f ms n=%6llu  %s  %s\n", e.t / 1e6, v.t0 / 1e6, v.n0, v.t1 / 1e6, v.n1,
             td.toPrettyChars(), td.loc.toChars());
     }
+}
+
+
+/* ---- Cache of function template deduction within one compile.
+ * The same template is often matched against the same argument types many times (std.format, std.conv,
+ * druntime hooks). Deduction depends on the template, the explicit template arguments, the types of the
+ * arguments and `this`, whether arguments are lvalues, the values of literals (implicit conversion) and
+ * the value range of integral arguments, and some scope flags. A question is only cached when all of
+ * these are known from the key, and the first answer reported no error, warning or deprecation (gagged
+ * or not); messages sent to errorHelper are recorded and replayed. DMD_NODEDUCECACHE=1 disables it.
+ */
+__gshared bool deduceCacheOff;
+private struct DeduceEntry
+{
+    MATCHpair x;
+    FuncDeclaration fd;
+    Objects* tiargs;
+    const(char)*[] msgs;
+    Loc[] locs;
+}
+private __gshared DeduceEntry*[const(char)[]] deduceCache;
+private __gshared ubyte[void*] deduceTdOk;      // 1: cacheable template, 2: not
+__gshared ulong deduceHits, deduceMisses, deduceUncacheable;
+
+private bool deduceTdCacheable(TemplateDeclaration td)
+{
+    if (auto p = cast(void*)td in deduceTdOk)
+        return *p == 1;
+    bool ok = true;
+    foreach (tp; *td.parameters)
+    {
+        if (auto tvp = tp.isTemplateValueParameter())
+        {
+            if (tvp.defaultValue && tvp.defaultValue.isDefaultInitExp())
+                ok = false;
+        }
+    }
+    deduceTdOk[cast(void*)td] = ok ? 1 : 2;
+    return ok;
+}
+
+/* Append a key for argument `e`; false if its matching may depend on more than the key holds. */
+private bool deduceArgKey(ref OutBuffer b, Expression e)
+{
+    if (!e)
+    {
+        b.writestring("~,");
+        return true;
+    }
+    if (!e.type || !e.type.deco || e.type.ty == Terror)
+        return false;
+    Type tb = e.type.toBasetype();
+    const integral = tb.isIntegral();
+    switch (e.op)
+    {
+        case EXP.int64:
+        case EXP.float64:
+        case EXP.complex80:
+            b.writestring(e.type.deco);
+            b.writeByte('=');
+            b.writestring(e.toChars());
+            b.writeByte(',');
+            return true;
+        case EXP.null_:
+            break;
+        case EXP.string_:
+        {
+            auto se = e.isStringExp();
+            b.printf("%s\"%d%c%d:", e.type.deco, se.committed, se.postfix ? se.postfix : '_', cast(int)se.sz);
+            b.writestring(e.toChars());
+            b.writeByte(',');
+            return true;
+        }
+        case EXP.variable:
+        {
+            auto v = e.isVarExp().var.isVarDeclaration();
+            if (!v)
+                return false;   // functions: `&f` and overloads resolve by target type
+            if (integral && (v.isConst() || v.isImmutable() || (v.storage_class & STC.manifest) || v.type.isConst() || v.type.isImmutable()))
+                return false;   // value range of an initialised constant
+            break;
+        }
+        case EXP.dotVariable:
+        {
+            auto dve = e.isDotVarExp();
+            auto v = dve.var.isVarDeclaration();
+            if (!v)
+                return false;
+            if (integral && (v.storage_class & STC.manifest))
+                return false;
+            break;
+        }
+        case EXP.this_:
+        case EXP.super_:
+        case EXP.index:
+        case EXP.star:
+            break;
+        case EXP.call:
+            // a pure call may be unique and convert to immutable
+            if (!tb.isTypeBasic())
+                return false;
+            break;
+        default:
+            return false;
+    }
+    if (tb.ty == Tfunction || tb.ty == Tdelegate && e.op != EXP.variable && e.op != EXP.dotVariable)
+        return false;
+    b.writestring(e.type.deco);
+    b.writeByte(e.isLvalue() ? 'L' : 'R');
+    b.writeByte(',');
+    return true;
+}
+
+private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, Scope* sc, ArgumentList argumentList)
+{
+    if (!sc || !deduceTdCacheable(td))
+        return false;
+    b.printf("%p %p|", cast(void*)td, cast(void*)f);
+    if (tiargs) foreach (o; *tiargs)
+    {
+        if (auto t = isType(o))
+        {
+            if (!t.deco)
+                return false;
+            b.writestring(t.deco);
+        }
+        else if (auto e = isExpression(o))
+        {
+            if (!e.type || !e.type.deco)
+                return false;
+            switch (e.op)
+            {
+                case EXP.int64: case EXP.float64: case EXP.complex80: case EXP.null_: case EXP.string_:
+                    break;
+                default:
+                    return false;
+            }
+            b.writestring(e.type.deco);
+            b.writeByte('=');
+            b.writestring(e.toChars());
+        }
+        else if (auto sym = isDsymbol(o))
+            b.printf("@%p", cast(void*)sym);
+        else
+            return false;
+        b.writeByte(',');
+    }
+    b.writeByte('|');
+    if (tthis)
+    {
+        if (!tthis.deco)
+            return false;
+        b.writestring(tthis.deco);
+    }
+    b.writeByte('|');
+    if (argumentList.arguments) foreach (e; *argumentList.arguments)
+    {
+        if (!deduceArgKey(b, e))
+            return false;
+    }
+    if (argumentList.names) foreach (n; *argumentList.names)
+    {
+        b.printf("%p,", n.name ? cast(void*)n.name : null);
+    }
+    /* scope state that matching can see */
+    uint fl = sc.ctor | sc.noAccessCheck << 1 | sc.condition << 2 | sc.debug_ << 3 | sc.inTemplateConstraint << 4
+        | sc.ctfe << 5 | sc.traitsCompiles << 6 | sc.ignoresymbolvisibility << 7 | sc.inCfile << 8 | sc.fullinst << 9
+        | sc.ctfeBlock << 10 | sc.knownACompileTimeOnlyContext << 11 | sc.inIsDisabledTrait << 12
+        | sc.deferSemantic3InCompilerHook << 13 | sc.inDefaultArg << 14 | (sc.intypeof != 0) << 15
+        | (sc.minst && sc.minst.isRoot()) << 16 | (cast(uint)sc.contract) << 17;
+    uint pv = sc.previews.dip1000 | sc.previews.in_ << 1 | sc.previews.rvalueRefParam << 2 | sc.previews.fixImmutableConv << 3
+        | sc.previews.safer << 4 | sc.previews.fixAliasThis << 5 | sc.previews.noSharedAccess << 6 | sc.previews.dip25 << 7
+        | sc.previews.dip1021 << 8 | sc.previews.dip1008 << 9 | sc.previews.bitfields << 10 | (cast(uint)sc.previews.systemVariables) << 11;
+    b.printf("|%x %x %d", fl, pv, sc._module ? cast(int)sc._module.edition : -1);
+    return true;
+}
+
+private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scope* sc, ref FuncDeclaration fd, Type tthis,
+    ArgumentList argumentList, scope void delegate(const(char)*, Loc argloc = Loc.initial) scope errorHelper)
+{
+    OutBuffer b;
+    if (deduceCacheOff || !deduceKey(b, td, fd, ti.tiargs, tthis, sc, argumentList))
+    {
+        deduceUncacheable++;
+        return td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
+    }
+    if (auto pe = b[] in deduceCache)
+    {
+        auto de = *pe;
+        deduceHits++;
+        if (errorHelper)
+            foreach (i, m; de.msgs)
+                errorHelper(m, de.locs[i]);
+        fd = de.fd;
+        if (de.tiargs)
+            ti.tiargs = de.tiargs.copy();
+        return de.x;
+    }
+    deduceMisses++;
+    auto de = new DeduceEntry;
+    void record(const(char)* m, Loc l)
+    {
+        de.msgs ~= m;
+        de.locs ~= l;
+        if (errorHelper)
+            errorHelper(m, l);
+    }
+    const e0 = global.errors, g0 = global.gaggedErrors, d0 = global.deprecations, w0 = global.warnings,
+        gd0 = global.gaggedDeprecations;
+    const f0 = fd;
+    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper ? &record : null);
+    if (global.errors != e0 || global.gaggedErrors != g0 || global.deprecations != d0 || global.warnings != w0 ||
+        global.gaggedDeprecations != gd0 || (fd && fd.errors) || f0.errors)
+        return x;
+    de.x = x;
+    de.fd = fd;
+    de.tiargs = ti.tiargs ? ti.tiargs.copy() : null;
+    deduceCache[b.extractSlice().idup] = de;
+    return x;
 }

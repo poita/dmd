@@ -1402,7 +1402,7 @@ bool ifConvert()
 /* Is the value val, stored with type ty, what a load of that type there gives? A load of less than
  * a register leaves the rest of the register clear, and its users count on that (see ext)
  */
-private bool storedAsLoaded(uint val, ubyte ty)
+bool storedAsLoaded(uint val, ubyte ty)
 {
     const j = &ins[val];
     if (isFloat(ty)) return j.ty == ty;
@@ -1821,7 +1821,10 @@ void ssaDump(const(char)* title)
     import core.stdc.stdio : fprintf, stderr;
     static immutable string[] names = [__traits(allMembers, Op)];
     static immutable string[7] terms = ["none", "jmp", "br", "ret", "retv", "sw", "exit"];
-    fprintf(stderr, "---- %s\n", title);
+    {
+        import dmd.backend.cc : funcsym_p;
+        fprintf(stderr, "---- %s %s\n", title, funcsym_p ? funcsym_p.Sident.ptr : "".ptr);
+    }
     void one(uint v)
     {
         const i = &ins[v];
