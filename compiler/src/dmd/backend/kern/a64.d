@@ -70,6 +70,30 @@ uint sf(bool w) { pragma(inline, true); return w ? 0x8000_0000 : 0; }
 void movRR(uint d, uint s, bool w = true) { if (d != s) w32(sf(w) | 0x2A0003E0 | (s << 16) | d); }
 void fmovRR(uint d, uint s) { if (d != s) w32(0x1E604000 | (R(s) << 5) | R(d)); }
 void gpFromF(uint d, uint s) { w32(0x9E660000 | (R(s) << 5) | d); }
+/// The 8-bit immediate of fmov for a floating point constant, or -1 if it has none
+int fmovImm8(ulong bits, ubyte ty)
+{
+    if (ty == Ty.f32)
+    {
+        const x = cast(uint)bits;
+        if (x & 0x7FFFF) return -1;
+        const b = (x >> 29) & 1;
+        if (((x >> 25) & 0x1F) != (b ? 0x1F : 0) || ((x >> 30) & 1) == b) return -1;
+        return cast(int)(((x >> 31) << 7) | (b << 6) | ((x >> 19) & 0x3F));
+    }
+    if (bits & 0xFFFF_FFFF_FFFF) return -1;
+    const b = cast(uint)((bits >> 61) & 1);
+    if (((bits >> 54) & 0xFF) != (b ? 0xFF : 0) || ((bits >> 62) & 1) == b) return -1;
+    return cast(int)(((bits >> 63) << 7) | (b << 6) | ((bits >> 48) & 0x3F));
+}
+/// A floating point register from a constant
+void fConst(uint d, ulong bits, ubyte ty)
+{
+    if (bits == 0) { fFromGp(d, ZR, ty); return; }
+    const k = fmovImm8(bits, ty);
+    if (k >= 0) { w32(0x1E201000 | ((ty == Ty.f32 ? 0 : 1) << 22) | (k << 13) | R(d)); return; }
+    movImm(TADDR, bits); fFromGp(d, TADDR, ty);
+}
 void fFromGp(uint d, uint s, ubyte ty) { w32((ty == Ty.f32 ? 0x1E270000 : 0x9E670000) | (s << 5) | R(d)); }
 
 /// The logical instruction opc (0 and, 1 orr, 2 eor, 3 ands) with an immediate, if the immediate can be encoded
@@ -234,8 +258,7 @@ uint fp(uint v, uint scratch)
     auto i = &ins[v];
     if (i.op == Op.konst)
     {
-        if (constVal(v) == 0) { fFromGp(scratch, ZR, i.ty); return scratch; }
-        movImm(TADDR, constVal(v)); fFromGp(scratch, TADDR, i.ty); return scratch;
+        fConst(scratch, constVal(v), i.ty); return scratch;
     }
     if (regOf[v] != NOREG) return regOf[v];
     ldSlot(scratch, slotOf[v]);
@@ -858,8 +881,7 @@ void emitIns(uint v)
         const d = dst(v);
         if (d >= V0)
         {
-            if (constVal(v) == 0) fFromGp(d, ZR, ty);
-            else { movImm(TADDR, constVal(v)); fFromGp(d, TADDR, ty); }
+            fConst(d, constVal(v), ty);
         }
         else movImm(d, constVal(v));
         finish(v, d);

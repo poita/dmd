@@ -296,7 +296,12 @@ private bool unroll(uint h)
                 const from = edges[e].from;
                 // over the exit edge of the header any of its values arrives; over an edge from the body
                 // each copy brings its own
-                if (from == h ? !(b == exit_ && blockOf[v] == h) : !inLoop[from]) return no(16);
+                // (a block after the exit passes on a value of the header as any use there would)
+                if (from == h ? !(b == exit_ && blockOf[v] == h) : !inLoop[from] && !usedOutsideOk(v, from))
+                {
+                    if (unrollLog) printf("  phi %%%u in B%u gets %%%u of B%u from B%u (h B%u exit B%u)\n", p, b, v, blockOf[v], from, h, exit_);
+                    return no(16);
+                }
             }
         }
         foreach (v; blk.first .. blk.last)
@@ -335,7 +340,7 @@ private bool unroll(uint h)
         headPhis.push(p);
         backVals.push(resolve(phiops[ins[p].a + kLatch]));
     }
-    const nins = ins.n;
+    const nins = ins.n, oldNb = B.n;
     vmap.setLen(nins);
     foreach (v; 0 .. nins) vmap[v] = none;
     bmap.setLen(B.n);
@@ -483,6 +488,18 @@ private bool unroll(uint h)
         const b = rpoList[ri];
         if (inLoop[b]) continue;
         auto blk = &B[b];
+        // (and those passed on to a phi by a block after the exit)
+        {
+            uint n = 0;
+            for (uint e = blk.predHead; e != none; e = edges[e].next, n++)
+            {
+                const f = edges[e].from;
+                if (f >= oldNb || inLoop[f]) continue;
+                for (uint p = blk.phiHead; p != none; p = phiNext[p])
+                    if (ins[p].op == Op.phi && p < nins) fix(phiops[ins[p].a + n]);
+                blk = &B[b];
+            }
+        }
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
@@ -678,7 +695,7 @@ private bool rotate(uint h)
     }
 
     // ---- the loop is rotated
-    const nins = ins.n;
+    const nins = ins.n, oldNb = B.n;
     vmap.setLen(nins);
     foreach (v; 0 .. nins) vmap[v] = none;
     bodyPhi.setLen(nins); exitPhi.setLen(nins);
