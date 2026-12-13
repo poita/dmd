@@ -150,6 +150,18 @@ private const(char)* saveBody2(Symbol* sfunc)
         if (frameObjs[i].stackParam)
             return "stack parameter";
 
+    {   // a quick look first: most bodies that are too long are much too long
+        uint nreal = 0;
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                const op = ins[v].op;
+                if (op > Op.globaddr && op != Op.tlsaddr && (ins[v].fl & Flive) && ++nreal > inlineMaxIns) return "cost";
+            }
+        }
+    }
     // number the instructions, block by block
     num.setLen(ins.n);
     foreach (k; 0 .. ins.n) num[k] = none;

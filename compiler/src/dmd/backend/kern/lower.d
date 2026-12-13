@@ -2629,7 +2629,8 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         {
             import dmd.backend.kern.unroll : rotateLoops;
             uint rounds = 0;
-            while (rounds++ < 24 && rotateLoops()) { analyzeCfg(); cleanPhis(); }
+            while (rounds < 24 && rotateLoops(rounds == 0)) { rounds++; analyzeCfg(); cleanPhis(); }
+            rounds++;
             if (kernDump && rounds > 1) ssaDump("rotated");
         }
         reduceStrength();

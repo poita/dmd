@@ -709,13 +709,24 @@ private bool rotate(uint h)
 
 /// Rotates a loop that qualifies (see `rotate`).
 /// Returns: whether there was one: the control flow graph has to be analyzed again
-bool rotateLoops()
+bool rotateLoops(bool first)
 {
+    if (first) rotTried.n = 0;
+    const n0 = rotTried.n;
+    rotTried.setLen(B.n);
+    foreach (k; n0 .. B.n) rotTried[k] = 0;
     foreach (ri; 0 .. rpoList.n)
     {
         const b = rpoList[ri];
-        if (B[b].loop == b && rotate(b))
+        if (B[b].loop != b || rotTried[b]) continue;
+        rotTried[b] = 1;        // each header is looked at once: a rotated loop has its test at the bottom
+        const outer = loopParent[b];
+        if (rotate(b))
+        {
+            for (uint L = outer, k = 0; L != none && k < 8; L = loopParent[L], k++) rotTried[L] = 0;    // may qualify now
             return true;
+        }
     }
     return false;
 }
+private __gshared Vec!ubyte rotTried;
