@@ -803,6 +803,25 @@ enum inlineCopyMax = 160;      // 16 bytes go with two instructions
 private void aggCopy(uint dst, uint src, uint size)
 {
     if (size == 0 || dst == src) return;
+    {   /* from memory into a small local: word by word, so that the local can be held in registers
+         * (a copy between two locals stays one instruction: promotion follows it as it is)
+         */
+        const d = resolve(dst), sr = resolve(src);
+        if (size <= 64 && !kernNoWordCopy && ins[d].op == Op.frameaddr && ins[d].c < frameObjs.n && frameObjs[ins[d].c].local &&
+            !frameObjs[ins[d].c].pinned && ins[sr].op != Op.frameaddr)
+        {
+            const da = splitAddr(dst), sa = splitAddr(src);
+            uint o = 0;
+            foreach (w; [8u, 4u, 2u, 1u])
+                for (; o + w <= size; o += w)
+                {
+                    const ty = ityOfSize(w);
+                    const v = load(ty, Addr(sa.base, sa.off + o));
+                    store(ty, Addr(da.base, da.off + o), v);
+                }
+            return;
+        }
+    }
     if (size <= inlineCopyMax)
     {
         emitRaw(Op.memcpy, Ty.none, dst, src, size, Fpinned);
@@ -2686,7 +2705,7 @@ private __gshared
     int kernOn = -1;
     bool kernWhy, kernAll;
     const(char)* kernName;
-    bool kernLog, kernDump;
+    bool kernLog, kernDump, kernNoWordCopy;
     long kernMax = long.max, kernCount;
     ulong statDone, statBailed;
     struct Why { const(char)* why; uint n; }
@@ -2753,6 +2772,7 @@ bool kernEnabled(bool optimizing)
             }
             kernNoMagic = getenv("DMD_KERN_NOMAGIC") !is null;
             kernDump = getenv("DMD_KERN_DUMP") !is null;
+            kernNoWordCopy = getenv("DMD_KERN_NOWORDCOPY") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             if (kernWhy) atexit(&kernStats);
         }
@@ -2909,9 +2929,17 @@ private uint pObjOf(uint v, ref int off)
 {
     off = 0;
     if (v == none) return none;
-    const i = &ins[v];
+    auto i = &ins[v];
+    int extra = 0;
+    if (i.op == Op.add && i.ty == Ty.i64 && isConst(resolve(i.b)))
+    {   // an address inside the object (of a member, kept in a register)
+        const c = sconstVal(resolve(i.b));
+        if (c != cast(int)c || c < 0) return none;
+        extra = cast(int)c;
+        i = &ins[resolve(i.a)];
+    }
     if (i.op != Op.frameaddr || i.c == outObj) return none;
-    off = cast(int)i.a;
+    off = cast(int)i.a + extra;
     return i.c;
 }
 
@@ -2983,6 +3011,14 @@ private bool pSlotsIn(uint obj, uint off, uint size, uint max, ref uint n, uint[
 
 private __gshared int pMax = -2, pSeq;
 
+private __gshared bool promoteWhy;     // DMD_KERN_PROMOTEWHY=1: why objects are not promoted
+
+private void pKill(uint o, int line)
+{
+    if (o < pState.n && pState[o] && promoteWhy) printf("PROMOTE kill obj %u size %u at line %d\n", o, cast(uint)frameObjs[o].size, line);
+    if (o < pState.n) pState[o] = 0;
+}
+
 bool promoteFrameObjects()
 {
     const nobj = frameObjs.n;
@@ -2991,11 +3027,16 @@ bool promoteFrameObjects()
     {   // (bisecting: DMD_KERN_PROMOTEMAX=n promotes in the first n functions only, DMD_KERN_PROMOTELOG=1 names them)
         const m = getenv("DMD_KERN_PROMOTEMAX");
         pMax = m ? atoi(m) : -1;
+        promoteWhy = getenv("DMD_KERN_PROMOTEWHY") !is null;
     }
     foreach (ri; 0 .. rpoList.n)
     {
         const b = &B[rpoList[ri]];
-        if (b.term == Term.inv || b.hoistHead != none) return false;
+        if (b.term == Term.inv || b.hoistHead != none)
+        {
+            if (promoteWhy) printf("PROMOTE no: %s B%u %s\n", b.term == Term.inv ? "inv".ptr : "hoisted".ptr, rpoList[ri], funcsym_p.Sident.ptr);
+            return false;
+        }
     }
     pState.setLen(nobj); pHead.setLen(nobj); pCount.setLen(nobj);
     pSlots.n = 0; pCopies.n = 0;
@@ -3014,7 +3055,7 @@ bool promoteFrameObjects()
             if (ins[v].op == Op.call)
             {
                 const ci = &calls[ins[v].c];
-                if (ci.hfaN && ci.hfaObj < nobj) pState[ci.hfaObj] = 0;
+                if (ci.hfaN && ci.hfaObj < nobj) pKill(ci.hfaObj, 3021);
             }
 
     // uses, and the word copies
@@ -3052,8 +3093,8 @@ bool promoteFrameObjects()
                 if ((pCand(so) || pCand(d)) && so != d)
                 {
                     pPair[l] = pCopies.push(PCopy(d, cast(uint)(doff + cast(int)i.c), so, cast(uint)(soff + cast(int)ins[l].c), slotSize(i.ty), l, v));
-                    if (d != none && pCand(d) && (doff + cast(int)i.c < 0)) pState[d] = 0;
-                    if (so != none && pCand(so) && (soff + cast(int)ins[l].c < 0)) pState[so] = 0;
+                    if (d != none && pCand(d) && (doff + cast(int)i.c < 0)) pKill(d, 3059);
+                    if (so != none && pCand(so) && (soff + cast(int)ins[l].c < 0)) pKill(so, 3060);
                 }
             }
         }
@@ -3063,7 +3104,7 @@ bool promoteFrameObjects()
     {
         int off;
         const o = pObjOf(resolve(v), off);
-        if (o != none) pState[o] = 0;
+        if (o != none) pKill(o, 3070);
     }
     // what uses the addresses
     foreach (ri; 0 .. rpoList.n)
@@ -3081,7 +3122,7 @@ bool promoteFrameObjects()
             {
                 if (pPair[v] != none) continue;     // a word copy
                 const o = pObjOf(resolve(i.a), off);
-                if (pCand(o) && !pAccess(o, cast(long)off + cast(int)i.c, i.ty, false)) pState[o] = 0;
+                if (pCand(o) && !pAccess(o, cast(long)off + cast(int)i.c, i.ty, false)) pKill(o, 3088);
                 continue;
             }
             if (op == Op.store)
@@ -3093,13 +3134,13 @@ bool promoteFrameObjects()
                 if (pCand(o) && isConst(val) && !isFloat(i.ty) && i.ty != Ty.i8)
                 {   // a constant: its bytes go to the slots it covers, whatever they are
                     pPair[v] = pCopies.push(PCopy(o, cast(uint)(off + cast(int)i.c), none, 0, slotSize(i.ty), none, v));
-                    if (off + cast(int)i.c < 0) pState[o] = 0;
+                    if (off + cast(int)i.c < 0) pKill(o, 3100);
                     continue;
                 }
                 if (pCand(o))
                 {
                     if (isFloat(i.ty) != isFloatVal(val) || (isFloat(i.ty) && ins[val].ty != i.ty) ||
-                        !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pState[o] = 0;
+                        !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pKill(o, 3106);
                 }
                 continue;
             }
@@ -3112,6 +3153,11 @@ bool promoteFrameObjects()
                 else { reject(i.a); reject(i.b); }
                 continue;
             }
+            {   // an address inside an object: what uses it decides
+                int aoff;
+                if (op == Op.add && pObjOf(v, aoff) != none) continue;
+            }
+            if (promoteWhy) printf("PROMOTE other use %%%u op %d a %%%u b %%%u\n", v, op, resolve(i.a), resolve(i.b));
             pOperands(v, &reject);
         }
         if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
@@ -3135,7 +3181,7 @@ bool promoteFrameObjects()
             {   // a constant stored
                 uint n;
                 if (c.doff + c.size > frameObjs[c.dobj].size || !pSlotsIn(c.dobj, c.doff, c.size, 32, n, t0[]))
-                { pState[c.dobj] = 0; changed = true; }
+                { pKill(c.dobj, 3142); changed = true; }
                 continue;
             }
             if (c.ld != none)
@@ -3154,26 +3200,26 @@ bool promoteFrameObjects()
                 }
                 if (!ok)
                 {
-                    if (dc) pState[c.dobj] = 0;
-                    if (sc) pState[c.sobj] = 0;
+                    if (dc) pKill(c.dobj, 3161);
+                    if (sc) pKill(c.sobj, 3162);
                     changed = true;
                     continue;
                 }
             }
             if (c.ld == none && (!dc || !sc))
             {   // memcpy: both or neither
-                pState[c.dobj] = pState[c.sobj] = 0;
+                pKill(c.dobj, 3169); pKill(c.sobj, 3169);
                 changed = true;
                 continue;
             }
             // (a word may run past the end of an object, over its padding)
-            if (dc && (c.ld == none ? c.doff + c.size : c.doff + 1) > frameObjs[c.dobj].size) { pState[c.dobj] = 0; changed = true; continue; }
-            if (sc && (c.ld == none ? c.soff + c.size : c.soff + 1) > frameObjs[c.sobj].size) { pState[c.sobj] = 0; changed = true; continue; }
+            if (dc && (c.ld == none ? c.doff + c.size : c.doff + 1) > frameObjs[c.dobj].size) { pKill(c.dobj, 3174); changed = true; continue; }
+            if (sc && (c.ld == none ? c.soff + c.size : c.soff + 1) > frameObjs[c.sobj].size) { pKill(c.sobj, 3175); changed = true; continue; }
             if (!dc || !sc)
             {   // a word between a promoted object and memory: at most two slots
                 const o = dc ? c.dobj : c.sobj;
                 uint n;
-                if (!pSlotsIn(o, dc ? c.doff : c.soff, c.size, 2, n, t0[])) { pState[o] = 0; changed = true; continue; }
+                if (!pSlotsIn(o, dc ? c.doff : c.soff, c.size, 2, n, t0[])) { pKill(o, 3180); changed = true; continue; }
                 if (sc)
                 {   /* every byte of the word that is in the object must be in a slot: those
                      * that no slot holds would not be written to memory
@@ -3184,16 +3230,16 @@ bool promoteFrameObjects()
                     foreach (k; 0 .. n) covered += slotSize(pSlots[t0[k]].ty);
                     if (!n && inObj == c.size)
                     {
-                        if (!pAccess(c.sobj, c.soff, ins[c.st].ty, false)) { pState[o] = 0; changed = true; continue; }
+                        if (!pAccess(c.sobj, c.soff, ins[c.st].ty, false)) { pKill(o, 3191); changed = true; continue; }
                         changed = true;
                         n = 1;
                     }
-                    else if (covered != inObj) { pState[o] = 0; changed = true; continue; }
+                    else if (covered != inObj) { pKill(o, 3195); changed = true; continue; }
                 }
                 if (sc && n)
                 {   // stored where the load was: the address must be there already
                     const a = resolve(ins[c.st].a);
-                    if (!isVirtual(ins[a].op) && blockOf[a] == blockOf[c.ld] && a > c.ld) { pState[o] = 0; changed = true; }
+                    if (!isVirtual(ins[a].op) && blockOf[a] == blockOf[c.ld] && a > c.ld) { pKill(o, 3200); changed = true; }
                 }
                 continue;
             }
@@ -3203,12 +3249,12 @@ bool promoteFrameObjects()
                 const foff = dir ? c.doff : c.soff, toff = dir ? c.soff : c.doff;
                 uint n;
                 if (!pSlotsIn(from, foff, c.size, 32, n, t0[]))
-                { pState[from] = pState[to] = 0; changed = true; break; }
+                { pKill(from, 3210); pKill(to, 3210); changed = true; break; }
                 foreach (k; 0 .. n)
                 {
                     const sl = pSlots[t0[k]];
                     const n0 = pCount[to];
-                    if (!pAccess(to, sl.off - foff + toff, sl.ty, true)) { pState[from] = pState[to] = 0; changed = true; break; }
+                    if (!pAccess(to, sl.off - foff + toff, sl.ty, true)) { pKill(from, 3215); pKill(to, 3215); changed = true; break; }
                     if (pCount[to] != n0) changed = true;
                 }
                 if (!pState[from]) break;
@@ -3219,7 +3265,7 @@ bool promoteFrameObjects()
         {
             if (!pState[k]) continue;
             for (uint s = pHead[k]; s != none && pSlots[s].next != none; s = pSlots[s].next)
-                if (pSlots[s].off + slotSize(pSlots[s].ty) > pSlots[pSlots[s].next].off) { pState[k] = 0; changed = true; break; }
+                if (pSlots[s].off + slotSize(pSlots[s].ty) > pSlots[pSlots[s].next].off) { pKill(k, 3226); changed = true; break; }
         }
         if (!changed) break;
         if (round == 9) return false;
