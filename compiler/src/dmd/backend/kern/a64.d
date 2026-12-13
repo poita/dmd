@@ -997,7 +997,7 @@ void emitIns(uint v)
     case Op.f2i:
     {
         const d = dst(v); const a = fp(i.a, V30);
-        w32(sf(w) | 0x1E380000 | (i.c ? 0 : 0x400000) | (R(a) << 5) | d);
+        w32(sf(w) | ((i.c & 2) ? 0x1E300000 : 0x1E380000) | ((i.c & 1) ? 0 : 0x400000) | (R(a) << 5) | d);   // fcvtzs, or fcvtms
         finish(v, d); return;
     }
     case Op.f2u:

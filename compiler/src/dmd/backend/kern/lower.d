@@ -61,7 +61,7 @@ struct FrameObj
 
 enum uint outObj = 0x7FFF_FFFF;     // frame object of Op.frameaddr: the outgoing argument area
 
-__gshared bool kernNoSroa, kernNoFold, kernNoSel;
+__gshared bool kernNoSroa, kernNoFold, kernNoSel, kernNoLoops;
 __gshared
 {
     Vec!FrameObj frameObjs;     // the symbols of globsym, then temporaries
@@ -1598,7 +1598,16 @@ private V lower(elem* e)
     {
         const ti = tinfo(e);
         if (ti.kind != K.flt || tinfo(e.E1).kind != K.flt) { bail("float conversion"); return r; }
-        r.lo = pure_(Op.cvtff, ti.ty, val(lower(e.E1).lo), 0, 0);
+        const a = val(lower(e.E1).lo);
+        const ai = &ins[a];
+        /* An integer of at most 32 bits is exact as a double, so its conversion to float by
+         * way of double rounds once, as the direct conversion does
+         */
+        if (op == OPd_f && ai.op == Op.i2f && ai.ty == Ty.f64 && ti.ty == Ty.f32 &&
+            (ai.c == 32 || (ins[ai.a].op == Op.zext || ins[ai.a].op == Op.sext) && ins[ai.a].c <= 32))
+            r.lo = pure_(Op.i2f, Ty.f32, ai.a, 0, ai.c);
+        else
+            r.lo = pure_(Op.cvtff, ti.ty, a, 0, 0);
         return r;
     }
     case OPs32_d: case OPs64_d: case OPu32_d: case OPu64_d:
@@ -1618,8 +1627,14 @@ private V lower(elem* e)
     {
         const t1 = tinfo(e.E1);
         if (t1.kind != K.flt || tinfo(e).kind != K.int_) { bail("float to int"); return r; }
-        const a = val(lower(e.E1).lo);
-        const isf = t1.ty == Ty.f32;
+        uint a = val(lower(e.E1).lo);
+        bool isf = t1.ty == Ty.f32;
+        // a float widened to double converts to the same integer as the float
+        if (!isf && ins[a].op == Op.cvtff && ins[ins[a].a].ty == Ty.f32)
+        {
+            a = ins[a].a;
+            isf = true;
+        }
         if (op == OPd_u64) r.lo = pure_(Op.f2u, Ty.i64, a, 0, isf);
         // 16 bits: converted to 32 bits, of which the consumers use the low ones
         else r.lo = pure_(Op.f2i, op == OPd_s32 || op == OPd_s16 || op == OPd_u16 ? Ty.i32 : Ty.i64, a, 0, isf);
@@ -2112,6 +2127,7 @@ bool kernEnabled(bool optimizing)
             kernNoSroa = getenv("DMD_KERN_NOSROA") !is null;
             kernNoFold = getenv("DMD_KERN_NOFOLD") !is null;
             kernNoSel = getenv("DMD_KERN_NOSEL") !is null;
+            kernNoLoops = getenv("DMD_KERN_NOLOOPS") !is null;
             {
                 import dmd.backend.kern.inl : kernNoInline, inlLog;
                 kernNoInline = getenv("DMD_KERN_NOINLINE") !is null;
@@ -2142,7 +2158,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     a64 = config.target_cpu == TARGET_AArch64;
     fpBase = a64 ? 32 : 16;
     regLim = a64 ? 64 : 32;
-    haveSel = a64; haveSelF = a64;
+    haveSel = a64; haveSelF = a64; haveFloorConv = a64 && !getenv("DMD_KERN_NOFLOOR");
     cgstate.AArch64 = a64;      // the functions shared with the code generator that deal with calling conventions look at it
     if (a64 ? config.objfmt != OBJ_ELF && config.objfmt != OBJ_MACH : !I64 || config.objfmt != OBJ_ELF) bail("target");
     else if (sfunc.ty() & mTYnaked) bail("naked");
@@ -2172,6 +2188,11 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         mergeReturns();
         analyzeCfg();
         if (irreducible()) bail("irreducible control flow");
+        else if (kernNoLoops)
+        {
+            foreach (bi; 0 .. B.n)
+                if (B[bi].reach && B[bi].loop != none) { bail("loop"); break; }
+        }
     }
     if (!bailed)
     {

@@ -1234,6 +1234,40 @@ void resolveAll()
     }
 }
 
+__gshared bool haveFloorConv;   // the target converts to an integer rounding toward minus infinity (f2i, c & 2)
+
+/* The truncation of x to an integer fixed up to round toward minus infinity,
+ *      t = f2i x; f = i2f t; sel (f > x) ? t - 1 : t
+ * (or x < f, or the negation of either with the operands the other way around) is one
+ * conversion rounding that way: the same for every x the integer can hold, and for NaN.
+ */
+private void fuseFloor(uint p)
+{
+    auto i = &ins[p];
+    const c = resolve(i.c);
+    auto ci = &ins[c];
+    if (ci.op != Op.fcmp || (i.ty != Ty.i32 && i.ty != Ty.i64)) return;
+    uint f, x;
+    switch (ci.c & 15)
+    {
+        case Cond.gt: f = resolve(ci.a); x = resolve(ci.b); break;
+        case Cond.lt: x = resolve(ci.a); f = resolve(ci.b); break;
+        default: return;
+    }
+    const neg = (ci.c & condNeg) != 0;
+    const sv = resolve(neg ? i.b : i.a), tv = resolve(neg ? i.a : i.b);
+    auto t = &ins[tv];
+    if (t.op != Op.f2i || t.ty != i.ty || (t.c & 2) || resolve(t.a) != x) return;
+    auto fi = &ins[f];
+    if (fi.op != Op.i2f || resolve(fi.a) != tv || fi.c != (i.ty == Ty.i64 ? 64 : 32) ||
+        fi.ty != ins[x].ty || (t.c & 1) != (fi.ty == Ty.f32)) return;
+    auto si = &ins[sv];
+    if (si.ty != i.ty || resolve(si.a) != tv || !isConst(resolve(si.b))) return;
+    const k = sconstVal(resolve(si.b));
+    if (!(si.op == Op.sub && k == 1) && !(si.op == Op.add && k == -1)) return;
+    i.op = Op.f2i; i.a = x; i.b = 0; i.c = (t.c & 1) | 2;
+}
+
 __gshared bool haveSel;         // the target has a conditional select for integers
 __gshared bool haveSelF;        // and for floating point
 
@@ -1325,6 +1359,7 @@ bool ifConvert()
             if (i.op != Op.phi) continue;
             const vt = phiops[i.a + kt], vf = phiops[i.a + kf];
             i.op = Op.sel; i.a = vt; i.b = vf; i.c = c;
+            if (haveFloorConv) fuseFloor(p);
             i.fl |= Fhoisted; blockOf[p] = x; hoistNext[p] = none;
             if (xb.hoistTail == none) xb.hoistHead = p; else hoistNext[xb.hoistTail] = p;
             xb.hoistTail = p;
