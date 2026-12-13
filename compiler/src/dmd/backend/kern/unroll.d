@@ -10,6 +10,8 @@
 module dmd.backend.kern.unroll;
 
 import dmd.backend.kern.ssa;
+import dmd.backend.cc : funcsym_p;
+import core.stdc.stdio : printf;
 
 nothrow:
 
@@ -27,6 +29,7 @@ private __gshared
 
 enum unrollMaxTrips = 8;
 enum unrollMaxIns = 256;
+enum unrollMaxBlocks = 64;
 
 /// The value of v in the copy being made
 private uint m(uint v)
@@ -138,7 +141,7 @@ private bool copyable(uint v)
 __gshared bool unrollLog;
 private bool no(int why)
 {
-    if (unrollLog) { import core.stdc.stdio : printf; printf("unroll: no %d\n", why); }
+    if (unrollLog) { import core.stdc.stdio : printf; printf("unroll: no %d (%u blocks) %s\n", why, loopBlocks.n, funcsym_p.Sident.ptr); }
     return false;
 }
 
@@ -158,11 +161,46 @@ private bool unroll(uint h)
         for (uint p = l; p != none; p = loopParent[p])
             if (p == h) return no(2);           // a loop inside
     }
-    if (loopBlocks.n < 2 || loopBlocks.n > 8)
+    if (loopBlocks.n < 2 || loopBlocks.n > unrollMaxBlocks)
         return no(3);
     inLoop.setLen(B.n);
     foreach (b; 0 .. B.n) inLoop[b] = 0;
     foreach (k; 0 .. loopBlocks.n) inLoop[loopBlocks[k]] = 1;
+    {   /* blocks where the body leaves the loop, reached only from the body (not from the header's exit),
+         * that do not merge values (a return, the code before it): copied with the body, each copy with
+         * the values of its time round. In reverse postorder a block comes after its predecessors.
+         */
+        const nl = loopBlocks.n;
+        foreach (ri; hb.rpo + 1 .. rpoList.n)
+        {
+            const t = rpoList[ri];
+            auto tb = &B[t];
+            if (inLoop[t] || tb.npred == 0 || tb.hoistHead != none || tb.ghost != none ||
+                (tb.term != Term.jmp && tb.term != Term.br && tb.term != Term.exit))
+                continue;
+            bool ok = true;
+            for (uint e = tb.predHead; e != none && ok; e = edges[e].next)
+            {
+                const f = edges[e].from;
+                if (B[f].reach && (!inLoop[f] || f == h)) ok = false;
+            }
+            for (uint p = tb.phiHead; p != none && ok; p = phiNext[p]) if (ins[p].op == Op.phi) ok = false;
+            if (!ok) continue;
+            foreach (s; 0 .. nsuccs(*tb)) if (succ(*tb, s) == h) ok = false;
+            if (!ok || loopBlocks.n >= unrollMaxBlocks) continue;
+            inLoop[t] = 1; loopBlocks.push(t);
+        }
+        // (a tail must not lead back into the body)
+        foreach (k; nl .. loopBlocks.n)
+        {
+            auto tb = &B[loopBlocks[k]];
+            foreach (s; 0 .. nsuccs(*tb))
+            {
+                const t = succ(*tb, s);
+                if (inLoop[t] && B[t].rpo < B[loopBlocks[k]].rpo) return no(24);
+            }
+        }
+    }
     const bodyOn0 = inLoop[hb.s0] != 0;
     const body_ = bodyOn0 ? hb.s0 : hb.s1, exit_ = bodyOn0 ? hb.s1 : hb.s0;
     if (!inLoop[body_] || inLoop[exit_] || body_ == h)
@@ -211,14 +249,19 @@ private bool unroll(uint h)
             if (!copyable(v)) return no(13);
             if (!isVirtual(ins[v].op)) count++;
         }
-        // where the body leaves the loop there is nothing to merge
+        if (blk.term == Term.br || blk.term == Term.sw) count++;
+        // where the body leaves the loop, each copy brings its own values to what is merged there
         if (b != h)
             foreach (s; 0 .. nsuccs(*blk))
             {
                 const t = succ(*blk, s);
                 if (inLoop[t]) continue;
+                bool hasPhis = false;
                 for (uint p = B[t].phiHead; p != none; p = phiNext[p])
-                    if (ins[p].op == Op.phi) return no(14);
+                    if (ins[p].op == Op.phi) hasPhis = true;
+                if (!hasPhis) continue;
+                foreach (s2; 0 .. s)
+                    if (succ(*blk, s2) == t) return no(14);     // (two edges to it)
             }
     }
     if (count * trips > unrollMaxIns || cast(ulong)(B.n + (trips + 1) * loopBlocks.n) * nvar > (1 << 24))
@@ -244,8 +287,10 @@ private bool unroll(uint h)
             {
                 const v = resolve(phiops[ins[p].a + n]);
                 if (v == none || isVirtual(ins[v].op) || !inLoop[blockOf[v]]) continue;
-                // over the exit edge of the header any of its values arrives
-                if (!(b == exit_ && edges[e].from == h && blockOf[v] == h)) return no(16);
+                const from = edges[e].from;
+                // over the exit edge of the header any of its values arrives; over an edge from the body
+                // each copy brings its own
+                if (from == h ? !(b == exit_ && blockOf[v] == h) : !inLoop[from]) return no(16);
             }
         }
         foreach (v; blk.first .. blk.last)
@@ -254,7 +299,7 @@ private bool unroll(uint h)
             if (blockOf[v] != b) continue;
             switch (i.op)
             {
-                case Op.nop: case Op.konst: case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.phi:
+                case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.phi:
                 case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap:
                     break;
                 case Op.call:
@@ -263,7 +308,7 @@ private bool unroll(uint h)
                     if (!calls[i.c].sym && !usedOutsideOk(calls[i.c].target, b)) return no(18);
                     break;
                 default:
-                    if (!usedOutsideOk(i.a, b)) return no(19);
+                    if (!usedOutsideOk(i.a, b)) { if (unrollLog) printf("  B%u %%%u op %d uses %%%u of B%u\n", b, v, i.op, resolve(i.a), blockOf[resolve(i.a)]); return no(19); }
                     if (hasB(i.op) && !usedOutsideOk(i.b, b)) return no(20);
                     if (i.op == Op.sel && !usedOutsideOk(i.c, b)) return no(21);
                     break;
@@ -392,7 +437,23 @@ private bool unroll(uint h)
             foreach (s; 0 .. nsuccs(*n2))
             {
                 const t = succ(*n2, s);
-                if (t != h && !inLoop[t] && !isCopyBlock(t, nb)) addEdge(b, t);
+                if (t != h && !inLoop[t] && !isCopyBlock(t, nb))
+                {
+                    // the phis there get an operand for the new edge, first as it is listed first
+                    uint n = 0, e = B[t].predHead;
+                    for (; e != none && edges[e].from != ob; e = edges[e].next) n++;
+                    if (e != none)
+                        for (uint p = B[t].phiHead; p != none; p = phiNext[p])
+                        {
+                            if (ins[p].op != Op.phi) continue;
+                            const first = phiops.n, cnt = ins[p].b, old = ins[p].a;
+                            phiops.push(m(phiops[old + n]));
+                            foreach (q; 0 .. cnt) phiops.push(phiops[old + q]);
+                            ins[p].a = first; ins[p].b = cnt + 1;
+                        }
+                    addEdge(b, t);
+                    n2 = &B[b];
+                }
             }
         }
         // the predecessors of the copies, listed in the order of the originals

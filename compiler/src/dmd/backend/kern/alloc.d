@@ -562,7 +562,8 @@ void regalloc()
                 foreach (k; 0 .. nact)
                 {
                     const r = regOf[act[k]];
-                    if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1))) continue;
+                    // (a phi whose register a value on its way into it has taken over keeps the register)
+                    if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
                     if (best == none || iend[act[k]] > iend[act[best]]) best = k;
                 }
                 if (best != none && iend[act[best]] > iend[v])
