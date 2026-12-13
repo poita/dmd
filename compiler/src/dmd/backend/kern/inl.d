@@ -33,7 +33,8 @@ nothrow:
 
 enum uint inlineMaxIns = 48;        // instructions of a body that is kept
 enum uint inlineMaxBlocks = 12;
-enum uint inlineMaxObjs = 4;
+enum uint inlineMaxObjs = 8;
+enum uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls
 enum uint inlineBudget = 1500;      // instructions added to one function
 
 /// A block of a kept body
@@ -45,6 +46,7 @@ struct SBlk
     uint cond, retHi;       // indices in SavedBody.ins, or none
     uint s0, s1;            // blocks; sw: first index in SavedBody.swsucc, count
     uint memEpoch;
+    ubyte retHfaN, retHfaEsz;   // retv: cond is the address of that many floating point values of that size, returned in registers
 }
 
 struct SObj { uint size, alignment; }
@@ -158,7 +160,7 @@ private const(char)* saveBody2(Symbol* sfunc)
             foreach (v; blk.first .. blk.last)
             {
                 const op = ins[v].op;
-                if (op > Op.globaddr && op != Op.tlsaddr && (ins[v].fl & Flive) && ++nreal > inlineMaxIns) return "cost";
+                if (op > Op.globaddr && op != Op.tlsaddr && (ins[v].fl & Flive) && ++nreal > inlineMaxStraight) return "cost";
             }
         }
     }
@@ -189,7 +191,7 @@ private const(char)* saveBody2(Symbol* sfunc)
                 break;
             case Op.phi: break;
             case Op.call:
-                if (calls[i.c].hfaN || calls[i.c].variadic) { bad = true; return; }
+                if (calls[i.c].variadic) { bad = true; return; }
                 if (calls[i.c].sym)
                 {
                     const sc = (cast(Symbol*)calls[i.c].sym).Sclass;
@@ -245,13 +247,13 @@ private const(char)* saveBody2(Symbol* sfunc)
         {
             case Term.jmp: case Term.br: case Term.exit: break;
             case Term.ret: case Term.retv:
-                if (blk.retHfaN) bad = true;
                 nret++;
                 break;
             case Term.sw: nsw += blk.s1; break;
             default: bad = true; break;
         }
-        if (bad) return "instruction"; if (cost > inlineMaxIns) return "cost";
+        if (bad) return "instruction";
+        if (cost > (heads.n == 1 && !hasCalls ? inlineMaxStraight : inlineMaxIns)) return "cost";
     }
     if (bad) return "instruction"; if (!nret) return "no return";
     // every operand must have a number: a value that is not live would have none
@@ -309,6 +311,7 @@ private const(char)* saveBody2(Symbol* sfunc)
             case Term.retv:
                 s.cond = operand(blk.cond);
                 if (blk.retHi != none) s.retHi = operand(blk.retHi);
+                s.retHfaN = blk.retHfaN; s.retHfaEsz = blk.retHfaEsz;
                 break;
             case Term.sw:
                 s.cond = operand(blk.cond);
@@ -350,6 +353,12 @@ private const(char)* saveBody2(Symbol* sfunc)
                 i.a = first;
                 sb.calls[pc] = calls[i.c];
                 sb.calls[pc].epoch += eoff[k];
+                if (sb.calls[pc].hfaN)
+                {   // the temporary its result is stored to
+                    const o = sb.calls[pc].hfaObj;
+                    if (o >= frameObjs.n || omap[o] == none) bad = true;
+                    else sb.calls[pc].hfaObj = omap[o];
+                }
                 if (!sb.calls[pc].sym) sb.calls[pc].target = operand(sb.calls[pc].target);
                 i.c = pc++;
                 break;
@@ -404,7 +413,7 @@ void inlineCalls()
         {
             if (ins[v].op != Op.call || blockOf[v] != bi) continue;
             auto ci = &calls[ins[v].c];
-            if (!ci.sym || ci.hfaN || ci.variadic) continue;
+            if (!ci.sym || ci.variadic) continue;
             auto sf = cast(Symbol*)ci.sym;
             if (!tyfunc(sf.ty()) || !sf.Sfunc) continue;
             if ((sf.Sfunc.Fflags & (Finlinenest | Finlinecallee)) != Finlinecallee)   // as the tree inliner: only those marked for this function
@@ -432,6 +441,28 @@ void inlineCalls()
     }
     if (budget != inlineBudget)
     {
+        /* The stores that came with the bodies get the memory epoch of their block after
+         * them, as far as it is known: a number that is too low only keeps a later load
+         * from taking the value
+         */
+        foreach (b; 0 .. B.n)
+        {
+            uint e = 0;
+            foreach (k; B[b].first .. B[b].last)
+            {
+                if (blockOf[k] != b) continue;
+                if (ins[k].op == Op.load) e = ins[k].b;
+                else if (ins[k].op == Op.store)
+                {
+                    if (k < storeEpoch.n && storeEpoch[k] != none) e = storeEpoch[k];
+                    else
+                    {
+                        if (storeEpoch.n <= k) { const n0 = storeEpoch.n; storeEpoch.setLen(k + 1); foreach (q; n0 .. k) storeEpoch[q] = none; }
+                        storeEpoch[k] = ++e;
+                    }
+                }
+            }
+        }
         hasCalls = false;
         foreach (k; 0 .. ins.n)
             if (ins[k].op == Op.call || ins[k].op == Op.tlsaddr) { hasCalls = true; break; }
@@ -469,6 +500,11 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         auto s = &sb.blks[k];
         if (s.term != Term.ret && s.term != Term.retv) continue;
         nret++;
+        if (s.retHfaN || calls[cidx].hfaN)
+        {   // floating point values in registers, which the call stores to its temporary
+            if (s.term != Term.retv || s.retHfaN != calls[cidx].hfaN || s.retHfaEsz != calls[cidx].hfaEsz || hi != none) return none;
+            continue;
+        }
         if (callTy != Ty.none)
         {
             if (s.term != Term.retv || calls[cidx].reg1 != sb.retReg1) return none;
@@ -587,6 +623,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
                     }
                     CallInfo c = sb.calls[si.c];
                     if (!c.sym) c.target = vmap[c.target];
+                    if (c.hfaN) c.hfaObj = omap[c.hfaObj];
                     c.inTry = false;
                     const ci = calls.push(c);
                     i = &ins[vmap[j]];
@@ -635,7 +672,29 @@ private uint expand(uint v, uint bi, SavedBody* sb)
     }
     B[bi].term = Term.jmp; B[bi].s0 = bmap[0];
     addEdge(bi, bmap[0]);
-    foreach (n; 0 .. tmp.n) addEdge(bmap[tmp[n]], t);
+    if (calls[cidx].hfaN)
+    {   // each return stores the values where the call would have
+        const hn = calls[cidx].hfaN, he = calls[cidx].hfaEsz, hobj = calls[cidx].hfaObj;
+        const ubyte hty = he == 4 ? Ty.f32 : Ty.f64;
+        foreach (n; 0 .. tmp.n)
+        {
+            const rb = newBlock();
+            B[rb].sealed = true;
+            B[bmap[tmp[n]]].s0 = rb;
+            addEdge(bmap[tmp[n]], rb);
+            startBlock(rb);
+            const src = splitAddr(vmap[sb.blks[tmp[n]].cond]);
+            const dst = pure_(Op.frameaddr, Ty.i64, 0, 0, hobj);
+            uint[4] vals;
+            foreach (q; 0 .. hn) vals[q] = load(hty, Addr(src.base, src.off + cast(int)(q * he)));
+            foreach (q; 0 .. hn) store(hty, Addr(dst, cast(int)(q * he)), vals[q]);
+            endBlock();
+            B[rb].term = Term.jmp; B[rb].s0 = t;
+            addEdge(rb, t);
+        }
+    }
+    else
+        foreach (n; 0 .. tmp.n) addEdge(bmap[tmp[n]], t);
 
     // the value of the call
     uint result(bool second)
