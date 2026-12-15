@@ -33,10 +33,19 @@ nothrow:
 
 enum uint inlineMaxIns = 64;        // instructions of a body that is kept
 enum uint inlineMaxBlocks = 12;
-enum uint inlineMaxLeafBlocks = 24; // blocks of a kept body that makes no calls but to report a failure
+__gshared uint inlineMaxLeafBlocks = 24; // blocks of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAFBLOCKS)
 enum uint inlineMaxObjs = 8;
-enum uint inlineMaxLeaf = 80;       // instructions of a kept body that makes no calls but to report a failure
-enum uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls
+__gshared uint inlineMaxLeaf = 80;       // instructions of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAF)
+__gshared uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls (DMD_KERN_INLSTRAIGHT)
+private __gshared bool inlLimitsRead;
+private void readInlLimits()
+{
+    import core.stdc.stdlib : getenv, atoi;
+    inlLimitsRead = true;
+    if (auto e = getenv("DMD_KERN_INLLEAF")) inlineMaxLeaf = atoi(e);
+    if (auto e = getenv("DMD_KERN_INLSTRAIGHT")) inlineMaxStraight = atoi(e);
+    if (auto e = getenv("DMD_KERN_INLLEAFBLOCKS")) inlineMaxLeafBlocks = atoi(e);
+}
 enum uint inlineBudget = 1500;      // instructions added to one function
 
 /// A block of a kept body
@@ -108,6 +117,7 @@ private bool aIsValue(Op op)
  */
 void saveBody(Symbol* sfunc)
 {
+    if (!inlLimitsRead) readInlLimits();
     const(char)* why = saveBody2(sfunc);
     if (why && inlLog) printf("INL body of %s not kept: %s\n", sfunc.Sident.ptr, why);
 }
@@ -167,7 +177,7 @@ private const(char)* saveBody2(Symbol* sfunc)
             foreach (v; blk.first .. blk.last)
             {
                 const op = ins[v].op;
-                if (op > Op.globaddr && op != Op.tlsaddr && (ins[v].fl & Flive) && ++nreal > inlineMaxStraight) return "cost";
+                if (op > Op.globaddr && op != Op.tlsaddr && (ins[v].fl & Flive) && ++nreal > (inlineMaxStraight > inlineMaxLeaf ? inlineMaxStraight : inlineMaxLeaf)) return "cost";
             }
         }
     }

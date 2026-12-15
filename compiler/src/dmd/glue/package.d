@@ -1104,30 +1104,56 @@ private __gshared bool[void*] inlineShapes;
 /// once that function is compiled, so it is not compiled ahead to be inlined.
 private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
 {
+    /* DMD_INLWHY=name: print why a function whose name contains `name` is not offered for
+     * inlining into the function being compiled
+     */
+    __gshared const(char)* whyName;
+    __gshared bool whyRead;
+    if (!whyRead) { whyRead = true; whyName = getenv("DMD_INLWHY"); }
+    if (whyName)
+    {
+        import core.stdc.string : strstr;
+        if (strstr(g.toPrettyChars(), whyName))
+        {
+            const r = backendInlinable2(g, f);
+            printf("INLWHY %s into %s: %s\n", g.toPrettyChars(), f.toPrettyChars(), r);
+            return r is null;
+        }
+    }
+    return backendInlinable2(g, f) is null;
+}
+
+private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
+{
     import dmd.templatesem : needsCodegen;
 
-    if (g is f || !g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
-        g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
-        (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) ||
-        !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
-        g.isUnitTestDeclaration())
-        return false;
+    if (g is f) return "self";
+    if (!g.fbody) return "no body";
+    if (g.hasSemantic3Errors || g.skipCodegen || g.isNaked) return "errors, skipped or naked";
+    if (g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone) return "semantic not done";
+    if (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) return "reaches an outer frame";
+    if (!ownNestedCallees(g)) return "nested callees of another function";
+    if (inNonRootFunction(g)) return "in a non-root function";
+    if (registersWithModule(g)) return "registers with the module";
+    if (g.isUnitTestDeclaration()) return "unittest";
     if (auto ti = g.isInstantiated())
     {
         if (isError(ti) || !ti.needsCodegen())
-            return false;
+            return "instance not generated";
     }
     else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
-        return false;   // only on Mach-O is every function a weak definition
+        return "other module";   // only on Mach-O is every function a weak definition
     if (!(toSymbol(g).Sfunc.Fflags & Finline))
-        return false;
+        return "not Finline";
     if (!inlineShape(g))
-        return false;
+        return "shape (too many statements, try/scope, or declares data/functions)";
     /* With the backend kernel, which keeps the code of more than single blocks: a function
      * that reaches no cycle of calls among the functions that can be inlined is compiled
      * ahead whatever its rank, as that ends and gives the same code wherever it starts
      */
-    return ranksBefore(g, f) || (kernelInlines() && inlineAcyclic(g) <= 6);
+    if (ranksBefore(g, f) || (kernelInlines() && inlineAcyclic(g) <= 6))
+        return null;
+    return "rank (compiled after the caller, or a cycle / long chain)";
 }
 
 /* Whether the function literals and nested functions the front end inlined into `g` are all
