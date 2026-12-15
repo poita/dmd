@@ -1673,19 +1673,25 @@ bool ifConvert()
     bool any = false;
     // an arm: a chain of blocks reached only from x that jump on and hold at most `max` cheap instructions.
     // Gives the last block of the chain, or none.
+    // (a join an earlier if-conversion made keeps its list of phis, now selects)
+    bool hasPhi(uint b)
+    {
+        for (uint p = B[b].phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) return true;
+        return false;
+    }
     uint arm(uint a, uint x, uint max)
     {
         uint n = 0;
         for (uint steps = 0; ; steps++)
         {
             auto b = &B[a];
-            if (b.term != Term.jmp || b.npred != 1 || b.phiHead != none || (b.hoistHead != none && !haveSelF) || a == x || steps > 3) return none;
+            if (b.term != Term.jmp || b.npred != 1 || hasPhi(a) || (b.hoistHead != none && !haveSelF) || a == x || steps > 3) return none;
             // (what an earlier if-conversion put at the end of the block: selects and what they need)
             for (uint h = b.hoistHead; h != none; h = hoistNext[h])
             {
                 const op = ins[h].op;
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
-                const hok = op == Op.sel || op == Op.fcmp || op == Op.cmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub ||
+                const hok = op == Op.sel || op == Op.fcmp || op == Op.cmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul ||
                     (op >= Op.add && op <= Op.zext && op != Op.mul && op != Op.umulh && op != Op.smulh && op != Op.bsf && op != Op.bsr);
                 if (!hok || ++n > max) return none;
             }
@@ -1696,12 +1702,12 @@ bool ifConvert()
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
                 if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
                 // (and with selects of floating point values, the cheap float operations: an absolute value, a difference)
-                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fcmp || op == Op.sel);
+                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul || op == Op.fcmp || op == Op.sel);
                 if (!fok && (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr)) return none;
                 if (++n > max) return none;
             }
             const nx = b.s0;
-            if (B[nx].npred != 1 || B[nx].term != Term.jmp || B[nx].phiHead != none) return a;
+            if (B[nx].npred != 1 || B[nx].term != Term.jmp || hasPhi(nx)) return a;
             a = nx;
         }
     }
@@ -2227,6 +2233,13 @@ void sinkBranchConds()
     }
 }
 
+/// Does block b return a floating point aggregate in registers from values (forwardHfaReturns), not memory?
+bool hfaForwarded(uint b)
+{
+    pragma(inline, true);
+    return B[b].term == Term.retv && B[b].retHfaN && hfaRetVal.n > b * 4 && hfaRetVal[b * 4] != none;
+}
+
 void dce()
 {
     const n = ins.n;
@@ -2241,10 +2254,10 @@ void dce()
             const op = ins[v].op;
             if (op == Op.store || op == Op.call || op == Op.memcpy || op == Op.trap) { ins[v].fl |= Flive; work.push(v); }
         }
-        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) mark(blk.cond);
+        const fwd = hfaForwarded(rpoList[ri]);
+        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) mark(blk.cond);
         if (blk.term == Term.retv && blk.retHi != none) mark(blk.retHi);
-        if (blk.term == Term.retv && blk.retHfaN && hfaRetVal.n > rpoList[ri] * 4 && hfaRetVal[rpoList[ri] * 4] != none)
-            foreach (k; 0 .. blk.retHfaN) mark(hfaRetVal[rpoList[ri] * 4 + k]);
+        if (fwd) foreach (k; 0 .. blk.retHfaN) mark(hfaRetVal[rpoList[ri] * 4 + k]);
     }
     while (work.n)
     {

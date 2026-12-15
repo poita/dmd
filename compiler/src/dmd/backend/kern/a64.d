@@ -1258,7 +1258,7 @@ void emit()
             case Term.ret: noteEndLine(code.n); leave(); break;
             case Term.retv:
             {
-                if (blk.retHfaN && hfaRetVal.n > bi * 4 && hfaRetVal[bi * 4] != none)
+                if (hfaForwarded(bi))
                 {   // the stored values go straight to the floating point registers
                     const m0 = moves.n;
                     foreach (k; 0 .. blk.retHfaN) moves.push(Move(V0 + k, hfaRetVal[bi * 4 + k]));
@@ -1466,10 +1466,10 @@ void keepConstants()
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) operands(p, bi);
         foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) operands(v, bi);
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
-        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) use(blk.cond, bi);
+        const fwd = hfaForwarded(bi);
+        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) use(blk.cond, bi);
         if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
-        if (blk.term == Term.retv && blk.retHfaN && hfaRetVal.n > bi * 4 && hfaRetVal[bi * 4] != none)
-            foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
+        if (fwd) foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
     }
     hoistNext.setLen(ins.n);
     foreach (v; 0 .. ins.n)

@@ -460,10 +460,10 @@ void liveness()
         callsBefore[pe] = ncalls;
         callsW[pe] = nw;
         coldCallAt = none;
-        if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw) useAt(blk.cond, pe, bi);
+        const fwd = hfaForwarded(bi);
+        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) useAt(blk.cond, pe, bi);
         if (blk.term == Term.retv && blk.retHi != none) useAt(blk.retHi, pe, bi);
-        if (blk.term == Term.retv && blk.retHfaN && hfaRetVal.n > bi * 4 && hfaRetVal[bi * 4] != none)
-            foreach (k; 0 .. blk.retHfaN) useAt(hfaRetVal[bi * 4 + k], pe, bi);
+        if (fwd) foreach (k; 0 .. blk.retHfaN) useAt(hfaRetVal[bi * 4 + k], pe, bi);
     }
     callsBefore[order.n] = ncalls;
     callsW[order.n] = nw;
@@ -565,7 +565,7 @@ void regalloc()
         if (retReg1 != noReg && !isVirtual(ins[blk.cond].op) && uses[blk.cond] == 1) hint[blk.cond] = retReg1;
         if (blk.retHi != none && retReg2 != noReg && !isVirtual(ins[blk.retHi].op) && uses[blk.retHi] == 1) hint[blk.retHi] = retReg2;
         const rb = rpoList[ri];
-        if (blk.retHfaN && hfaRetVal.n > rb * 4 && hfaRetVal[rb * 4] != none)
+        if (hfaForwarded(rb))
             foreach (k; 0 .. blk.retHfaN)
             {
                 const hv = hfaRetVal[rb * 4 + k];
