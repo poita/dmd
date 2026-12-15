@@ -35,8 +35,8 @@ enum uint inlineMaxIns = 64;        // instructions of a body that is kept
 enum uint inlineMaxBlocks = 12;
 __gshared uint inlineMaxLeafBlocks = 24; // blocks of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAFBLOCKS)
 enum uint inlineMaxObjs = 8;
-__gshared uint inlineMaxLeaf = 80;       // instructions of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAF)
-__gshared uint inlineMaxStraight = 120;  // instructions of a kept body that is one block without calls (DMD_KERN_INLSTRAIGHT)
+__gshared uint inlineMaxLeaf = 256;      // instructions of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAF)
+__gshared uint inlineMaxStraight = 256; // instructions of a kept body that is one block without calls (DMD_KERN_INLSTRAIGHT)
 private __gshared bool inlLimitsRead;
 private void readInlLimits()
 {
