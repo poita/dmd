@@ -1337,6 +1337,8 @@ private extern(C++) final class Semantic3Visitor : Visitor
 
             sc2.ctorflow.callSuper = CSX.none;
             sc2.pop();
+            // the return statements' scopes were last used above
+            Scope.releaseReturnScopes(funcdecl);
         }
 
         if (funcdecl.checkClosure())
@@ -1863,7 +1865,30 @@ void semanticRTInfo(AggregateDeclaration ad)
     if (!ad.rtInfoScope || !ad.type || ad.type.ty == Terror)
         return;
 
-    // Evaluate: RTinfo!type
+    // A struct without pointers gets `rtinfoNoPointers` from druntime's RTInfo:
+    // skip the template instance and its CTFE.
+    if (auto e = rtInfoNoPointers(ad))
+    {
+        runDeferredSemantic();   // as the template instance would
+        ad.getRTInfo = e;
+        if (!checkRTInfoShortcut)
+            return;
+        ad.getRTInfo = null;
+        auto e2 = rtInfoInstance(ad);
+        if (e2.op != e.op || !e2.type.equals(e.type) || strcmp(e2.toChars(), e.toChars()) != 0)
+            fprintf(stderr, "RTINFO mismatch %s: %s %s vs %s %s\n", ad.toPrettyChars(),
+                e2.toChars(), e2.type.toChars(), e.toChars(), e.type.toChars());
+        ad.getRTInfo = e2;
+        return;
+    }
+    ad.getRTInfo = rtInfoInstance(ad);
+}
+
+private __gshared bool checkRTInfoShortcut;
+
+/* Evaluate RTInfo!(ad.type) */
+private Expression rtInfoInstance(AggregateDeclaration ad)
+{
     auto tiargs = new Objects(ad.type);
     auto ti = new TemplateInstance(ad.loc, Type.rtinfo, tiargs);
 
@@ -1886,8 +1911,100 @@ void semanticRTInfo(AggregateDeclaration ad)
 
     sc3.endCTFE();
 
-    e = e.ctfeInterpret();
-    ad.getRTInfo = e;
+    return e.ctfeInterpret();
+}
+
+/* The value RTInfo!(ad.type) has when ad is a struct without pointers and RTInfo
+ * is druntime's:
+ *
+ *   template RTInfo(T)
+ *   {
+ *       enum pointerBitmap = __traits(getPointerBitmap, T);
+ *       static if (pointerBitmap[1 .. $] == size_t[pointerBitmap.length - 1].init)
+ *           enum RTInfo = rtinfoNoPointers;
+ *       else
+ *           enum RTInfo = RTInfoImpl!(pointerBitmap).ptr;
+ *   }
+ *
+ * Returns: a copy of the value of object.rtinfoNoPointers, or null to instantiate
+ * RTInfo.
+ */
+private Expression rtInfoNoPointers(AggregateDeclaration ad)
+{
+    __gshared int known = -1;       // RTInfo checked to be the template above
+    __gshared Expression value;     // object.rtinfoNoPointers
+    if (known < 0)
+    {
+        import core.stdc.stdlib : getenv;
+        checkRTInfoShortcut = getenv("DMD_RTINFOCHECK") !is null;
+        known = 0;
+        if (getenv("DMD_NORTINFOSHORTCUT"))
+            return null;
+        value = druntimeNoPointers(Type.rtinfo);
+        known = value !is null;
+        if (checkRTInfoShortcut)
+            fprintf(stderr, "RTINFO shortcut %d\n", known);
+    }
+    if (!known)
+        return null;
+    auto sd = ad.isStructDeclaration();
+    if (!sd || sd.isUnionDeclaration() || sd.type.ty != Tstruct)
+        return null;
+    import dmd.traits : getTypePointerBitmap;
+    Array!(ulong) data;
+    if (getTypePointerBitmap(ad.loc, sd.type, data, global.errorSink) == ulong.max)
+        return null;
+    foreach (w; data[])
+        if (w)
+            return null;
+    return value.copy();
+}
+
+/* Returns: the value of object.rtinfoNoPointers if `td` is druntime's RTInfo
+ * template, else null
+ */
+private Expression druntimeNoPointers(TemplateDeclaration td)
+{
+    if (!td || !td.parameters || td.parameters.length != 1 || !(*td.parameters)[0].isTemplateTypeParameter() ||
+        !td.members || td.members.length != 2)
+        return null;
+    auto v0 = (*td.members)[0].isVarDeclaration();
+    auto si = (*td.members)[1].isStaticIfDeclaration();
+    if (!v0 || !si || v0.ident.toString() != "pointerBitmap" || !(v0.storage_class & STC.manifest) || !v0._init)
+        return null;
+    auto ei = v0._init.isExpInitializer();
+    if (!ei || !ei.exp.isTraitsExp() || ei.exp.isTraitsExp().ident != Id.getPointerBitmap)
+        return null;
+    if (!si.condition || !si.decl || si.decl.length != 1 || !si.elsedecl || si.elsedecl.length != 1)
+        return null;
+    import dmd.cond : StaticIfCondition;
+    auto sic = si.condition.isStaticIfCondition();
+    if (!sic || !sic.exp || strcmp(sic.exp.toChars(), "pointerBitmap[1..__dollar] == size_t[pointerBitmap.length - 1].init") != 0)
+        return null;
+    auto v1 = (*si.decl)[0].isVarDeclaration();
+    if (!v1 || v1.ident != Id.RTInfo || !(v1.storage_class & STC.manifest) || !v1._init)
+        return null;
+    auto ei1 = v1._init.isExpInitializer();
+    if (!ei1 || !ei1.exp.isIdentifierExp() || ei1.exp.isIdentifierExp().ident.toString() != "rtinfoNoPointers")
+        return null;
+
+    // object.rtinfoNoPointers: enum immutable(void)* rtinfoNoPointers = null;
+    auto m = td.getModule();
+    if (!m || m.ident != Id.object || !m.members)
+        return null;
+    Dsymbol s = m.search(Loc.initial, Identifier.idPool("rtinfoNoPointers"));
+    auto vn = s ? s.isVarDeclaration() : null;
+    if (!vn || !(vn.storage_class & STC.manifest) || !vn._init || !vn.type)
+        return null;
+    auto ein = vn._init.isExpInitializer();
+    if (!ein || !ein.exp.isNullExp())
+        return null;
+    if (vn.semanticRun < PASS.semanticdone)
+        return null;
+    auto e = vn.getConstInitializer(false);
+    if (!e || !e.isNullExp() || !e.type)
+        return null;
+    return e;
 }
 
 /**

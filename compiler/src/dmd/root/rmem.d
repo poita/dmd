@@ -360,6 +360,42 @@ private extern(C) pragma(crt_constructor) void register_bump_gc()
     registerGCFactory("bump", &BumpPointerGC.initialize);
 }
 
+/* Allocation profile by type (DMD_ALLOCPROF=1): bytes and count of each type
+ * allocated by the bump GC, printed at exit for types over 1 MB
+ */
+private __gshared const(void)*[4096] profTi;
+private __gshared ulong[4096] profBytes, profCount;
+private __gshared int profOn = -1;
+private void profNote(const TypeInfo ti, size_t size) nothrow @nogc
+{
+    import core.stdc.stdlib : getenv;
+    if (profOn < 0)
+        profOn = getenv("DMD_ALLOCPROF") !is null;
+    if (!profOn)
+        return;
+    size_t h = (cast(size_t) cast(void*) ti >> 4) & 4095;
+    while (profTi[h] !is null && profTi[h] !is cast(void*) ti)
+        h = (h + 1) & 4095;
+    profTi[h] = cast(void*) ti;
+    profBytes[h] += size;
+    profCount[h]++;
+}
+private void profDump() nothrow
+{
+    if (profOn <= 0)
+        return;
+    foreach (i; 0 .. 4096)
+        if (profTi[i] && profBytes[i] > (1 << 20))
+        {
+            auto ti = cast(TypeInfo) profTi[i];
+            const(char)[] n = "?";
+            if (auto tc = cast(TypeInfo_Class) ti) n = tc.name;
+            else if (auto ts = cast(TypeInfo_Struct) ti) n = ts.mangledName;
+            else n = typeid(ti).name;
+            printf("ALLOC %10llu %8llu %.*s\n", profBytes[i], profCount[i], cast(int) n.length, n.ptr);
+        }
+}
+
 class BumpPointerGC : GCInterface
 {
     GCInterface gc;
@@ -396,6 +432,7 @@ class BumpPointerGC : GCInterface
         destroy(gc);
 
         import core.gc.config;
+        profDump();
         if (config.profile)
             printf("\tAllocated by BumpGC:  %llu MB + %zd MB of %zd\n", allocated >> 20, allocatedNoFree >> 20, heapTotal >> 20);
     }
@@ -456,6 +493,7 @@ class BumpPointerGC : GCInterface
         version (none)
             assert(ti, "unexpected malloc, this usually happens for closure allocations");
         allocated += size;
+        profNote(ti, size);
         return _allocmemoryNoFree(size, determineAlignment(bits));
     }
 
@@ -464,6 +502,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.qalloc(size, bits, ti);
         allocated += size;
+        profNote(ti, size);
         GC.BlkInfo bi;
         bi.base = _allocmemoryNoFree(size, determineAlignment(bits));
         bi.size = size;
@@ -475,6 +514,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.calloc(size, bits, ti);
         allocated += size;
+        profNote(ti, size);
         void* p = _allocmemoryNoFree(size, determineAlignment(bits));
         memset(p, 0, size);
         return p;

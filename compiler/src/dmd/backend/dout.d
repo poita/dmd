@@ -1130,14 +1130,17 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                 s.Sflags &= ~(SFLdistinct | GTregcand);
     }
 
-    /* The kernel needs neither the predecessors nor the unreachable blocks gone; they are
-     * made only for the code generator, if the kernel leaves the function to it
+    /* Unreachable blocks go before the kernel too: it does not take some kinds of
+     * block, and a function it leaves to the code generator must have had them
+     * removed before the trees were canonicalized for the kernel. A function the
+     * kernel built directly from the typed tree has no blocks here.
      */
     import dmd.backend.kern.lower : kernEnabled, kernBuild, kernLean;
     const tooBig = go.mfoptim && exceedsElemCount(bo.startblock, maxOptimizedElems);
     const lean = kernLean() && eecontext.EEcompile != 1 && !eecontext.EEelem &&
         kernEnabled(go.mfoptim != 0 && !tooBig);
-    if (!lean)
+    import dmd.backend.kern.lower : kernPrebuilt;
+    if (!kernPrebuilt)                      // not lowered directly from the typed tree
     {
         block_pred(bo.startblock);              // compute predecessors to blocks
         block_compbcount(go, bo.startblock);    // eliminate unreachable blocks
@@ -1209,11 +1212,6 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     {
         import dmd.backend.kern.lower : kernPrebuilt;
         assert(!kernPrebuilt);      // the code built by the kernel directly is written
-    }
-    if (lean && !kern)
-    {
-        block_pred(bo.startblock);
-        block_compbcount(go, bo.startblock);
     }
     if (kern)
     {

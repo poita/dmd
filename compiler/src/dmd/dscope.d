@@ -31,6 +31,7 @@ import dmd.globals : FeatureState, Param;
 import dmd.identifier;
 import dmd.location : Loc;
 import dmd.root.rmem;
+import dmd.root.array : Array;
 import dmd.statement;
 
 //version=LOGSEARCH;
@@ -90,6 +91,7 @@ private extern (D) struct NonFlagBitFields
     bool inLoop;                    /// true if inside a loop (where constructor calls aren't allowed)
     bool inDefaultArg;              /// true if inside a default argument (where __FILE__, etc are evaluated at the call site)
     bool explicitVisibility;        /// set if in an explicit visibility attribute
+    bool nofreeForReturn;           /// nofree only because a `return` statement refers to it, see `setNoFreeForReturn`
 }
 /// State of -preview switches
 ///
@@ -212,6 +214,8 @@ extern (C++) struct Scope
     StructDeclaration argStruct;    /// elimiate recursion when looking for rvalue construction
 
     extern (D) __gshared Scope* freelist;
+    private extern (D) __gshared Array!(Scope*) returnScopes;
+    private extern (D) __gshared Array!FuncDeclaration returnScopeOwners;
 
     /// flags that `push` keeps
     private static uint makePushKeepMask()
@@ -278,6 +282,7 @@ extern (C++) struct Scope
         }
         s.slabel = null;
         s.nofree = false;
+        s.nofreeForReturn = false;
         s.ctorflow.fieldinit = ctorflow.fieldinit.arraydup;
 
         // Only keep persistent flags (`*s = this` copied all of them and the previews)
@@ -473,12 +478,74 @@ extern (C++) struct Scope
         {
             //printf("\tsc = %p\n", sc);
             sc.nofree = true;
+            sc.nofreeForReturn = false;
             assert(!this.canFree);
             //assert(sc != sc.enclosing);
             //assert(!sc.enclosing || sc != sc.enclosing.enclosing);
             //if (++i == 10)
             //    assert(0);
         }
+    }
+
+    /*************************
+     * Like `setNoFree`, for a scope that only a `return` statement of `owner`
+     * refers to (`ReturnStatement.scope_`), which is used once, when semantic3
+     * of `owner` checks its returns. The scopes made nofree here go back to the
+     * free list in `releaseReturnScopes(owner)`, unless `setNoFree` keeps
+     * them in the meantime. Without this, every return statement kept its whole
+     * scope chain for the rest of the compilation.
+     */
+    extern (D) void setNoFreeForReturn(FuncDeclaration owner)
+    {
+        static bool inside(FuncDeclaration f, FuncDeclaration owner)
+        {
+            for (Dsymbol p = f; p; p = p.toParent2())
+                if (p is owner)
+                    return true;
+            return false;
+        }
+
+        for (Scope* sc = &this; sc && !sc.nofree; sc = sc.enclosing)
+        {
+            if (!sc.func || !inside(sc.func, owner))
+            {
+                // outside the body of owner: may still be in use after it
+                sc.setNoFree();
+                return;
+            }
+            sc.nofree = true;
+            sc.nofreeForReturn = true;
+            returnScopes.push(sc);
+            returnScopeOwners.push(owner);
+        }
+    }
+
+    /// Put the scopes kept by `setNoFreeForReturn(owner)` back on the free list.
+    extern (D) static void releaseReturnScopes(FuncDeclaration owner)
+    {
+        size_t j = 0;
+        foreach (i; 0 .. returnScopes.length)
+        {
+            Scope* sc = returnScopes[i];
+            FuncDeclaration o = returnScopeOwners[i];
+            if (o !is owner)
+            {
+                returnScopes[j] = sc;
+                returnScopeOwners[j] = o;
+                ++j;
+                continue;
+            }
+            if (!sc.nofreeForReturn)
+                continue;       // kept by setNoFree since
+            if (mem.isGCEnabled)
+                *sc = Scope.init;
+            sc.nofreeForReturn = false;
+            sc.enclosing = freelist;
+            freelist = sc;
+            sc.canFree = true;
+        }
+        returnScopes.setDim(j);
+        returnScopeOwners.setDim(j);
     }
 
     @safe @nogc pure nothrow const:

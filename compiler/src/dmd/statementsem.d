@@ -2628,7 +2628,7 @@ Statement statementSemanticVisit(Statement s, Scope* sc)
 
         void addToFunctionReturns()
         {
-            sc.setNoFree();
+            sc.setNoFreeForReturn(fd);
             rs.scope_ = sc;
             if (!fd.returns)
                 fd.returns = new ReturnStatements();

@@ -33,7 +33,7 @@ import dmd.expressionsem : toInteger;
 import dmd.dsymbolsem : toAlias;
 import dmd.glue : totym;
 import dmd.glue.toir : IRState, intrinsic_op, retStyle;
-import dmd.glue.tocsym : toSymbol;
+import dmd.glue.tocsym : toSymbol, toSrcpos;
 import dmd.glue.toctype : Type_toCtype;
 import dmd.location : Loc;
 import dmd.target : target, Target;
@@ -75,10 +75,13 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
     {
         Direct d;
         d.fd = fd; d.irs = &irs; d.sfunc = sfunc;
+        d.refResult = fd.type.toBasetype().isTypeFunction().isRef;
         if (!d.check(fd.fbody))
             why = d.why;
         else
         {
+            foreach (v; d.statics)
+                writeStaticLocal(v);
             auto f = sfunc.Sfunc;
             const mark = f.Flocsym.length;
             foreach (vd; d.locals)
@@ -115,6 +118,39 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
     if (whyOn())
         fprintf(stderr, "KDIRECT %s: %s\n", fd.toPrettyChars(), why);
     return false;
+}
+
+/* The static locals the direct lowering wrote to the object file: the tree path, if it
+ * then has the function, does not write them again
+ */
+private __gshared bool[void*] staticsWritten;
+
+/* Whether the kernel takes thread locals: their addresses are calls in the trees
+ * (__tls_get_addr with PIC on ELF, the descriptor's thunk on Mach-O), which it has
+ */
+bool tlsOk()
+{
+    return (config.objfmt == OBJ_MACH && target.isAArch64) || (config.objfmt == OBJ_ELF && (config.flags3 & CFG3pic) != 0);
+}
+
+/// A local declared static, extern, __gshared or thread local: data, not on the stack
+bool isStaticLocal(VarDeclaration v)
+{
+    return v.isStatic() || (v.storage_class & (STC.extern_ | STC.tls | STC.gshared)) != 0;
+}
+
+bool staticLocalWritten(VarDeclaration v)
+{
+    return staticsWritten.length && (cast(void*)v in staticsWritten) !is null;
+}
+
+private void writeStaticLocal(VarDeclaration v)
+{
+    if (staticLocalWritten(v))
+        return;
+    staticsWritten[cast(void*)v] = true;
+    import dmd.glue.toobj : toObjFile;
+    toObjFile(v, false);
 }
 
 private:
@@ -174,12 +210,11 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
     if (fd.isCrtCtor || fd.isCrtDtor) return "crt";
     if (irs.shidden) return "hidden result";
     if (irs.nullDerefCheck()) return "null checks";
-    if (config.fulltypes) return "debug info";
+    if (config.fulltypes && !(config.flags4 & CFG4optimized)) return "debug info";
     auto tf = fd.type.toBasetype().isTypeFunction();
     if (!tf) return "type";
-    if (tf.isRef) return "ref result";
     if (fd.vresult) return "result variable";
-    if (!valueTypeOk(tf.next, true)) return "result type";
+    if (!tf.isRef && !valueTypeOk(tf.next, true)) return "result type";
     if (fd.isThis() && !fd.vthis) return "member without this";
     if (fd.isThis() && fd.isThis().isInterfaceDeclaration()) return "interface member";
     if (fd.parameters)
@@ -235,6 +270,21 @@ bool isFloatType(Type t)
     return ty == Tfloat32 || ty == Tfloat64;
 }
 
+/// Start loading p's cache line (the AST is cold by code generation time: many loads at once)
+void prefetch(void* p)
+{
+    version (LDC)
+    {
+        import ldc.intrinsics : llvm_prefetch;
+        if (p) llvm_prefetch(p, 0, 3, 1);
+    }
+    else version (GNU)
+    {
+        import gcc.builtins : __builtin_prefetch;
+        if (p) __builtin_prefetch(p);
+    }
+}
+
 /// The local variable or parameter of the function being lowered that e is, as a VarExp
 VarDeclaration localVar(Expression e, FuncDeclaration fd)
 {
@@ -261,6 +311,8 @@ struct Direct
     const(char)* why;
     Loop[] loops;
     uint[] defs;                    // default blocks of the open switches
+    bool refResult;                 // fd returns a reference: its return statements give lvalues
+    VarDeclaration[] statics;       // the static locals declared in the body
 
     // ------------------------------------------------------------ what it handles
 
@@ -277,6 +329,8 @@ struct Direct
                 return !e || check(e, true);
             }
             case STMT.Compound: case STMT.CompoundDeclaration:
+                foreach (s2; s.isCompoundStatement().statements[])
+                    prefetch(cast(void*)s2);
                 foreach (s2; s.isCompoundStatement().statements[])
                     if (!check(s2)) return false;
                 return true;
@@ -329,6 +383,7 @@ struct Direct
             {
                 auto sr = s.isReturnStatement();
                 if (!sr.exp) return true;
+                if (refResult) return checkLvalue(sr.exp, true);
                 return check(sr.exp, sr.exp.type.toBasetype().ty == Tvoid);
             }
             case STMT.Break:
@@ -352,8 +407,12 @@ struct Direct
         return check(e, false);
     }
 
-    /// Is e an lvalue it handles?
-    bool checkLvalue(Expression e)
+    /** Is e an lvalue it handles?
+     * Params:
+     *  asBase = only its address is used (a field of it is read or written, or its
+     *      address taken): a struct of any layout and size will do when it is in memory
+     */
+    bool checkLvalue(Expression e, bool asBase = false)
     {
         switch (e.op)
         {
@@ -361,6 +420,9 @@ struct Direct
             {
                 auto v = e.isVarExp().var.isVarDeclaration();
                 if (!v) return no("lvalue symbol");
+                if (asBase && v.isDataseg() && (!v.isThreadlocal() || tlsOk()) && !(v.storage_class & STC.manifest) &&
+                    v.type.toBasetype().ty == Tstruct)
+                    return true;    // a global struct: at its address
                 return checkVar(v);
             }
             case EXP.dotVariable:
@@ -370,7 +432,7 @@ struct Direct
                 if (!v || !v.isField()) return no("dot lvalue");
                 if (v.isBitFieldDeclaration()) return no("bit field");
                 auto t1 = dv.e1.type.toBasetype();
-                if (t1.ty == Tstruct) return structOk(t1) && checkLvalue(dv.e1) || no("field of struct");
+                if (t1.ty == Tstruct) return checkLvalue(dv.e1, !structOk(t1)) || no("field of struct");
                 if (t1.ty == Tclass) return check(dv.e1, false);
                 return no("dot of type");
             }
@@ -385,11 +447,18 @@ struct Direct
                 auto t1 = ie.e1.type.toBasetype();
                 if (t1.ty != Tarray && t1.ty != Tpointer) return no("index of type");
                 if (t1.ty == Tarray && irs.arrayBoundsCheck(ie) && !ie.indexIsInBounds) return no("bounds check");
-                if (!valueTypeOk(ie.type, false)) return no("element type");
+                if (!valueTypeOk(ie.type, false) && !(asBase && ie.type.toBasetype().ty == Tstruct))
+                    return no("element type");
                 return check(ie.e1, false) && check(ie.e2, false);
             }
             case EXP.comma:
-                return check(e.isCommaExp().e1, true) && checkLvalue(e.isCommaExp().e2);
+                return check(e.isCommaExp().e1, true) && checkLvalue(e.isCommaExp().e2, asBase);
+            case EXP.call:
+            {   // a call returning a reference
+                auto ce = e.isCallExp();
+                if (!ce.f || !isRefCall(ce)) return no("lvalue call");
+                return checkCall(ce);
+            }
             default:
                 return no("lvalue");
         }
@@ -401,7 +470,7 @@ struct Direct
         if (v.storage_class & STC.lazy_) return no("lazy");
         if (v.isDataseg())
         {
-            if (v.isThreadlocal()) return no("thread local");
+            if (v.isThreadlocal() && !tlsOk()) return no("thread local");
             if (v.storage_class & STC.manifest) return no("manifest");
             return valueTypeOk(v.type, false) || no("global type");
         }
@@ -416,6 +485,8 @@ struct Direct
     bool check(Expression e, bool unused)
     {
         if (!e) return no("null expression");
+        if (auto be = e.isBinExp()) { prefetch(cast(void*)be.e1); prefetch(cast(void*)be.e2); }
+        prefetch(cast(void*)e.type);
         auto tb = e.type ? e.type.toBasetype() : null;
         if (!tb) return no("no type");
         if (!(unused && tb.ty == Tvoid) && !valueTypeOk(tb, unused)) return no("expression type");
@@ -443,7 +514,7 @@ struct Direct
             {
                 auto ae = e.isAddrExp();
                 if (ae.e1.op == EXP.variable && ae.e1.isVarExp().var.isFuncDeclaration()) return no("function address");
-                return checkLvalue(ae.e1);
+                return checkLvalue(ae.e1, true);
             }
             case EXP.slice:
             {
@@ -469,7 +540,15 @@ struct Direct
                     if (de.declaration.isAliasDeclaration()) return true;
                     return no("declaration");
                 }
-                if (v.isDataseg() || (v.storage_class & (STC.manifest | STC.extern_ | STC.tls | STC.gshared | STC.static_)))
+                if (v.storage_class & STC.manifest)
+                    return true;        // a constant: no code
+                if (isStaticLocal(v))
+                {   // written to the object file as Dsymbol_toElem() does, before the body is lowered
+                    if (v.toAlias() !is v) return no("alias local");
+                    statics ~= v;
+                    return true;
+                }
+                if (v.isDataseg())
                     return no("static local");
                 if (v.isReference()) return no("ref local");
                 if (v.needsScopeDtor() || v.edtor) return no("destructor");
@@ -573,6 +652,17 @@ struct Direct
             }
             case EXP.call:
                 return checkCall(e.isCallExp());
+            case EXP.assert_:
+            {   // nothing with -release; with -checkaction=halt: e1 || trap
+                if (irs.params.useAssert != CHECKENABLE.on) return true;
+                if (irs.params.checkAction != CHECKACTION.halt) return no("assert");
+                return checkCond(e.isAssertExp().e1);
+            }
+            case EXP.string_:
+            {
+                if (tb.ty != Tarray && tb.ty != Tpointer) return no("string type");
+                return true;
+            }
             case EXP.structLiteral:
                 return no("struct literal");
             case EXP.halt:
@@ -637,11 +727,10 @@ struct Direct
         if (intrinsic_op(f) != -1) return no("intrinsic");
         if (f.ident == Id.__alloca) return no("alloca");
         if (f.isNested() || (f.vthis && !f.isThis())) return no("call of nested function");
-        if (tf.isRef) return no("call with ref result");
         if (tf.parameterList.varargs != VarArg.none) return no("variadic call");
         if (tf.linkage != LINK.d && tf.linkage != LINK.c) return no("call linkage");
         if (retStyle(tf, f.needThis()) == RET.stack) return no("result in memory");
-        if (!valueTypeOk(tf.next, true)) return no("call result type");
+        if (!tf.isRef && !valueTypeOk(tf.next, true)) return no("call result type");
         if (tybasic(totym(ce.type)) == TYnoreturn) return no("noreturn call");
         if (f.isCtorDeclaration()) return no("constructor call");
         Expression ethis = null;
@@ -657,7 +746,7 @@ struct Direct
             if (isVirtualCall(ce) && (ad.isInterfaceDeclaration() || cast(int)f.vtblIndex < 0)) return no("interface call");
             ethis = dv.e1;
             auto t = ethis.type.toBasetype();
-            if (t.ty == Tstruct) { if (!checkLvalue(ethis)) return false; }
+            if (t.ty == Tstruct) { if (!checkLvalue(ethis, true)) return false; }
             else if (t.ty == Tclass || t.ty == Tpointer) { if (!check(ethis, false)) return false; }
             else return no("this type");
         }
@@ -672,7 +761,7 @@ struct Direct
             if (p.storageClass & STC.lazy_) return no("lazy argument");
             if (p.isReference())
             {
-                if (!checkLvalue(arg)) return false;
+                if (!checkLvalue(arg, true)) return false;
                 continue;
             }
             if (!valueTypeOk(arg.type, false)) return no("argument type");
@@ -745,7 +834,11 @@ struct Direct
                 break;
             }
             case STMT.Return:
-                if (auto e = s.isReturnStatement().exp) scanE(e);
+                if (auto e = s.isReturnStatement().exp)
+                {
+                    if (refResult) scanAddress(e);
+                    else scanE(e);
+                }
                 break;
             default:
                 break;
@@ -833,7 +926,7 @@ struct Direct
             case EXP.declaration:
             {
                 auto v = e.isDeclarationExp().declaration.isVarDeclaration();
-                if (v && v._init)
+                if (v && v._init && !isStaticLocal(v) && !(v.storage_class & STC.manifest))
                     if (auto ie = v._init.isExpInitializer()) scanE(ie.exp);
                 break;
             }
@@ -866,6 +959,9 @@ struct Direct
                 scanLvalue(be.e1, true, true);
                 break;
             }
+            case EXP.assert_:   // (as check(): nothing with -release)
+                if (irs.params.useAssert == CHECKENABLE.on) scanE(e.isAssertExp().e1);
+                break;
             case EXP.call:
             {
                 auto ce = e.isCallExp();
@@ -918,9 +1014,21 @@ struct Direct
         startBlock(b);
     }
 
+    /// Source position of the code made next (-g)
+    void line(Loc loc)
+    {
+        if (dbgLines && loc.linnum)
+        {
+            Srcpos sp = toSrcpos(loc);
+            setLine(sp);
+        }
+    }
+
     void lowerS(Statement s)
     {
         if (!s || bailed) return;
+        if (dbgLines && s.stmt != STMT.Compound && s.stmt != STMT.CompoundDeclaration && s.stmt != STMT.Scope)
+            line(s.loc);
         switch (s.stmt)
         {
             case STMT.Exp:
@@ -1046,6 +1154,13 @@ struct Direct
                     if (bailed) return;
                     endBlock(); B[cur].term = Term.ret;
                 }
+                else if (refResult)
+                {   // the address of the lvalue
+                    V v;
+                    v.lo = address(e);
+                    if (bailed) return;
+                    retValue(sfunc, v, ti(Type.tvoidptr), TYnptr, typeOf(Type.tvoidptr), false, 0, 0, 0);
+                }
                 else
                 {
                     V v = value(e);
@@ -1076,6 +1191,7 @@ struct Direct
     /// Branch to t if e is true, else to f
     void branch(Expression e, uint t, uint f)
     {
+        if (dbgLines) line(e.loc);
         switch (e.op)
         {
             case EXP.andAnd:
@@ -1240,6 +1356,9 @@ struct Direct
             case EXP.comma:
                 effect(e.isCommaExp().e1);
                 return lvalue(e.isCommaExp().e2);
+            case EXP.call:      // returning a reference
+                r.a = splitAddr(val(call(e.isCallExp()).lo));
+                return r;
             default:
                 bail("direct: lvalue");
                 r.a = Addr(konst(Ty.i64, 0), 0);
@@ -1451,6 +1570,7 @@ struct Direct
 
     void effect(Expression e)
     {
+        if (dbgLines) line(e.loc);
         value(e, true);
     }
 
@@ -1520,7 +1640,7 @@ struct Direct
             case EXP.declaration:
             {
                 auto v = e.isDeclarationExp().declaration.isVarDeclaration();
-                if (v && v._init)
+                if (v && v._init && !isStaticLocal(v) && !(v.storage_class & STC.manifest))
                     if (auto ie = v._init.isExpInitializer()) effect(ie.exp);
                 return r;
             }
@@ -1645,7 +1765,37 @@ struct Direct
                 return r;
             }
             case EXP.call:
+                if (isRefCall(e.isCallExp()))
+                    return read(lvalue(e), e.type);
                 return call(e.isCallExp());
+            case EXP.assert_:
+            {
+                if (irs.params.useAssert != CHECKENABLE.on) return r;
+                auto ae = e.isAssertExp();
+                const ok = newBlock(), fail = newBlock();
+                branch(ae.e1, ok, fail);
+                sealBlock(fail); startBlock(fail);
+                emitRaw(Op.trap, Ty.none, 0, 0, 0, Fpinned);
+                jumpTo(ok);         // (not reached)
+                sealBlock(ok); startBlock(ok);
+                return r;
+            }
+            case EXP.string_:
+            {   // as StringExp.toElem() has it: the literal's symbol
+                auto se = e.isStringExp();
+                import dmd.glue.e2ir : toStringSymbol;
+                Symbol* si = toStringSymbol(se);
+                const p = globalAddress(si);
+                if (tb.ty == Tarray)
+                {
+                    string str;
+                    r.lo = konst(Ty.i64, cast(ulong)se.numberOfCodeUnits(0, str));
+                    r.hi = p;
+                }
+                else
+                    r.lo = p;
+                return r;
+            }
             case EXP.halt:
                 emitRaw(Op.trap, Ty.none, 0, 0, 0, Fpinned);
                 return r;
@@ -1791,6 +1941,19 @@ struct Direct
 
     // ------------------------------------------------------------ calls
 
+    static bool isRefCall(CallExp ce)
+    {
+        auto tf = ce.f ? ce.f.type.toBasetype().isTypeFunction() : null;
+        return tf && tf.isRef;
+    }
+
+    /// The address of lvalue e
+    uint address(Expression e)
+    {
+        const lv = lvalue(e);
+        return lv.si != none ? joinAddr(Addr(frameAddr(lv.si, 0), lv.off)) : joinAddr(lv.a);
+    }
+
     static bool isVirtualCall(CallExp ce)
     {
         auto f = ce.f;
@@ -1888,7 +2051,14 @@ struct Direct
         }
         cd.unary = paramTmp.n == pbase;
         cd.numParams = cast(uint)(paramTmp.n - pbase);
-        cd.rty = totym(ce.type); cd.rt = typeOf(ce.type); cd.rti = ti(ce.type);
+        if (tf.isRef)
+        {   // the address of the result
+            cd.rty = TYnptr; cd.rt = typeOf(Type.tvoidptr); cd.rti = ti(Type.tvoidptr);
+        }
+        else
+        {
+            cd.rty = totym(ce.type); cd.rt = typeOf(ce.type); cd.rti = ti(ce.type);
+        }
         return callCore(cd, pbase);
     }
 }

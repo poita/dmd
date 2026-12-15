@@ -2973,6 +2973,12 @@ bool kernBuild(Symbol* sfunc, block* startblock)
 
     if (kernPrebuilt)
     {   // compiled by kernDirectEnd()
+        if (sfunc !is prebuiltSym)
+        {
+            fprintf(stderr, "KERN prebuilt %s, writing %s\n", prebuiltSym.Sident.ptr, sfunc.Sident.ptr);
+            import core.stdc.stdlib : abort;
+            abort();
+        }
         kernPrebuilt = false;
         return true;
     }
@@ -2998,6 +3004,7 @@ bool kernBuild(Symbol* sfunc, block* startblock)
    kernBuild(), which goes on from there.
  */
 
+private __gshared Symbol* prebuiltSym;
 __gshared bool kernPrebuilt;    // the SSA of the function about to be written is built
 
 /// Begin the SSA of sfunc, whose symbols are those of its Flocsym. Returns: false if the kernel cannot have it.
@@ -3049,6 +3056,7 @@ bool kernDirectStart(Symbol* sfunc)
     if (bailed) return false;
     if (cast(ulong)(4 * 64 + 64) * nv > (1 << 23)) { bail("too many variables"); return false; }
     startSsa(nv);
+    ehHandlers.n = 0; ehCatch.n = 0; ehA = ehD = none;     // no try blocks: calls do not unwind into one
     lowerParams(sfunc);
     return !bailed;
 }
@@ -3068,6 +3076,7 @@ bool kernDirectEnd(Symbol* sfunc)
     funcsym_p = null;
     if (!ok) return false;
     kernPrebuilt = true;
+    prebuiltSym = sfunc;
     statDirect++;
     return true;
 }
