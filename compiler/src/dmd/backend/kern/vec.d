@@ -31,6 +31,7 @@ private __gshared
     Vec!ubyte kind;         // per instruction of the loop: K
     Vec!uint vmap;          // per instruction: its vector value
     Vec!uint chain;         // the blocks of the loop, in order
+    Vec!uint order;         // their instructions, in order
     Vec!uint dupOf;         // per instruction outside the loop: its value in every lane, made in VP
     Vec!uint addrOf;        // per base: the address in VH
     Stream[64] streams;
@@ -69,7 +70,7 @@ private bool definedOutside(uint x)
 private bool tryVec(uint h)
 {
     auto hb = &B[h];
-    if (hb.npred != 2 || hb.hoistHead != none) return false;
+    if (hb.npred != 2) return false;
     const P = preheader[h];
     if (P == none || B[P].term != Term.jmp || B[P].s0 != h) return false;
     inLoopB.setLen(B.n);
@@ -83,7 +84,7 @@ private bool tryVec(uint h)
         if (bb.loop != h || inLoopB[b]) return false;
         if (b != h)
         {
-            if (bb.npred != 1 || bb.hoistHead != none) return false;
+            if (bb.npred != 1) return false;
             for (uint p = bb.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi && (ins[p].fl & Flive)) return false;
         }
         chain.push(b); inLoopB[b] = 1;
@@ -118,7 +119,7 @@ private bool tryVec(uint h)
     if (!isConst(one) || constVal(one) != 1 || !inLoopB[blockOf[inc]]) return false;
     // the test: on while inc < n (or inc != n)
     const c = resolve(lb.cond);
-    if (c == none || ins[c].op != Op.cmp || ins[c].ty != Ty.i64 || !inLoopB[blockOf[c]] || (ins[c].fl & Fhoisted)) return false;
+    if (c == none || ins[c].op != Op.cmp || ins[c].ty != Ty.i64 || !inLoopB[blockOf[c]]) return false;
     Cond cc = cast(Cond)(ins[c].c & 15);
     uint n;
     if (resolve(ins[c].a) == inc) n = resolve(ins[c].b);
@@ -141,17 +142,21 @@ private bool tryVec(uint h)
         return true;
     }
     // first: every instruction of the loop, as not yet known
-    foreach (bi; chain[])
-        foreach (v; B[bi].first .. B[bi].last)
-            if (blockOf[v] == bi) kind[v] = K.outside;
-    kind[iv] = K.control; kind[inc] = K.control; kind[c] = K.control;
-    bool isVecOperand(uint x) { x = resolve(x); return definedOutside(x) ? true : kind[x] == K.vec; }
+    // the instructions of the loop in order: each block's own, then what was hoisted to its end (if-conversion)
+    order.n = 0;
     foreach (bi; chain[])
     {
         foreach (v; B[bi].first .. B[bi].last)
+            if (blockOf[v] == bi && !(ins[v].fl & Fhoisted)) { kind[v] = K.outside; order.push(v); }
+        for (uint hh = B[bi].hoistHead; hh != none; hh = hoistNext[hh]) { kind[hh] = K.outside; order.push(hh); }
+    }
+    kind[iv] = K.control; kind[inc] = K.control; kind[c] = K.control;
+    bool isVecOperand(uint x) { x = resolve(x); return definedOutside(x) ? true : kind[x] == K.vec; }
+    {
+        foreach (v; order[])
         {
             auto i = &ins[v];
-            if (blockOf[v] != bi || !(i.fl & Flive) || (i.fl & Fhoisted)) continue;
+            if (!(i.fl & Flive)) continue;
             const op = i.op;
             if (op == Op.nop || op == Op.copy || isVirtual(op) || op == Op.phi) continue;
             if (v == inc || v == c) continue;
@@ -249,12 +254,11 @@ private bool tryVec(uint h)
     }
     // in the loop, the vector values are used only by vector instructions (checked), and the counter
     // and the index only where allowed: look at every use of iv, inc and the index values
-    foreach (bi; chain[])
     {
-        foreach (v; B[bi].first .. B[bi].last)
+        foreach (v; order[])
         {
             auto i = &ins[v];
-            if (blockOf[v] != bi || !(i.fl & Flive) || (i.fl & Fhoisted) || i.op == Op.nop || i.op == Op.copy || isVirtual(i.op) || i.op == Op.phi) continue;
+            if (!(i.fl & Flive) || i.op == Op.nop || i.op == Op.copy || isVirtual(i.op) || i.op == Op.phi) continue;
             bool bad(uint x, bool asAddr)
             {
                 x = resolve(x);
@@ -353,13 +357,12 @@ private bool tryVec(uint h)
         addrOf.push(base); addrOf.push(a);
         return a;
     }
-    foreach (bi; chain[])
     {
-        foreach (v; B[bi].first .. B[bi].last)
+        foreach (v; order[])
         {
             const Ins ii = ins[v];
             const(Ins)* i = &ii;
-            if (blockOf[v] != bi || !(i.fl & Flive) || (i.fl & Fhoisted)) continue;
+            if (!(i.fl & Flive)) continue;
             const op = i.op;
             if (op != Op.load && op != Op.store && kind[v] != K.vec) continue;
             uint r;

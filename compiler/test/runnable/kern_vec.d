@@ -23,6 +23,12 @@ void conv(int[] o, float[] f, const(float)[] x, const(int)[] y)
 pragma(inline, false) int convO(float x) { return cast(int)(x * 3); }
 pragma(inline, false) float convF(float x, int y) { return -(y + x); }
 
+void floors(int[] o, const(float)[] x)
+{
+    foreach (i; 0 .. o.length) { int a = cast(int)x[i]; if (a > x[i]) a -= 1; o[i] = a; }
+}
+pragma(inline, false) int floorRef(float x) { int a = cast(int)x; if (a > x) a -= 1; return a; }
+
 void accum(float[] g, float[] o, const(float)[] a, float amp)
 {
     foreach (i; 0 .. o.length)
@@ -63,6 +69,8 @@ void main()
         fill();
         conv(J[0 .. n], C[0 .. n], A[0 .. n], I[0 .. n]);
         foreach (k; 0 .. n) { assert(J[k] == convO(A[k])); assert(C[k] == convF(A[k], I[k])); }
+        floors(J[0 .. n], A[0 .. n]);
+        foreach (k; 0 .. n) assert(J[k] == floorRef(A[k]));
         fill();
         foreach (k; 0 .. 64) { R1[k] = C[k]; R2[k] = D[k]; }
         foreach (k; 0 .. n) { R1[k] += 0.25f * A[k]; R2[k] += 0.25f / (1 + R1[k] * R1[k]); }
