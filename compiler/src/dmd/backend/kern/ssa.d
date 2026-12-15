@@ -62,6 +62,7 @@ enum Op : ubyte
     tlsaddr,            // b,c = Symbol*: address of a thread local through __tls_get_addr
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
+    vdup,               // ty v4: a (a 32 bit value) in every lane
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -70,7 +71,9 @@ enum condNeg = 16;      // fcmp: the condition is the negation of the comparison
 Cond condNot(Cond c) { static immutable Cond[10] t = [Cond.ne, Cond.eq, Cond.ge, Cond.gt, Cond.le, Cond.lt, Cond.uge, Cond.ugt, Cond.ule, Cond.ult]; return t[c]; }
 Cond condSwap(Cond c) { static immutable Cond[10] t = [Cond.eq, Cond.ne, Cond.gt, Cond.ge, Cond.lt, Cond.le, Cond.ugt, Cond.uge, Cond.ult, Cond.ule]; return t[c]; }
 
-enum Ty : ubyte { i8, i16, i32, i64, f32 = 6, f64 = 7, none = 15 }
+enum Ty : ubyte { i8, i16, i32, i64,
+    v4 = 5,             // AArch64: 128 bits, 4 lanes of 32 (floats or integers, as the operations say); a floating point register
+    f32 = 6, f64 = 7, none = 15 }
 bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 
 /// Is the value of instruction v a floating point one? (a comparison has the type of its operands)
@@ -209,7 +212,7 @@ private ubyte opProp(Op op)
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
         case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
             return PB | PPURE | PHOIST;
-        case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext:
+        case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
             return PPURE | PHOIST;
         case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:

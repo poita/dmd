@@ -68,7 +68,13 @@ uint R(uint r) { pragma(inline, true); return r & 31; }
 uint sf(bool w) { pragma(inline, true); return w ? 0x8000_0000 : 0; }
 
 void movRR(uint d, uint s, bool w = true) { if (d != s) w32(sf(w) | 0x2A0003E0 | (s << 16) | d); }
-void fmovRR(uint d, uint s) { if (d != s) w32(0x1E604000 | (R(s) << 5) | R(d)); }
+__gshared bool wideFp;          // the function has 128-bit vectors: floating point registers move and spill whole
+void fmovRR(uint d, uint s)
+{
+    if (d == s) return;
+    if (wideFp) w32(0x4EA01C00 | (R(s) << 16) | (R(s) << 5) | R(d));    // mov vd.16b, vs.16b
+    else w32(0x1E604000 | (R(s) << 5) | R(d));
+}
 void gpFromF(uint d, uint s) { w32(0x9E660000 | (R(s) << 5) | d); }
 /// The 8-bit immediate of fmov for a floating point constant, or -1 if it has none
 int fmovImm8(ulong bits, ubyte ty)
@@ -174,7 +180,7 @@ void symAddr(uint d, void* sym, long off, bool descriptor = false)
 /// Load or store register rt (a floating point register if fp) of 1 << szlog bytes
 void ldst(bool load, uint szlog, bool fp, uint rt, Mem m)
 {
-    const op = (szlog << 30) | (fp ? 0x0400_0000 : 0) | (load ? 0x0040_0000 : 0) | R(rt);
+    const op = ((szlog & 3) << 30) | (fp ? 0x0400_0000 : 0) | (load ? 0x0040_0000 : 0) | (szlog == 4 ? 0x0080_0000 : 0) | R(rt);   // (q: size 0, opc 1x)
     if (m.sym) { symAddr(TADDR, m.sym, 0); m.base = TADDR; m.sym = null; }
     if (m.index != NOREG)
     {
@@ -213,9 +219,9 @@ void lea(uint d, Mem m)
 
 uint szlogOf(ubyte ty) { return ty == Ty.i8 ? 0 : ty == Ty.i16 ? 1 : ty == Ty.i32 || ty == Ty.f32 ? 2 : 3; }
 
-Mem slotMem(int slot) { return Mem(SP, NOREG, 0, cast(int)(spillBase + slot * 8)); }
-void ldSlot(uint r, int slot) { ldst(true, 3, r >= V0, r, slotMem(slot)); }
-void stSlot(uint r, int slot) { ldst(false, 3, r >= V0, r, slotMem(slot)); }
+Mem slotMem(int slot) { return Mem(SP, NOREG, 0, cast(int)(spillBase + slot * (wideFp ? 16 : 8))); }
+void ldSlot(uint r, int slot) { ldst(true, r >= V0 && wideFp ? 4 : 3, r >= V0, r, slotMem(slot)); }
+void stSlot(uint r, int slot) { ldst(false, r >= V0 && wideFp ? 4 : 3, r >= V0, r, slotMem(slot)); }
 
 Mem frameMem(uint obj, int off)
 {
@@ -872,10 +878,72 @@ void leave()
     epilogue();
 }
 
+/// An instruction on 128-bit vectors of 4 lanes (see vec.d)
+void emitVec(uint v)
+{
+    auto i = &ins[v];
+    switch (i.op)
+    {
+    case Op.load:
+    {
+        const d = dst(v);
+        ldst(true, 4, true, d, addrMem(i.a, cast(int)i.c));
+        finish(v, d); return;
+    }
+    case Op.store:
+    {
+        const s = fp(i.b, V30);
+        ldst(false, 4, true, s, addrMem(i.a, cast(int)i.c));
+        return;
+    }
+    case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv:
+    {
+        static immutable uint[4] opc = [0x4E20D400, 0x4EA0D400, 0x6E20DC00, 0x6E20FC00];
+        const d = dst(v);
+        const a = fp(i.a, V30), b = fp(i.b, V31);
+        w32(opc[i.op - Op.fadd] | (R(b) << 16) | (R(a) << 5) | R(d));
+        finish(v, d); return;
+    }
+    case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.i2f: case Op.f2i:
+    {
+        uint o;
+        switch (i.op)
+        {
+            case Op.fneg: o = 0x6EA0F800; break;
+            case Op.fabs: o = 0x4EA0F800; break;
+            case Op.fsqrt: o = 0x6EA1F800; break;
+            case Op.i2f: o = 0x4E21D800; break;                         // scvtf
+            default: o = (i.c & 2) ? 0x4E21B800 : 0x4EA1B800; break;    // fcvtms, fcvtzs
+        }
+        const d = dst(v); const a = fp(i.a, V30);
+        w32(o | (R(a) << 5) | R(d));
+        finish(v, d); return;
+    }
+    case Op.vdup:
+    {
+        const d = dst(v);
+        const x = i.a;
+        if (isConst(x))
+        {
+            const bits = cast(uint)constVal(x);
+            const imm = ins[x].ty == Ty.f32 ? fmovImm8(bits, Ty.f32) : -1;
+            if (bits == 0) w32(0x4F000400 | R(d));                                                     // movi vd.4s, #0
+            else if (imm >= 0) w32(0x4F00F400 | ((imm >> 5) << 16) | ((imm & 31) << 5) | R(d));       // fmov vd.4s, #imm
+            else { movImm(TA, bits); w32(0x4E040C00 | (TA << 5) | R(d)); }                              // dup vd.4s, w
+        }
+        else if (isFloatVal(x)) { const r = fp(x, V30); w32(0x4E040400 | (R(r) << 5) | R(d)); }      // dup vd.4s, vn.s[0]
+        else { const r = gp(x, TA); w32(0x4E040C00 | (r << 5) | R(d)); }
+        finish(v, d); return;
+    }
+    default: assert(0);
+    }
+}
+
 void emitIns(uint v)
 {
     auto i = &ins[v];
     const ty = i.ty;
+    if (ty == Ty.v4 || i.op == Op.vdup) { emitVec(v); return; }
     const w = ty == Ty.i64;
     const dbl = ty == Ty.f64 ? 0x400000 : 0;
     switch (i.op)
@@ -1167,7 +1235,7 @@ void emit()
         if (!fo.size) off += 8;
     }
     spillBase = off;
-    off += nSpill * 8;
+    off += nSpill * (wideFp ? 16 : 8);
     frameSize = (off + 15) & ~15;
     ubyte[20] sv = void;
     const nsave = savedRegs(sv);
@@ -1497,6 +1565,8 @@ public void a64Generate(Symbol* sfunc)
     fuseIndexOffs = false;
     fuseTests = true;
     code.n = 0;
+    wideFp = false;
+    foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
     keepConstants();
     layout();
     useTbz = order.n < 1500;        // test-and-branch reaches 32 KB

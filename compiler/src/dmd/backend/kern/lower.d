@@ -2873,6 +2873,18 @@ bool kernBuild(Symbol* sfunc, block* startblock)
             import dmd.backend.kern.inl : saveBody;
             saveBody(sfunc);
         }
+        if (a64)
+        {
+            import dmd.backend.kern.vec : vectorizeLoops;
+            if (vectorizeLoops())
+            {
+                analyzeCfg();
+                foreach (v; 0 .. ins.n) ins[v].fl &= ~Flive;
+                dce();
+                if (kernDump) ssaDump("vectorised");
+                if (getenv("DMD_KERN_VECLOG")) fprintf(stderr, "KERN vectorised %s\n", sfunc.Sident.ptr);
+            }
+        }
         if (a64) forwardHfaReturns();
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);
     }
