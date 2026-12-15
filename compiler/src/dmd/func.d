@@ -390,6 +390,10 @@ extern (C++) class FuncDeclaration : Declaration
     /// rest (see `dmd.inline.noteCall`): the others are not scanned
     bool callsFeInlinable;
 
+    /// the functions its body calls directly, each once, as the semantic of its calls
+    /// finds them (see `noteCallee`); the glue's `directCallees` takes them instead of a walk
+    FuncDeclaration[] semCallees;
+
     /// In case of failed `@safe` inference, store the error that made the function `@system` for
     /// better diagnostics
     AttributeViolation* safetyViolation;

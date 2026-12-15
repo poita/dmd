@@ -6679,7 +6679,11 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
         scope (exit)
         {
             if (exp.member)
+            {
                 exp.member.calledDirectly = true;     // the constructor
+                if (sc.func)
+                    noteCallee(sc, exp.member);
+            }
         }
 
         if (exp.placement)
@@ -7730,6 +7734,8 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
             if (exp.f)
             {
                 exp.f.calledDirectly = true;
+                if (sc.func && (!exp.f.isVirtual() || exp.directcall))
+                    noteCallee(sc, exp.f);
                 if (sc.func && !sc.func.callsFeInlinable)
                 {
                     import dmd.inline : noteCall;
@@ -20325,4 +20331,18 @@ BitFieldDeclaration isBitField(Expression e)
         return dve.var.isBitFieldDeclaration();
 
     return null;
+}
+
+/* Records that the body of `sc.func` calls `f` directly (FuncDeclaration.semCallees),
+ * unless the call is in an expression that is not part of the body
+ */
+private void noteCallee(Scope* sc, FuncDeclaration f)
+{
+    if (sc.ctfe || sc.isFromSpeculativeSemanticContext())
+        return;
+    auto fd = sc.func;
+    foreach (g; fd.semCallees)
+        if (g is f)
+            return;
+    fd.semCallees ~= f;
 }

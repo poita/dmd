@@ -1281,6 +1281,19 @@ private FuncDeclaration[] inlineCallees(FuncDeclaration f)
 /// The functions `f` calls directly, each once
 private __gshared FuncDeclaration[][void*] directCalleeLists;
 
+/// DMD_CALLEESCHECK=1: walk and compare with the callees the semantic found; =2: walk only
+private int calleesCheck()
+{
+    import core.stdc.stdlib : getenv, atoi;
+    __gshared int c = -1;
+    if (c < 0)
+    {
+        auto e = getenv("DMD_CALLEESCHECK");
+        c = e ? (atoi(e) ? atoi(e) : 1) : 0;
+    }
+    return c;
+}
+
 /// Returns: the functions `f` calls directly, each once
 private FuncDeclaration[] directCallees(FuncDeclaration f)
 {
@@ -1293,6 +1306,18 @@ private FuncDeclaration[] directCallees(FuncDeclaration f)
         return null;
     if (auto p = cast(void*)f in directCalleeLists)
         return *p;
+    /* the semantic of its calls found them, unless calls were inlined into it since (by the
+     * front-end inliner, which also moves calls around)
+     */
+    import dmd.inline : hasInlinedCalls;
+    const check = calleesCheck();
+    // (a literal made for a lazy argument has calls that were analyzed in the function around it)
+    const semOk = !hasInlinedCalls(f) && !f.inlinedNestedCallees && !f.isFuncLiteralDeclaration();
+    if (semOk && check != 2)
+    {
+        if (!check)
+            return f.semCallees;
+    }
     FuncDeclaration[] callees;
     bool[void*] seen;
 
@@ -1350,6 +1375,17 @@ private FuncDeclaration[] directCallees(FuncDeclaration f)
     c.var = &walkVar;
     c.call = &call;
     foreachExpAndVar(f.fbody, &walkExp, &walkVar);
+    if (check == 1 && semOk)
+    {   // (DMD_CALLEESCHECK=1: compare with what the semantic found)
+        foreach (g; callees)
+        {
+            bool found;
+            foreach (h; f.semCallees) if (h is g) found = true;
+            if (!found) printf("CALLEES %s: walk has %s\n", f.toPrettyChars(), g.toPrettyChars());
+        }
+        foreach (h; f.semCallees)
+            if (!(cast(void*)h in seen)) printf("CALLEES %s: semantic has %s\n", f.toPrettyChars(), h.toPrettyChars());
+    }
     // (kept for the functions that can be inlined, which are asked about again)
     if (auto p = cast(void*)f in inlineShapes)
         if (*p && kernelInlines())

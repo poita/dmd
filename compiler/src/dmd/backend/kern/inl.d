@@ -459,6 +459,12 @@ void inlineCalls()
                 if (inlLog) printf("INL %s: %s has statics of another object file\n", funcsym_p.Sident.ptr, sf.Sident.ptr);
                 continue;
             }
+            {
+                import core.stdc.stdlib : getenv, atol;
+                __gshared long inlMax = -2;
+                if (inlMax == -2) { auto e = getenv("DMD_KERN_INLMAX"); inlMax = e ? atol(e) : -1; }
+                if (inlMax >= 0 && cast(long)statInlined >= inlMax) continue;     // (for bisecting)
+            }
             const t = expand(v, bi, sb);
             if (t == none)
             {
@@ -466,6 +472,7 @@ void inlineCalls()
                 statRejected++; continue;
             }
             statInlined++;
+            if (inlLog) printf("INL %s: expanded %s (%d)\n", funcsym_p.Sident.ptr, sf.Sident.ptr, cast(int)statInlined);
             if (!sb.used) { sb.used = true; statUsed++; if (sb.ahead) statAheadUsed++; }
             budget -= sb.cost;
             bi = t;
@@ -587,6 +594,11 @@ private uint expand(uint v, uint bi, SavedBody* sb)
             if (blockOf[k] != bi || ins[k].op == Op.phi) continue;
             blockOf[k] = t;
             if (ins[k].op == Op.load) ins[k].b = ins[k].b >= epochAt + bump ? ins[k].b - epochAt - bump : 0;
+            else if (ins[k].op == Op.call)
+            {   // a later call of the block, which may be expanded next: its epoch is in t now
+                auto ce = &calls[ins[k].c].epoch;
+                *ce = *ce >= epochAt + bump ? *ce - epochAt - bump : 0;
+            }
             else if (ins[k].op == Op.store && k < storeEpoch.n && storeEpoch[k] != none)
                 storeEpoch[k] = storeEpoch[k] >= epochAt + bump ? storeEpoch[k] - epochAt - bump : none;
         }

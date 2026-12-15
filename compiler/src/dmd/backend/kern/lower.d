@@ -140,6 +140,9 @@ __gshared
     private Vec!uint inblk;          // SSA block of each input block
     private Vec!uint predsLeft;      // input predecessors not yet lowered
     private Vec!uint saveWeight;
+    private Vec!ubyte mergeNext;     // per input block: the next one continues its SSA block
+    private bool entryGoesOn;
+    __gshared bool kernNoMergeBlocks;   // DMD_KERN_NOMERGEBLOCKS
     private Vec!uint ehHandlers;     // SSA blocks of the handlers around the input block being lowered, innermost first
     private Vec!long ehCatch;        // their catch blocks (block*), 0 for a finally
     private uint ehA, ehD;           // at a landing pad: the exception object and the handler number
@@ -2368,8 +2371,28 @@ private void buildSsa(Symbol* sfunc, block* startblock)
         for (block* b = startblock; b; b = b.Bnext, i++)
         {
             saveWeight[i] = b.Bweight; b.Bweight = i;
-            inblk[i] = newBlock(); predsLeft[i] = 0;
+            predsLeft[i] = 0;
         }
+        /* A block that only follows the one before it, which goes to it, continues that one's
+         * SSA block (made as that one ends: `inblk` is none until then), as most of them do
+         */
+        mergeNext.setLen(nblk);
+        foreach (k; 0 .. nblk) mergeNext[k] = 0;
+        entryGoesOn = false;
+        if (!hasTry && !kernNoMergeBlocks)
+        {
+            for (block* b = startblock; b; b = b.Bnext)
+                foreach (sb; b.Bsucc[]) predsLeft[sb.Bweight]++;
+            for (block* b = startblock; b; b = b.Bnext)
+                if (b.bc == BC.goto_ && b.Bsucc.length == 1 && b.Bnext && b.Bsucc[0] is b.Bnext &&
+                    b.Bnext.Bweight != 0 && predsLeft[b.Bnext.Bweight] == 1)
+                    mergeNext[b.Bweight] = 1;
+            entryGoesOn = predsLeft[0] == 0;    // the entry block goes on into the first
+            foreach (k; 0 .. nblk) predsLeft[k] = 0;
+        }
+        i = 0;
+        for (block* b = startblock; b; b = b.Bnext, i++)
+            inblk[i] = (i ? mergeNext[i - 1] : entryGoesOn) ? none : newBlock();
     }
     scope (exit)
     {
@@ -2504,16 +2527,20 @@ private void buildSsa(Symbol* sfunc, block* startblock)
             }
         }
     }
-    jumpTo(inblk[0]);
-    predsLeft[0]++;         // the edge from the entry block
     void lowered(uint to) { if (--predsLeft[to] == 0) sealBlock(inblk[to]); }
-    lowered(0);
+    if (entryGoesOn) inblk[0] = cur;
+    else
+    {
+        jumpTo(inblk[0]);
+        predsLeft[0]++;         // the edge from the entry block
+        lowered(0);
+    }
 
     const tyf = sfunc.ty();
     uint bi = 0;
     for (block* b = startblock; b; b = b.Bnext, bi++)
     {
-        startBlock(inblk[bi]);
+        if (!(bi ? mergeNext[bi - 1] : entryGoesOn)) startBlock(inblk[bi]);
         if (dbgLines) setLine(b.Bsrcpos);
         const nsucc = cast(uint)b.Bsucc.length;
         const s0 = nsucc > 0 ? inblk[b.Bsucc[0].Bweight] : none;
@@ -2561,6 +2588,12 @@ private void buildSsa(Symbol* sfunc, block* startblock)
             case BC.goto_:
                 if (e) lower(e, true);
                 if (nsucc != 1 && !(hasTry && nsucc == 2)) { bail("goto successors"); return; }
+                if (mergeNext[bi])
+                {
+                    if (bailed) return;
+                    inblk[bi + 1] = cur;    // the next block goes on here
+                    continue;
+                }
                 jumpTo(s0);
                 break;
             case BC.iftrue:
@@ -2709,7 +2742,7 @@ private __gshared
     long kernMax = long.max, kernCount;
     ulong statDone, statBailed;
     bool kernPassTime;              // DMD_KERN_PASSTIME=1: time spent in each pass, printed at exit
-    ulong[24] passTicks; uint[24] passCalls; ulong passLast, passIns, passBlocks, passReach;
+    ulong[24] passTicks; uint[24] passCalls; ulong passLast, passIns, passBlocks, passReach, passEmpty, passMerge, passMerge0, passBlocks0;
     struct Why { const(char)* why; uint n; }
     Why[64] whys;
 }
@@ -2741,7 +2774,8 @@ private extern (C) void kernStats()
                 fprintf(stderr, "    (%-12.*s %7.1f ms %5.1f%%  %u)\n", cast(int)sub[k].length, sub[k].ptr,
                     ticksToNSecs(cast(long)t) / 1e6, total ? 100.0 * t / total : 0.0, subCalls[k]);
         }
-        fprintf(stderr, "  pass %-14s %7.1f ms; instructions %llu, blocks %llu (reached %llu)\n", "total".ptr, ticksToNSecs(cast(long)total) / 1e6, passIns, passBlocks, passReach);
+        fprintf(stderr, "  after build: blocks %llu, jmp to single-pred %llu\n", passBlocks0, passMerge0);
+        fprintf(stderr, "  pass %-14s %7.1f ms; instructions %llu, blocks %llu (reached %llu, empty %llu, jmp to single-pred %llu)\n", "total".ptr, ticksToNSecs(cast(long)total) / 1e6, passIns, passBlocks, passReach, passEmpty, passMerge);
     }
 }
 
@@ -2807,6 +2841,7 @@ bool kernEnabled(bool optimizing)
             kernNoWordCopy = getenv("DMD_KERN_NOWORDCOPY") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             kernPassTime = getenv("DMD_KERN_PASSTIME") !is null;
+            kernNoMergeBlocks = getenv("DMD_KERN_NOMERGEBLOCKS") !is null;
             { import dmd.backend.kern.ssa : subTimeOn; subTimeOn = kernPassTime; }
             if (kernWhy || kernPassTime) atexit(&kernStats);
         }
@@ -2853,6 +2888,15 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (kernPassTime) { import core.time : MonoTime; passLast = MonoTime.currTime.ticks; }
     if (!bailed) buildSsa(sfunc, startblock);
     passTime(0);
+    if (kernPassTime && !bailed)
+    {
+        foreach (bi; 0 .. B.n)
+        {
+            auto b = &B[bi];
+            if (b.term == Term.jmp && B[b.s0].npred == 1 && b.s0 != entry) passMerge0++;
+        }
+        passBlocks0 += B.n;
+    }
     curLine = 0;
     if (!bailed && kernDump) ssaDump("built");
     if (!bailed)
@@ -2933,7 +2977,18 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         }
         if (a64) forwardHfaReturns();
         passTime(11);
-        if (kernPassTime) { passIns += ins.n; passBlocks += B.n; passReach += rpoList.n; }
+        if (kernPassTime)
+        {
+            passIns += ins.n; passBlocks += B.n; passReach += rpoList.n;
+            foreach (ri; 0 .. rpoList.n)
+            {
+                auto b = &B[rpoList[ri]];
+                uint nreal = 0;
+                foreach (v; b.first .. b.last) if ((ins[v].fl & Flive) && blockOf[v] == rpoList[ri]) nreal++;
+                if (nreal == 0 && b.phiHead == none) passEmpty++;
+                if (b.term == Term.jmp && B[b.s0].npred == 1 && b.s0 != entry) passMerge++;
+            }
+        }
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);
         passTime(12);
     }
