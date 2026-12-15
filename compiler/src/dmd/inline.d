@@ -143,6 +143,53 @@ private bool bodyEmittedHere(FuncDeclaration fd)
     return m && m.isRoot();
 }
 
+/**
+ * Records, as the call of `callee` from `caller` is analyzed, whether the front-end inliner
+ * may take the call while the backend inlines the rest (see `feInlineNestedOnly` and
+ * `canInline`): the functions with no such call, nor nested ones that have one, are not
+ * scanned. A callee not analyzed yet counts, as its frame is not known.
+ */
+private bool feScanAll()
+{
+    import core.stdc.stdlib : getenv;
+    __gshared int all = -1;
+    if (all < 0)
+        all = getenv("DMD_FESCANALL") !is null;     // (for testing)
+    return all != 0;
+}
+
+/* Whether `fd` may call a function the front-end inliner takes (`noteCall`): the calls in a
+ * nested function may have been analyzed in the function around it (lazy arguments)
+ */
+private bool mayCallFeInlinable(FuncDeclaration fd)
+{
+    if (fd.inlinedNestedCallees)
+        return true;
+    for (Dsymbol p = fd; p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+        {
+            if (f.callsFeInlinable)
+                return true;
+        }
+    return false;
+}
+
+public void noteCall(FuncDeclaration caller, FuncDeclaration callee)
+{
+    if (callee.inlining == PINLINE.always || callee.semanticRun < PASS.semantic3done ||
+        reachesOuterFrame(callee) || callee.hasNestedFrameRefs() || !bodyEmittedHere(callee) ||
+        takesLargeAggregate(callee))
+    {
+        for (Dsymbol p = caller; p; p = p.toParent2())
+            if (auto f = p.isFuncDeclaration())
+            {
+                if (f.callsFeInlinable)
+                    break;
+                f.callsFeInlinable = true;
+            }
+    }
+}
+
 public void inlineScanAllFunctions(Module m, ErrorSink eSink)
 {
     if (m.semanticRun != PASS.semantic3done && m.semanticRun != PASS.inlinePragma)
@@ -2566,6 +2613,10 @@ public:
             return;
 
         if (!fd.hasAlwaysInlines && pass == PASS.inlinePragma)
+            return;
+
+        // nothing in it for this inliner (and the semantic of its calls saw them all)
+        if (feInlineNestedOnly && pass == PASS.inlineAll && !feScanAll() && !mayCallFeInlinable(fd))
             return;
 
         if (fd.semanticRun != pass)

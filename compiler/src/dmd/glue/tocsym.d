@@ -537,8 +537,9 @@ Symbol* toSymbol(Dsymbol s)
                                  frameRefsBlock(fd) ||
                                  (fd.isVirtual() && !fd.isFinalFunc())))
                 { }
-                else
+                else if (fd.calledDirectly || !(){ import dmd.inline : kernelInlining; return kernelInlining(); }())
                     f.Fflags |= Finline;    // inline this function if possible
+                    // (with the kernel, only one a call names: keeping a body costs time)
             }
 
             if (fd.type.toBasetype().isTypeFunction().nextOf().isTypeNoreturn() || fd.noreturn)

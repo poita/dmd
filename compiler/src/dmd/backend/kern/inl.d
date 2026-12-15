@@ -65,6 +65,8 @@ struct SObj { uint size, alignment; bool pinned; }
 /// The optimized SSA form of a function, with everything numbered from 0
 struct SavedBody
 {
+    bool used;              // expanded at least once (statistics)
+    bool ahead;
     Ins* ins; uint nins;    // operands are indices in ins; frameaddr: c is an index in objs
     SBlk* blks; uint nblk;  // block 0 is the entry
     uint* preds;
@@ -92,7 +94,8 @@ __gshared
     private Vec!uint omap;
     private Vec!uint tmp, tmp2;
     private Vec!uint chain, heads, eoff;
-    ulong statInlined, statKept, statRejected;
+    ulong statInlined, statKept, statRejected, statUsed, statAheadKept, statAheadUsed;
+    public bool kernAhead;
     bool kernNoInline;
 }
 
@@ -406,7 +409,7 @@ private const(char)* saveBody2(Symbol* sfunc)
     }
     if (bad) return "operand";
     f.Fkernbody = sb;
-    statKept++;
+    statKept++; sb.ahead = kernAhead; if (kernAhead) statAheadKept++;
     return null;
 }
 
@@ -463,6 +466,7 @@ void inlineCalls()
                 statRejected++; continue;
             }
             statInlined++;
+            if (!sb.used) { sb.used = true; statUsed++; if (sb.ahead) statAheadUsed++; }
             budget -= sb.cost;
             bi = t;
             v = B[bi].first - 1;

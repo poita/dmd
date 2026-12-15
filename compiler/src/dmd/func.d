@@ -382,6 +382,14 @@ extern (C++) class FuncDeclaration : Declaration
     /// Nested functions and function literals whose bodies were inlined into this one
     FuncDeclarations* inlinedNestedCallees;
 
+    /// a call names it (set by the semantic of calls and `new`): only such functions
+    /// are worth keeping for the backend's inliner
+    bool calledDirectly;
+
+    /// it calls a function the front-end inliner may take while the backend inlines the
+    /// rest (see `dmd.inline.noteCall`): the others are not scanned
+    bool callsFeInlinable;
+
     /// In case of failed `@safe` inference, store the error that made the function `@system` for
     /// better diagnostics
     AttributeViolation* safetyViolation;

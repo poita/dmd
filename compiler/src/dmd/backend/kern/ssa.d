@@ -882,8 +882,20 @@ void mergeReturns()
     }
 }
 
+
+/// DMD_KERN_PASSTIME: time spent in some functions called from several passes
+__gshared bool subTimeOn;
+__gshared ulong[8] subTicks; __gshared uint[8] subCalls;
+struct SubTime
+{
+    uint k; ulong t0;
+    this(uint k) nothrow @nogc { this.k = k; if (subTimeOn) { import core.time : MonoTime; t0 = MonoTime.currTime.ticks; } }
+    ~this() nothrow @nogc { if (subTimeOn) { import core.time : MonoTime; subTicks[k] += MonoTime.currTime.ticks - t0; subCalls[k]++; } }
+}
+
 void analyzeCfg()
 {
+    auto st_ = SubTime(0);
     const nb = B.n;
     dfsState.setLen(nb); dfsIter.setLen(nb); loopEnd.setLen(nb); loopParent.setLen(nb); preheader.setLen(nb);
     foreach (i; 0 .. nb) { dfsState[i] = 0; B[i].reach = false; }
@@ -1548,6 +1560,7 @@ private bool threadBranches()
 /// the phis that use it, so a variable that a loop does not change keeps a header phi fed by a merge phi
 void cleanPhis()
 {
+    auto st_ = SubTime(1);
     // values do not arrive from blocks that cannot be reached (call after analyzeCfg)
     foreach (bi; 0 .. B.n)
     {
@@ -1596,6 +1609,7 @@ void resolveHoisted(ref Blk blk)
 /// Replace the operands that are copies by what they are copies of
 void resolveAll()
 {
+    auto st_ = SubTime(2);
     foreach (ri; 0 .. rpoList.n)
     {
         auto blk = &B[rpoList[ri]];
@@ -2245,6 +2259,7 @@ bool hfaForwarded(uint b)
 
 void dce()
 {
+    auto st_ = SubTime(3);
     const n = ins.n;
     uses.setLen(n); addrUses.setLen(n);
     memset(uses.p, 0, n * 4); memset(addrUses.p, 0, n * 4);

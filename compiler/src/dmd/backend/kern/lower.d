@@ -2708,6 +2708,8 @@ private __gshared
     bool kernLog, kernDump, kernNoWordCopy;
     long kernMax = long.max, kernCount;
     ulong statDone, statBailed;
+    bool kernPassTime;              // DMD_KERN_PASSTIME=1: time spent in each pass, printed at exit
+    ulong[24] passTicks; uint[24] passCalls; ulong passLast, passIns, passBlocks, passReach;
     struct Why { const(char)* why; uint n; }
     Why[64] whys;
 }
@@ -2716,11 +2718,41 @@ private extern (C) void kernStats()
 {
     fprintf(stderr, "KERN compiled %llu, left to the old code generator %llu\n", statDone, statBailed);
     {
-        import dmd.backend.kern.inl : statInlined, statKept, statRejected;
-        fprintf(stderr, "KERN bodies kept for inlining %llu, calls expanded %llu, not fitting %llu\n", statKept, statInlined, statRejected);
+        import dmd.backend.kern.inl : statInlined, statKept, statRejected, statUsed, statAheadKept, statAheadUsed;
+        fprintf(stderr, "KERN bodies kept for inlining %llu (expanded %llu), calls expanded %llu, not fitting %llu\n", statKept, statUsed, statInlined, statRejected);
+        fprintf(stderr, "KERN compiled ahead: kept %llu, expanded %llu\n", statAheadKept, statAheadUsed);
     }
     foreach (ref w; whys)
         if (w.why) fprintf(stderr, "  %6u %s\n", w.n, w.why);
+    if (kernPassTime)
+    {
+        import core.time : MonoTime, ticksToNSecs;
+        static immutable string[24] names = ["build", "inline", "cfg", "promote", "unroll", "rotate", "strength+gvn",
+            "fold", "ifconvert", "dce+sink", "savebody", "vectorise", "generate", "", "", "", "", "", "", "", "", "", "", ""];
+        ulong total = 0;
+        foreach (t; passTicks) total += t;
+        foreach (k, t; passTicks)
+            if (passCalls[k]) fprintf(stderr, "  pass %-14.*s %7.1f ms %5.1f%%  %u\n", cast(int)names[k].length, names[k].ptr,
+                ticksToNSecs(cast(long)t) / 1e6, total ? 100.0 * t / total : 0.0, passCalls[k]);
+        {
+            import dmd.backend.kern.ssa : subTicks, subCalls;
+            static immutable string[8] sub = ["analyzeCfg", "cleanPhis", "resolveAll", "dce", "layout", "liveness", "regalloc", "emit"];
+            foreach (k, t; subTicks)
+                fprintf(stderr, "    (%-12.*s %7.1f ms %5.1f%%  %u)\n", cast(int)sub[k].length, sub[k].ptr,
+                    ticksToNSecs(cast(long)t) / 1e6, total ? 100.0 * t / total : 0.0, subCalls[k]);
+        }
+        fprintf(stderr, "  pass %-14s %7.1f ms; instructions %llu, blocks %llu (reached %llu)\n", "total".ptr, ticksToNSecs(cast(long)total) / 1e6, passIns, passBlocks, passReach);
+    }
+}
+
+/// Charges the time since the last call to pass `k`
+private void passTime(uint k)
+{
+    if (!kernPassTime) return;
+    import core.time : MonoTime;
+    const now = MonoTime.currTime.ticks;
+    passTicks[k] += now - passLast; passCalls[k]++;
+    passLast = now;
 }
 
 /// Is the kernel switched on? (DMD_KERN=1; DMD_KERN=all also without -O)
@@ -2774,7 +2806,9 @@ bool kernEnabled(bool optimizing)
             kernDump = getenv("DMD_KERN_DUMP") !is null;
             kernNoWordCopy = getenv("DMD_KERN_NOWORDCOPY") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
-            if (kernWhy) atexit(&kernStats);
+            kernPassTime = getenv("DMD_KERN_PASSTIME") !is null;
+            { import dmd.backend.kern.ssa : subTimeOn; subTimeOn = kernPassTime; }
+            if (kernWhy || kernPassTime) atexit(&kernStats);
         }
     }
     return kernOn && (optimizing || kernAll);
@@ -2816,7 +2850,9 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         WRfunc("kern", sfunc, startblock);
     }
     dbgLines = config.fulltypes != 0;
+    if (kernPassTime) { import core.time : MonoTime; passLast = MonoTime.currTime.ticks; }
     if (!bailed) buildSsa(sfunc, startblock);
+    passTime(0);
     curLine = 0;
     if (!bailed && kernDump) ssaDump("built");
     if (!bailed)
@@ -2825,7 +2861,9 @@ bool kernBuild(Symbol* sfunc, block* startblock)
         inlineCalls();
         if (kernDump) ssaDump("inlined");
         mergeReturns();
+        passTime(1);
         analyzeCfg();
+        passTime(2);
         if (irreducible()) bail("irreducible control flow");
         else if (!kernNoPromote && promoteFrameObjects())
         {
@@ -2841,12 +2879,14 @@ bool kernBuild(Symbol* sfunc, block* startblock)
     if (!bailed)
     {
         cleanPhis();
+        passTime(3);
         if (!kernNoUnroll)
         {
             import dmd.backend.kern.unroll : unrollLoops;
             uint rounds = 0;
             while (rounds++ < 16 && unrollLoops()) { analyzeCfg(); cleanPhis(); }
             if (kernDump && rounds > 1) ssaDump("unrolled");
+            passTime(4);
         }
         if (!kernNoRotate)
         {
@@ -2855,24 +2895,30 @@ bool kernBuild(Symbol* sfunc, block* startblock)
             while (rounds < 24 && rotateLoops(rounds == 0)) { rounds++; analyzeCfg(); cleanPhis(); }
             rounds++;
             if (kernDump && rounds > 1) ssaDump("rotated");
+            passTime(5);
         }
         reduceStrength();
         gvnLicm();
         foreach (ri; 0 .. rpoList.n) resolveHoisted(B[rpoList[ri]]);     // operands that became copies
+        passTime(6);
         if (!kernNoFold)
         {
             bool changed = foldBranches();
             if (changed) { analyzeCfg(); cleanPhis(); resolveAll(); }
+            passTime(7);
             if (!kernNoSel && ifConvert()) { analyzeCfg(); resolveAll(); }
+            passTime(8);
         }
         if (scLate.n > 1) pairSinCosLate();
         dce();
         if (!kernNoFold) sinkBranchConds();
+        passTime(9);
         if (kernDump) ssaDump("optimized");
         {
             import dmd.backend.kern.inl : saveBody;
             saveBody(sfunc);
         }
+        passTime(10);
         if (a64)
         {
             import dmd.backend.kern.vec : vectorizeLoops;
@@ -2886,7 +2932,10 @@ bool kernBuild(Symbol* sfunc, block* startblock)
             }
         }
         if (a64) forwardHfaReturns();
+        passTime(11);
+        if (kernPassTime) { passIns += ins.n; passBlocks += B.n; passReach += rpoList.n; }
         if (a64) a64Generate(sfunc); else x64Generate(sfunc);
+        passTime(12);
     }
     if (bailed)
     {

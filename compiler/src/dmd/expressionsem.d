@@ -6676,6 +6676,11 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
                 printf("\tthisexp = %s\n", exp.thisexp.toChars());
             printf("\tnewtype: %s\n", exp.newtype.toChars());
         }
+        scope (exit)
+        {
+            if (exp.member)
+                exp.member.calledDirectly = true;     // the constructor
+        }
 
         if (exp.placement)
         {
@@ -7722,6 +7727,34 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
 
         scope (exit)
         {
+            if (exp.f)
+            {
+                exp.f.calledDirectly = true;
+                if (sc.func && !sc.func.callsFeInlinable)
+                {
+                    import dmd.inline : noteCall;
+                    noteCall(sc.func, exp.f);
+                }
+            }
+            else if (sc.func && !sc.func.callsFeInlinable)
+            {
+                // a function the inliner finds once the call is optimized: `(cast(T) &f)(...)`, a literal
+                import dmd.inline : noteCall;
+                Expression e1 = exp.e1;
+                if (auto pe = e1.isPtrExp())
+                    e1 = pe.e1;
+                while (auto ce = e1.isCastExp())
+                    e1 = ce.e1;
+                if (auto ae = e1.isAddrExp())
+                    if (auto ve = ae.e1.isVarExp())
+                        if (auto f = ve.var.isFuncDeclaration())
+                            noteCall(sc.func, f);
+                if (auto se = e1.isSymOffExp())
+                    if (auto f = se.var.isFuncDeclaration())
+                        noteCall(sc.func, f);
+                if (auto fe = e1.isFuncExp())
+                    noteCall(sc.func, fe.fd);
+            }
             if (TypeFunction tf = exp.f && exp.f.type ? exp.f.type.isTypeFunction() : null)
             {
                 if (tf.isRvalue)

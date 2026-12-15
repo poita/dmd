@@ -2176,6 +2176,7 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
 
     foreach (g; inlined)
         toSymbol(g).Sfunc.Fflags |= Finlinecallee;
+    { import dmd.backend.kern.inl : kernAhead; kernAhead = fd is generatedForInlining; }
     writefunc(s); // hand off to backend
     foreach (g; inlined)
         toSymbol(g).Sfunc.Fflags &= ~Finlinecallee;
