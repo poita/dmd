@@ -2109,7 +2109,22 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         s.Sfunc.Fflags |= Fjmonitor;
     }
 
-    Statement_toIR(sbody, irs);
+    /* The kernel takes the body from the tree directly, if it can, instead of from the
+     * blocks and elem trees made here
+     */
+    // (also for the kernel when it compiles the function directly)
+    foreach (g; inlined)
+        toSymbol(g).Sfunc.Fflags |= Finlinecallee;
+    { import dmd.backend.kern.inl : kernAhead; kernAhead = fd is generatedForInlining; }
+    bool direct = false;
+    if (driverParams.optimize && bx.curblock is bx.startblock && !bx.startblock.Belem &&
+        sbody is fd.fbody && !irs.sclosure)
+    {
+        import dmd.glue.kdirect : kernDirect;
+        direct = kernDirect(fd, s, irs);
+    }
+    if (!direct)
+        Statement_toIR(sbody, irs);
 
     if (global.errors)
     {
@@ -2210,9 +2225,6 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         return;
     }
 
-    foreach (g; inlined)
-        toSymbol(g).Sfunc.Fflags |= Finlinecallee;
-    { import dmd.backend.kern.inl : kernAhead; kernAhead = fd is generatedForInlining; }
     writefunc(s); // hand off to backend
     foreach (g; inlined)
         toSymbol(g).Sfunc.Fflags &= ~Finlinecallee;

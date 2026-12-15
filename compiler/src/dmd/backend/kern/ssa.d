@@ -353,6 +353,22 @@ uint binop(Op op, ubyte ty, uint a, uint b)
         if (p.op == Op.shl && q.op == Op.shr && p.a == q.a && p.ty == ty && q.ty == ty && isConst(p.b) && isConst(q.b)
             && constVal(p.b) + constVal(q.b) == bits && constVal(p.b) != 0 && constVal(q.b) != 0)
             return pure_(Op.rol, ty, p.a, p.b, 0);
+        /* by a variable s: (x << s) | (x >> (bits - s)) => rol(x, s), (x >> s) | (x << (bits - s)) => ror(x, s),
+         * and the same with (-s & (bits - 1)) for (bits - s), as the optimizer has them (only for |)
+         */
+        bool other(uint t, uint sh)
+        {
+            const ti = &ins[t];
+            if (ti.op == Op.sub && isConst(ti.a) && constVal(ti.a) == bits && resolve(ti.b) == resolve(sh)) return true;
+            if (ti.op == Op.and && isConst(ti.b) && constVal(ti.b) == bits - 1 && ins[ti.a].op == Op.neg && resolve(ins[ti.a].a) == resolve(sh)) return true;
+            return false;
+        }
+        if (op == Op.or && p.op != q.op && (p.op == Op.shl || p.op == Op.shr) && (q.op == Op.shl || q.op == Op.shr) &&
+            p.a == q.a && p.ty == ty && q.ty == ty && !isConst(p.b) && !isConst(q.b))
+        {
+            if (other(q.b, p.b)) return pure_(p.op == Op.shl ? Op.rol : Op.ror, ty, p.a, p.b, 0);
+            if (other(p.b, q.b)) return pure_(q.op == Op.shl ? Op.rol : Op.ror, ty, q.a, q.b, 0);
+        }
     }
     const commut = op == Op.add || op == Op.mul || op == Op.and || op == Op.or || op == Op.xor;
     if (commut && (isConst(a) || (!isConst(b) && a > b))) { const t = a; a = b; b = t; }   // canonical order: constant last

@@ -586,6 +586,9 @@ Symbol* out_string_literal(const(char)* str, uint len, uint sz)
  *      addressOfParam = set to true if the address of a parameter is taken (I16 only)
  */
 
+/// set by outelem() when it sees a nested function, which only the tree inliner expands
+private __gshared bool outelemNestedFunc;
+
 @trusted private
 void outelem(elem* e, ref bool addressOfParam)
 {
@@ -654,6 +657,8 @@ again:          // for tail recursion
             case SC.inline:
             case SC.sinline:
             case SC.einline:
+                if (s.Sfunc && (s.Sfunc.Fflags & Fnested) && tyfunc(s.ty()))
+                    outelemNestedFunc = true;   // a call the tree inliner may take
                 s.Sflags |= SFLlivexit;
                 goto case;
             case SC.auto_:
@@ -1087,6 +1092,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
 
     bool addressOfParam = false;  // see if any parameters get their address taken
     bool anyasm = false;
+    outelemNestedFunc = false;
     for (block* b = bo.startblock; b; b = b.Bnext)
     {
         memset(&b._BLU,0,block.sizeof - block._BLU.offsetof);
@@ -1124,8 +1130,18 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                 s.Sflags &= ~(SFLdistinct | GTregcand);
     }
 
-    block_pred(bo.startblock);              // compute predecessors to blocks
-    block_compbcount(go, bo.startblock);    // eliminate unreachable blocks
+    /* The kernel needs neither the predecessors nor the unreachable blocks gone; they are
+     * made only for the code generator, if the kernel leaves the function to it
+     */
+    import dmd.backend.kern.lower : kernEnabled, kernBuild, kernLean;
+    const tooBig = go.mfoptim && exceedsElemCount(bo.startblock, maxOptimizedElems);
+    const lean = kernLean() && eecontext.EEcompile != 1 && !eecontext.EEelem &&
+        kernEnabled(go.mfoptim != 0 && !tooBig);
+    if (!lean)
+    {
+        block_pred(bo.startblock);              // compute predecessors to blocks
+        block_compbcount(go, bo.startblock);    // eliminate unreachable blocks
+    }
 
     debug { } else
     {
@@ -1146,7 +1162,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
         go.mfoptim = mfoptimSave;
         config.flags4 = flags4Save;
     }
-    if (go.mfoptim && exceedsElemCount(bo.startblock, maxOptimizedElems))
+    if (tooBig)
     {
         go.mfoptim = 0;
         config.flags4 &= ~CFG4optimized;
@@ -1156,11 +1172,15 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
     if (bstatOn) { bstatCount(bo.startblock, bstat.nElemPre, bstat.nBlkPre); t1 = bstatTsc(); }
     bool kern = false;
     {
-        import dmd.backend.kern.lower : kernEnabled, kernBuild;
-        if (eecontext.EEcompile != 1 && kernEnabled(go.mfoptim != 0))
+        import dmd.backend.kern.lower : kernPrebuilt;
+        if (kernPrebuilt)
+            kern = kernBuild(sfunc, bo.startblock);     // lowered directly from the typed tree
+        else if (eecontext.EEcompile != 1 && kernEnabled(go.mfoptim != 0))
         {
             import dmd.backend.blockopt : bc_goal;
             // canonicalize the trees
+            import dmd.backend.kern.lower : kernNoDopt;
+            if (!kernNoDopt())
             for (block* b = bo.startblock; b; b = b.Bnext)
                 if (b.Belem)
                     b.Belem = doptelem(b.Belem, bc_goal(b.bc) | Goal.struct_);
@@ -1173,7 +1193,7 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
                  * inliner takes nested functions, see treeInlineMode()
                  */
                 import dmd.backend.inliner : treeInlineMode;
-                if (treeInlineMode() != 2)
+                if (treeInlineMode() != 2 && (!lean || outelemNestedFunc))
                     scanForInlines(sfunc);
                 forwardReadonlyCopies(bo);
                 unifySameNameGlobals(bo);
@@ -1185,6 +1205,15 @@ void writefunc2(Symbol* sfunc, ref GlobalOptimizer go, ref BlockOpt bo)
             }
             kern = kernBuild(sfunc, bo.startblock);
         }
+    }
+    {
+        import dmd.backend.kern.lower : kernPrebuilt;
+        assert(!kernPrebuilt);      // the code built by the kernel directly is written
+    }
+    if (lean && !kern)
+    {
+        block_pred(bo.startblock);
+        block_compbcount(go, bo.startblock);
     }
     if (kern)
     {
