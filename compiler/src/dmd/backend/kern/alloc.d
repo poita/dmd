@@ -574,18 +574,41 @@ void regalloc()
     }
     // a constant kept in a register gives it up when registers run out: its uses make it again
     bool isKept(uint w) { return ins[w].op == Op.kreg || ins[w].op == Op.greg; }
-    bool evictKept(uint v, bool flt, bool crossing)
+    /* what a kept constant costs without its register: it is made again at each use (by the
+     * number of instructions, weighted like spill costs by loop depth)
+     */
+    uint keptCost(uint w)
     {
+        uint n = 2;     // (an address: adrp, add)
+        if (ins[w].op == Op.kreg)
+        {
+            const c = ins[w].a | (cast(ulong)ins[w].b << 32);
+            uint z = 0, o = 0;
+            foreach (k; 0 .. 4) { const h = (c >> (16 * k)) & 0xFFFF; if (h) z++; if (h != 0xFFFF) o++; }
+            n = z < o ? z : o;
+            if (n == 0) n = 1;
+            if (ins[w].ty == Ty.f32 || ins[w].ty == Ty.f64) n++;
+        }
+        const x = cast(ulong)spillW[w] * n;
+        return x > uint.max ? uint.max : cast(uint)x;
+    }
+    // give v the register of the kept constant that costs least to make again, if that costs at most limit
+    bool evictKept(uint v, bool flt, bool crossing, uint limit)
+    {
+        uint bk = none, bc = uint.max;
         foreach (k; 0 .. nact)
         {
             const w = act[k];
             const r = regOf[w];
             if (!isKept(w) || (r >= fpBase) != flt) continue;
             if (crossing && !(((flt ? fpCalleeSaved : gpCalleeSaved) >> (flt ? r - fpBase : r)) & 1)) continue;
-            regOf[v] = r; regOf[w] = NOREG; act[k] = v;
-            return true;
+            const c = noSpillW ? 0 : keptCost(w);
+            if (bk == none || c < bc) { bk = k; bc = c; }
         }
-        return false;
+        if (bk == none || bc > limit) return false;
+        const w = act[bk];
+        regOf[v] = regOf[w]; regOf[w] = NOREG; act[bk] = v;
+        return true;
     }
     /* is a better value to spill than b? The one whose uses in loops cost less, then the one that is
      * needed for longer (without weights, DMD_KERN_NOSPILLW: only the latter)
@@ -660,16 +683,25 @@ void regalloc()
             const fcand = crossing ? fpFree & fpCalleeSaved : fpFree;
             if (!fcand)
             {
-                if (isKept(v) || evictKept(v, true, crossing)) continue;
                 // spill the active float value that ends last if it outlives this one
                 uint best = none;
                 foreach (k; 0 .. nact)
                 {
                     const r = regOf[act[k]];
                     // (a phi whose register a value on its way into it has taken over keeps the register)
-                    if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
+                    if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill) || isKept(act[k])) continue;
                     if (best == none || cheaperSpill(act[k], act[best])) best = k;
                 }
+                if (isKept(v))
+                {   // made again at its uses, unless that costs more than spilling another value
+                    if (!noSpillW && best != none && keptCost(v) > spillCost(act[best]) && !evictKept(v, true, crossing, keptCost(v)))
+                    {
+                        const w = act[best];
+                        regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;
+                    }
+                    continue;
+                }
+                if (evictKept(v, true, crossing, noSpillW ? uint.max : best != none && spillCost(act[best]) < spillCost(v) ? spillCost(act[best]) : spillCost(v))) continue;
                 const rf = fpFree & fpReloadOk;
                 if (crossing && rf && reloadable(v))
                 {
@@ -723,14 +755,23 @@ void regalloc()
             regOf[v] = cast(ubyte)r; act[nact++] = v;
             continue;
         }
-        if (isKept(v) || evictKept(v, false, crossing)) continue;
         uint best = none;
         foreach (k; 0 .. nact)
         {
             const r = regOf[act[k]];
-            if (r >= fpBase || (crossing && !((gpCalleeSaved >> r) & 1)) || (ins[act[k]].fl & Fnospill)) continue;
+            if (r >= fpBase || (crossing && !((gpCalleeSaved >> r) & 1)) || (ins[act[k]].fl & Fnospill) || isKept(act[k])) continue;
             if (best == none || cheaperSpill(act[k], act[best])) best = k;
         }
+        if (isKept(v))
+        {   // made again at its uses, unless that costs more than spilling another value
+            if (!noSpillW && best != none && keptCost(v) > spillCost(act[best]) && !evictKept(v, false, crossing, keptCost(v)))
+            {
+                const w = act[best];
+                regOf[v] = regOf[w]; regOf[w] = NOREG; slotOf[w] = newSlot(); act[best] = v;
+            }
+            continue;
+        }
+        if (evictKept(v, false, crossing, noSpillW ? uint.max : best != none && spillCost(act[best]) < spillCost(v) ? spillCost(act[best]) : spillCost(v))) continue;
         const rg = gpFree & gpReloadOk;
         if (crossing && rg && reloadable(v))
         {
