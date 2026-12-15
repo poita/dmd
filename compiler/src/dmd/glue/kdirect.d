@@ -833,6 +833,14 @@ struct Direct
                 scanS(sd._body); scanE(sd.condition);
                 break;
             }
+            case STMT.Switch:
+            {
+                auto ss = s.isSwitchStatement();
+                scanE(ss.condition); scanS(ss._body);
+                break;
+            }
+            case STMT.Case: scanS(s.isCaseStatement().statement); break;
+            case STMT.Default: scanS(s.isDefaultStatement().statement); break;
             case STMT.Return:
                 if (auto e = s.isReturnStatement().exp)
                 {
@@ -840,8 +848,10 @@ struct Direct
                     else scanE(e);
                 }
                 break;
-            default:
+            case STMT.Break: case STMT.Continue: case STMT.Import:
                 break;
+            default:    // (every statement check() takes must be scanned: what it leaves out is not seen as address taken)
+                assert(0, "kdirect: statement check() takes but scanS does not");
         }
     }
 
