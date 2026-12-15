@@ -2050,7 +2050,7 @@ struct Direct
             cd.indirect = true;
         }
         cd.unary = paramTmp.n == pbase;
-        cd.numParams = cast(uint)(paramTmp.n - pbase);
+        cd.numParams = 0;       // (as e.numParams: non-zero only for a variadic callee, which is not lowered here)
         if (tf.isRef)
         {   // the address of the result
             cd.rty = TYnptr; cd.rt = typeOf(Type.tvoidptr); cd.rti = ti(Type.tvoidptr);
