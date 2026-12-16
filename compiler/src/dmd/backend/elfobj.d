@@ -1751,6 +1751,30 @@ void addSegmentToComdat(segidx_t seg, segidx_t comdatseg)
     addSectionToComdat(SegData[seg].SDshtidx, comdatseg);
 }
 
+/*****************************
+ * Zeroed memory for seg_data and their OutBuffer headers, which live for the
+ * whole compilation (SegData entries are reused, never freed): one calloc per
+ * 64 KB instead of one per section (every function has its own COMDAT section).
+ */
+private void* segAlloc(size_t n)
+{
+    __gshared ubyte* p;
+    __gshared size_t left;
+    n = (n + 15) & ~cast(size_t)15;
+    if (n > left)
+    {
+        enum chunk = 64 * 1024;
+        p = cast(ubyte*) calloc(1, chunk);
+        if (!p)
+            err_nomem();
+        left = chunk;
+    }
+    void* r = p;
+    p += n;
+    left -= n;
+    return r;
+}
+
 private segidx_t elf_addsegment2(IDXSEC shtidx, IDXSYM symidx, IDXSEC relidx)
 {
     //printf("SegData = %p\n", SegData);
@@ -1760,7 +1784,7 @@ private segidx_t elf_addsegment2(IDXSEC shtidx, IDXSYM symidx, IDXSEC relidx)
     seg_data* pseg = *ppseg;
     if (!pseg)
     {
-        pseg = cast(seg_data*)mem_calloc(seg_data.sizeof);
+        pseg = cast(seg_data*)segAlloc(seg_data.sizeof);
         //printf("test2: SegData[%d] = %p\n", seg, SegData[seg]);
         SegData[seg] = pseg;
     }
@@ -1775,9 +1799,7 @@ private segidx_t elf_addsegment2(IDXSEC shtidx, IDXSYM symidx, IDXSEC relidx)
     else
     {   if (elfobj.SecHdrTab[shtidx].sh_type != SHT_NOBITS)
         {
-            pseg.SDbuf = cast(OutBuffer*) calloc(1, OutBuffer.sizeof);
-            if (!pseg.SDbuf)
-                err_nomem();
+            pseg.SDbuf = cast(OutBuffer*) segAlloc(OutBuffer.sizeof);
             // one section for each function in a COMDAT: start small
             pseg.SDbuf.reserve(elfobj.SecHdrTab[shtidx].sh_type == SHT_GROUP ? 8 : seg < 16 ? 1024 : 64);
         }
@@ -2536,9 +2558,7 @@ void ElfObj_addrel(int seg, targ_size_t offset, uint type,
 
     if (segdata.SDrel == null)
     {
-        segdata.SDrel = cast(OutBuffer*) calloc(1, OutBuffer.sizeof);
-        if (!segdata.SDrel)
-            err_nomem();
+        segdata.SDrel = cast(OutBuffer*) segAlloc(OutBuffer.sizeof);
     }
 
     if (segdata.SDrel.length() == 0)

@@ -1128,6 +1128,20 @@ extern (C++) struct Target
         }
         tn = tn.toBasetype();
         //printf("tn = %s\n", tn.toChars());
+        if ((isX86_64 || isAArch64) && isPOSIX)
+        {
+            // fast path: scalars that fit a register never go on the stack
+            switch (tn.ty)
+            {
+                case TY.Tvoid, TY.Tbool, TY.Tchar, TY.Twchar, TY.Tdchar,
+                     TY.Tint8, TY.Tuns8, TY.Tint16, TY.Tuns16, TY.Tint32, TY.Tuns32,
+                     TY.Tint64, TY.Tuns64, TY.Tfloat32, TY.Tfloat64,
+                     TY.Tpointer, TY.Tclass, TY.Tnull:
+                    return false;
+                default:
+                    break;
+            }
+        }
         const sz = tn.size();
         Type tns = tn;
 
