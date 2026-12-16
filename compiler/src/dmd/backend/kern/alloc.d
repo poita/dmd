@@ -76,7 +76,7 @@ __gshared long frameAnchorOff;      // offset from the stack pointer of what Sof
 /// The code of instruction v starts at code offset `at`
 void noteLine(uint v, uint at)
 {
-    pragma(inline, true);
+    static if (kernForceInline) pragma(inline, true);
     if (!dbgLines) return;
     const l = lineOf[v];
     if (l && l != lastLine)
