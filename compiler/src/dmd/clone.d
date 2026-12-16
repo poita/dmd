@@ -611,7 +611,9 @@ FuncDeclaration buildXopEquals(StructDeclaration sd, Scope* sc)
     fop.parent = sd;
     Expression e1 = new IdentifierExp(loc, Id.This);
     Expression e2 = new IdentifierExp(loc, Id.p);
-    Expression e = new EqualExp(EXP.equal, loc, e1, e2);
+    Expression e = fieldwiseEquals(sd, loc);
+    if (!e)
+        e = new EqualExp(EXP.equal, loc, e1, e2);
     fop.fbody = new ReturnStatement(loc, e);
     const errors = global.startGagging(); // Do not report errors
     Scope* sc2 = sc.push();
@@ -623,6 +625,41 @@ FuncDeclaration buildXopEquals(StructDeclaration sd, Scope* sc)
     if (global.endGagging(errors)) // if errors happened
         fop = sd.xerreq;
     return fop;
+}
+
+/* The expression `this == p` comes to for a struct without opEquals
+ * (`this.tupleof == p.tupleof`, see opOverloadEqual), built directly:
+ * `(this.f0 == p.f0) && (this.f1 == p.f1) && ...`. Null when the
+ * struct needs the general path.
+ */
+private Expression fieldwiseEquals(StructDeclaration sd, Loc loc)
+{
+    __gshared int off = -1;
+    if (off < 0)
+        off = getenv("DMD_NOFIELDWISEEQ") !is null;
+    if (off || !sd.fields.length || sd.vthis || sd.isNested() || sd.toParent2().isFuncDeclaration() || sd.aliasthis)
+        return null;
+    foreach (v; sd.fields)
+    {
+        if (v.isThisDeclaration() || v.isBitFieldDeclaration() || (v.storage_class & (STC.ref_ | STC.manifest | STC.deprecated_)) || !v.type || !v.ident)
+            return null;
+        switch (v.type.toBasetype().ty)
+        {
+            case Tbool, Tchar, Twchar, Tdchar, Tint8, Tuns8, Tint16, Tuns16, Tint32, Tuns32, Tint64, Tuns64,
+                 Tfloat32, Tfloat64, Tfloat80, Tpointer:
+                break;
+            default:
+                return null;
+        }
+    }
+    Expression result;
+    foreach (v; sd.fields)
+    {
+        auto eeq = new EqualExp(EXP.equal, loc, new DotVarExp(loc, new IdentifierExp(loc, Id.This), v, false),
+                                                new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false));
+        result = result ? new LogicalExp(loc, EXP.andAnd, result, eeq) : eeq;
+    }
+    return result;
 }
 
 /******************************************

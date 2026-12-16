@@ -1,5 +1,6 @@
 // The generated __xtoHash adds integral fields directly (no TypeInfo call);
 // the hash must equal the one the TypeInfo of each field gives.
+// The generated __xopEquals compares the fields directly (same as this.tupleof == p.tupleof).
 enum E : short { a = -5, b = 7 }
 struct S { int x; float f; long l; bool b; char c; byte by; E e; wchar w; dchar d; ushort us; ulong ul; }
 struct U { short s; double d; }
@@ -23,4 +24,11 @@ void main()
     U v = U(-1, 0.0);
     assert(typeid(U).getHash(&u) == typeid(U).getHash(&v));
     assert(typeid(U).getHash(&u) == typeid(short).getHash(&u.s) * 33 + typeid(double).getHash(&u.d));
+
+    S a = s, b = s, n = s;
+    a.f = -0.0f; b.f = 0.0f; n.f = float.nan;
+    assert(typeid(S).equals(&a, &b));
+    assert(!typeid(S).equals(&n, &n));
+    b.l++;
+    assert(!typeid(S).equals(&a, &b));
 }
