@@ -140,6 +140,7 @@ extern (C++) abstract class Expression : ASTNode
      * or `checkGC` would change
      */
     bool fastSimple;
+    bool fastNoThrow;   // fastSimple with no call: cannot throw
     }
     import dmd.common.bitfields;
     mixin(generateBitFields!(BitFields, ubyte));

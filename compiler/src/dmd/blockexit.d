@@ -84,7 +84,7 @@ int blockExit(Statement s, FuncDeclaration func, ErrorSink eSink)
         void visitExp(ExpStatement s)
         {
             result = BE.fallthru;
-            if (!s.exp)
+            if (!s.exp || s.exp.fastNoThrow)
                 return;
 
             if (s.exp.op == EXP.halt)

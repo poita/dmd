@@ -502,7 +502,9 @@ private extern(C++) final class Semantic3Visitor : Visitor
 
                     stc |= fparam.storageClass & (STC.IOR | STC.return_ | STC.scope_ | STC.lazy_ | STC.final_ | STC.TYPECTOR | STC.nodtor | STC.returnScope | STC.register);
                     v.storage_class = stc;
-                    v.dsymbolSemantic(sc2);
+                    import dmd.fsem : fastParam;
+                    if (!fastParam(v, sc2))
+                        v.dsymbolSemantic(sc2);
                     if (!sc2.insert(v))
                     {
                         eSink.error(funcdecl.loc, "%s `%s` parameter `%s.%s` is already defined", funcdecl.kind, funcdecl.toPrettyChars, funcdecl.toErrMsg(), v.toErrMsg());
@@ -926,6 +928,19 @@ private extern(C++) final class Semantic3Visitor : Visitor
                             }
                         }
 
+                        /* a scalar the fast typer typed exactly as the return type
+                         * needs no conversion, folding or GC check
+                         */
+                        bool fastRet = exp.type is tret && !f.isRef && exp.type.isTypeBasic() && !exp.type.mod;
+                        if (fastRet && !exp.fastSimple)
+                        {
+                            // or a mutable local, which nothing folds
+                            auto ve = exp.isVarExp();
+                            auto v = ve ? ve.var.isVarDeclaration() : null;
+                            fastRet = v && !(v.storage_class & (STC.const_ | STC.immutable_ | STC.manifest)) &&
+                                v.type is tret && v.parent is funcdecl;
+                        }
+
                         // Function returns a reference
                         if (f.isRef)
                         {
@@ -944,7 +959,10 @@ private extern(C++) final class Semantic3Visitor : Visitor
                         {
                             // if a copy constructor is present, the return type conversion will be handled by it
                             const hasCopyCtor = exp.type.ty == Tstruct && (cast(TypeStruct)exp.type).sym.hasCopyCtor;
-                            if (!hasCopyCtor || !exp.isLvalue())
+                            if (fastRet)
+                            {
+                            }
+                            else if (!hasCopyCtor || !exp.isLvalue())
                             {
                                 const errors = global.startGagging();
                                 auto implicitlyCastedExp = exp.implicitCastTo(sc3, tret);
@@ -977,7 +995,8 @@ private extern(C++) final class Semantic3Visitor : Visitor
                                 exp = implicitlyCastedExp;
                             }
 
-                            exp = exp.optimize(WANTvalue);
+                            if (!fastRet)
+                                exp = exp.optimize(WANTvalue);
 
                             /* https://issues.dlang.org/show_bug.cgi?id=10789
                              * If NRVO is not possible, all returned lvalues should call their postblits.
@@ -991,7 +1010,8 @@ private extern(C++) final class Semantic3Visitor : Visitor
                                 checkReturnEscape(*sc2, exp, false);
                         }
 
-                        exp = exp.checkGC(sc3);
+                        if (!fastRet)
+                            exp = exp.checkGC(sc3);
 
                         if (funcdecl.vresult)
                         {

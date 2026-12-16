@@ -45,7 +45,8 @@ bool fsemOn()
     {
         import core.stdc.stdlib : getenv;
         fsemState = getenv("DMD_NOFSEM") ? 2 : 1;
-        stats = getenv("DMD_FSEMSTATS") !is null;
+        if (auto st = getenv("DMD_FSEMSTATS"))
+            stats = st[0] == '2' ? 2 : 1;
         check = getenv("DMD_FSEMCHECK") !is null;
         if (stats)
         {
@@ -59,6 +60,8 @@ bool fsemOn()
 /// Set while typing a tree when it holds something `optimize` may change.
 private __gshared bool needOptimize;
 private __gshared int depth;
+private __gshared uint callsTyped;     // calls typed so far
+private __gshared bool nestedSeen;     // the generic path came back to the fast path
 
 /***************************************
  * Try to type `e` in one pass.
@@ -85,9 +88,14 @@ Expression fastSemantic(Expression e, Scope* sc)
         depth--;
         failOp = savedFailOp;
         if (nested)
+        {
             needOptimize = true;
+            nestedSeen = true;
+        }
     }
     needOptimize = false;
+    if (!nested)
+        nestedSeen = false;
     failOp = EXP.reserved;
     Expression copy = check && e.op != EXP.declaration && copyable(e) ? e.syntaxCopy() : null;
     if (copy)
@@ -98,11 +106,15 @@ Expression fastSemantic(Expression e, Scope* sc)
         else if (auto ie = e.isIndexExp())
             copy.isIndexExp().modifiable = ie.modifiable;
     }
+    const calls0 = callsTyped;
     auto r = fexp(e, sc);
     if (r && copy && r.op != EXP.error)
         r = checkResult(r, copy, sc);
-    if (r && !needOptimize && !nested && r.op != EXP.error)
+    if (r && !needOptimize && !nestedSeen && !nested && r.op != EXP.error)
+    {
         r.fastSimple = true;
+        r.fastNoThrow = callsTyped == calls0;
+    }
     if (stats)
     {
         if (r)
@@ -126,22 +138,25 @@ private Expression checkResult(Expression r, Expression copy, Scope* sc)
     const simple = !needOptimize;
     auto g = copy.expressionSemantic(sc);
     const(char)* before = g.toChars();
-    quiet = !simple;
-    bool ok = same(r, g);
-    quiet = false;
-    if (!ok && !simple)
+    bool ok;
+    if (simple)
     {
-        // the fast path left folding to optimize(): compare folded trees
-        r = r.optimize(WANTvalue);
+        // nothing will fold the fast tree: it must be the folded generic one
         g = g.optimize(WANTvalue);
         ok = same(r, g);
     }
-    if (ok && simple)
+    else
     {
-        auto go = g.optimize(WANTvalue);
-        import core.stdc.string : strcmp;
-        ok = strcmp(before, go.toChars()) == 0;
-        g = go;
+        quiet = true;
+        ok = same(r, g);
+        quiet = false;
+        if (!ok)
+        {
+            // the fast path left folding to optimize(): compare folded trees
+            r = r.optimize(WANTvalue);
+            g = g.optimize(WANTvalue);
+            ok = same(r, g);
+        }
     }
     fsemState = 1;
     if (ok)
@@ -281,7 +296,7 @@ private bool same2(Expression a, Expression b)
 /* DMD_FSEMSTATS=1: per expression kind, how often the fast path typed a tree
  * rooted there, how often it was not tried, and which kind made it give up
  */
-private __gshared bool stats;
+private __gshared int stats;
 private __gshared EXP failOp;
 private __gshared uint[3][EXP.max + 1] statCount;
 
@@ -305,7 +320,14 @@ private Expression why(int n)
 private Expression fail(Expression e)
 {
     if (failOp == EXP.reserved)
+    {
         failOp = e.op;
+        if (stats > 1)
+        {
+            import core.stdc.stdio : printf;
+            printf("FSEMFAIL %s %s\n", EXPtoString(e.op).ptr, e.toChars());
+        }
+    }
     return null;
 }
 
@@ -342,6 +364,12 @@ bool localType(Type t)
     return arithType(t) || t is Type.tbool;
 }
 
+/// A scalar type: `localType` or a small integral (which arithmetic promotes)
+bool scalarType2(Type t)
+{
+    return localType(t) || smallIntegral(t);
+}
+
 /// `t` without const/immutable, for the scalar types of `localType`.
 Type unqual(Type t)
 {
@@ -371,7 +399,7 @@ bool scalarSlice(Type t)
     if (!ta)
         return false;
     auto n = unqual(ta.next);
-    return n && localType(n);
+    return n && scalarType2(n);
 }
 
 /// Types of variables the fast path reads: scalars (possibly const),
@@ -379,7 +407,7 @@ bool scalarSlice(Type t)
 bool valueType(Type t)
 {
     if (auto u = unqual(t))
-        if (localType(u))
+        if (scalarType2(u))
             return true;
     return plainStruct(t) || scalarSlice(t);
 }
@@ -450,7 +478,7 @@ bool okField(VarDeclaration v, StructDeclaration sd)
     if (v.userAttribDecl || v.visibility.kind != Visibility.Kind.public_ || v.aliasTuple)
         return false;
     auto t = unqual(v.type);
-    return t && localType(t);
+    return t && scalarType2(t);
 }
 
 /// `e1.v` for a field `v`.
@@ -481,7 +509,7 @@ Expression varExp(IdentifierExp ie, Scope* sc)
     }
     if (!v)
         return fail(ie);
-    if (v.type.mod)
+    if (v.type.mod && expandable(v))
         needOptimize = true;    // `optimize` may replace it by its value
     auto ve = new VarExp(ie.loc, v);
     ve.type = v.type;
@@ -556,8 +584,94 @@ Expression convert(Expression e, Type t, Scope* sc)
         if (cast(long)ie.getInteger() < 0)
             return null;
     }
-    needOptimize = true;
-    return e.castTo(sc, t);
+    return foldConv(e.castTo(sc, t));
+}
+
+/* A conversion of `e` needs optimize() only if it holds a literal (const
+ * variables already ask for it when they are read)
+ */
+/// Whether optimize() may replace a read of the qualified variable `v` by
+/// its value (expandVar)
+bool expandable(VarDeclaration v)
+{
+    if (v.storage_class & STC.manifest || !v._init)
+        return true;
+    import dmd.init : ExpInitializer;
+    auto ei = v._init.isExpInitializer();
+    if (!ei || !ei.exp)
+        return true;
+    auto ae = ei.exp.isConstructExp();
+    if (!ae || !ae.e2.type)
+        return true;
+    return ae.e2.isConst() != 0 || ae.e2.op == EXP.string_;
+}
+
+/// A leaf optimize() handles by itself
+private bool leaf(Expression e)
+{
+    switch (e.op)
+    {
+    case EXP.int64, EXP.float64, EXP.variable:
+        return true;
+    case EXP.dotVariable:
+    {
+        auto e1 = e.isDotVarExp().e1;
+        return e1.op == EXP.this_ || e1.op == EXP.variable;
+    }
+    default:
+        return false;
+    }
+}
+
+Expression foldConv(Expression e)
+{
+    // a converted literal folds by itself, as optimize() would fold it
+    // (and a cast of a variable to its unqualified type is painted)
+    if (auto ce = e.isCastExp())
+    {
+        if (leaf(ce.e1))
+        {
+            const lit = ce.e1.op == EXP.int64 || ce.e1.op == EXP.float64;
+            auto r = ce.optimize(WANTvalue);
+            if (!lit && (r.op == EXP.int64 || r.op == EXP.float64))
+                needOptimize = true;    // a constant now: its parents may fold
+            return r;
+        }
+    }
+    noteConv(e);
+    return e;
+}
+
+void noteConv(Expression e)
+{
+    if (!needOptimize && hasLiteral(e))
+        needOptimize = true;
+}
+
+bool hasLiteral(Expression e)
+{
+    if (e.type && e.type.mod)
+        return true;    // optimize() paints casts of qualified values
+    switch (e.op)
+    {
+    case EXP.int64, EXP.float64:
+        return true;
+    case EXP.variable, EXP.this_:
+        return false;
+    case EXP.question:
+    {
+        auto ce = e.isCondExp();
+        return hasLiteral(ce.econd) || hasLiteral(ce.e1) || hasLiteral(ce.e2);
+    }
+    case EXP.call:
+        return true;    // (arguments; rare)
+    default:
+        if (auto be = e.isBinExp())
+            return hasLiteral(be.e1) || hasLiteral(be.e2);
+        if (auto ue = e.isUnaExp())
+            return hasLiteral(ue.e1);
+        return true;
+    }
 }
 
 /// `e1[e2]` for a slice of scalars; reuses `ie` if given.
@@ -583,7 +697,7 @@ Expression index(Loc loc, Expression e1, Expression e2, bool modifiable, IndexEx
                 return null;
         import dmd.dcast : implicitCastTo;
         e2 = e2.implicitCastTo(sc, Type.tsize_t);
-        needOptimize = true;
+        e2 = foldConv(e2);
     }
     if (!ie)
         ie = new IndexExp(loc, e1, e2);
@@ -742,12 +856,13 @@ Expression call(CallExp ce, Scope* sc)
             if (auto lit = arg.isIntegerExp())
                 if (cast(long)lit.getInteger() < 0)
                     return fail(ce);
-            needOptimize = true;    // the arguments are converted by functionParameters
+            noteConv(arg);     // functionParameters converts it
         }
         buf[i] = arg;
     }
     foreach (i; 0 .. n)
         (*ce.arguments)[i] = buf[i];
+    callsTyped++;
     auto r = fastCallCommit(ce, e1loc, f, ethis, ce.e1.loc, sc);
     if (!r)
         return null;    // (errors reported, generic path reports them again)
@@ -849,7 +964,7 @@ Expression fexp(Expression e, Scope* sc)
         auto v = ve.var.isVarDeclaration();
         if (!okVar(v, sc) || ve.type && ve.type !is v.type)
             return fail(e);
-        if (v.type.mod)
+        if (v.type.mod && expandable(v))
             needOptimize = true;
         ve.type = v.type;
         return ve;
@@ -866,7 +981,7 @@ Expression fexp(Expression e, Scope* sc)
         if (!to)
             return fail(e);
         auto e1 = fexp(ce.e1, sc);
-        if (!e1 || !localType(unqual(e1.type)))
+        if (!e1 || !unqual(e1.type) || !scalarType2(unqual(e1.type)))
             return null;
         if (unqual(e1.type) is to && e1.type !is to)
             return fail(e);     // qualifier-only cast
@@ -893,7 +1008,7 @@ Expression fexp(Expression e, Scope* sc)
         if (!e2)
             return null;
         auto u1 = unqual(e1.type), u2 = unqual(e2.type);
-        if (!u1 || !u2 || !localType(u1) || !localType(u2))
+        if (!u1 || !u2 || !scalarType2(u1) || !scalarType2(u2))
             return null;
         const bitop = e.op == EXP.and || e.op == EXP.or || e.op == EXP.xor;
         const cmp = e.op == EXP.lessThan || e.op == EXP.lessOrEqual || e.op == EXP.greaterThan ||
@@ -904,7 +1019,7 @@ Expression fexp(Expression e, Scope* sc)
         if (isLiteral(e1) && isLiteral(e2))
             return null;    // constant folding
         Type t;
-        if (e1.type is e2.type && !e1.type.mod && u1 !is Type.tbool)
+        if (e1.type is e2.type && !e1.type.mod && arithType(u1))
             t = e1.type;    // typeMerge: no conversions
         else
         {
@@ -916,7 +1031,8 @@ Expression fexp(Expression e, Scope* sc)
                 return null;    // (no errors: all operands are scalars)
             e1 = x1;
             e2 = x2;
-            needOptimize = true;
+            e1 = foldConv(e1);
+            e2 = foldConv(e2);
         }
         auto ut = unqual(t);
         if (!ut || !localType(ut) || bitop && !integralType(ut))
@@ -947,7 +1063,7 @@ Expression fexp(Expression e, Scope* sc)
         {
             import dmd.dcast : castTo;
             e2 = e2.castTo(sc, Type.tint32);
-            needOptimize = true;
+            e2 = foldConv(e2);
         }
         be.e1 = e1;
         be.e2 = e2;
@@ -1065,7 +1181,7 @@ Expression fexp(Expression e, Scope* sc)
         {
             import dmd.dcast : castTo;
             e2 = e2.castTo(sc, e1.type);
-            needOptimize = true;
+            e2 = foldConv(e2);
         }
         pe.e1 = e1;
         pe.e2 = e2;
@@ -1085,7 +1201,7 @@ Expression fexp(Expression e, Scope* sc)
         {
             import dmd.dcast : castTo;
             e2 = e2.castTo(sc, e1.type);
-            needOptimize = true;
+            e2 = foldConv(e2);
         }
         BinExp r = e.op == EXP.prePlusPlus ? new AddAssignExp(e.loc, e1, e2) : new MinAssignExp(e.loc, e1, e2);
         r.type = e1.type;
@@ -1274,10 +1390,12 @@ Expression declaration(DeclarationExp de, Scope* sc)
     Type t = declared;
     if (!t)
     {
-        // inferred from the initializer
-        if (e2.type.mod || !localType(e2.type))
+        // inferred from the initializer (`const x = c;` of a const `c` too)
+        if (e2.type.mod && !(stc & STC.const_ && e2.type.mod == MODFlags.const_))
             return why(3);
-        t = e2.type;
+        t = unqual(e2.type);
+        if (!scalarType2(t))
+            return why(3);
     }
     Type vtype = (stc & STC.const_) ? t.constOf() : t;
     if (e2.type !is vtype)
@@ -1291,7 +1409,7 @@ Expression declaration(DeclarationExp de, Scope* sc)
         }
         import dmd.dcast : implicitCastTo;
         e2 = e2.implicitCastTo(sc, vtype);
-        needOptimize = true;
+        e2 = foldConv(e2);
     }
 
     // VarDeclaration semantic
@@ -1319,6 +1437,7 @@ Expression declaration(DeclarationExp de, Scope* sc)
     auto ce = new ConstructExp(v.loc, ve, e2);
     ce.type = v.type;
     ei.exp = needOptimize ? ce.optimize(WANTvalue) : ce;
+    needOptimize = false;   // (folded here; optimize() and checkGC() do nothing more to it)
     v.semanticRun = PASS.semanticdone;
     if (sc.scopesym && !sc.scopesym.isAggregateDeclaration())
     {
@@ -1338,4 +1457,102 @@ Expression declaration(DeclarationExp de, Scope* sc)
     v.semanticRun = PASS.semantic2done;
     de.type = Type.tvoid;
     return de;
+}
+
+/***************************************
+ * VarDeclaration semantic for a by-value parameter of a basic arithmetic
+ * type (semantic3 declares every parameter this way).
+ * Returns: false if `v` needs the generic path.
+ */
+public bool fastParam(VarDeclaration v, Scope* sc)
+{
+    import dsem = dmd.dsymbolsem;
+    import dmd.globals : global;
+    import tsem = dmd.typesem;
+
+    if (!fsemOn() || !sc || sc.inunion || sc.inCfile || v._scope || v._init || v.semanticRun != PASS.initial)
+        return false;
+    const stc = v.storage_class & ~STC.temp;
+    if (stc != STC.parameter && stc != (STC.parameter | STC.ref_))
+        return false;
+    if ((sc.stc & ~(STC.synchronized_ | STC.override_ | STC.abstract_ | STC.final_)) != STC.none)
+        return false;
+    auto t = v.type;
+    if (!t || !t.deco)
+        return false;
+    // a basic scalar, a slice of them, or (by ref) a plain struct
+    static bool basic(Type t)
+    {
+        auto tb = t.isTypeBasic();
+        import dmd.typesem : isIntegral, isReal;
+        return tb && tb.ty != Tvoid && (tb.isIntegral() || tb.isReal() || tb.ty == Tbool);
+    }
+    if (t.mod & ~MODFlags.const_)
+        return false;
+    if (stc & STC.ref_)
+    {
+        if (!plainStruct(t))
+            return false;
+    }
+    else if (!(basic(t) && !t.mod || t.isTypeDArray() && basic(t.isTypeDArray().next)))
+        return false;
+
+    VarDeclaration twin;
+    if (check)
+    {
+        twin = new VarDeclaration(v.loc, v.type, v.ident, null);
+        twin.storage_class = v.storage_class;
+        twin.parent = v.parent;
+        dsem.dsymbolSemantic(twin, sc);
+    }
+
+    v.sequenceNumber = global.varSequenceNumber++;
+    v.maybeScope = true;
+    if (t.mod)
+        v.storage_class |= STC.const_;      // reflect the type
+    v.userAttribDecl = sc.userAttribDecl;
+    v.cppnamespace = sc.namespace;
+    v._linkage = sc.linkage;
+    v.visibility = sc.visibility;
+    v.alignment = dsem.alignment(sc);
+    if (!v.originalType)
+        v.originalType = t;     // syntaxCopy of these types is the type itself
+    if (v.alignment.isDefault())
+        v.alignment = tsem.alignment(t);
+    v.parent = sc.parent;
+    v.isdataseg = 2;        // as isDataseg() caches it for a parameter
+    v.semanticRun = PASS.semanticdone;
+    if (sc.scopesym && !sc.scopesym.isAggregateDeclaration())
+    {
+        for (ScopeDsymbol sym = sc.scopesym; sym && v.endlinnum == 0;
+             sym = sym.parent ? sym.parent.isScopeDsymbol() : null)
+            v.endlinnum = sym.endlinnum;
+    }
+
+    if (twin)
+    {
+        import core.stdc.stdio : fprintf, stderr;
+        const size = typeid(VarDeclaration).initializer.length;
+        auto a = cast(ubyte*) cast(void*) v;
+        auto b = cast(ubyte*) cast(void*) twin;
+        const seq = cast(size_t)(cast(ubyte*)&v.sequenceNumber - a);
+        __gshared bool shown;
+        if (!shown)
+        {
+            shown = true;
+            fprintf(stderr, "offsets: ident %d parent %d loc %d semanticRun %d type %d storage %d\n",
+                cast(int)(cast(ubyte*)&v.ident - a), cast(int)(cast(ubyte*)&v.parent - a), cast(int)(cast(ubyte*)&v.loc - a),
+                0, cast(int)(cast(ubyte*)&v.type - a), cast(int)(cast(ubyte*)&v.storage_class - a));
+        }
+        foreach (i; 0 .. size)
+        {
+            if (i >= seq && i < seq + v.sequenceNumber.sizeof)
+                continue;
+            if (a[i] != b[i])
+            {
+                fprintf(stderr, "FSEMCHECK %s: parameter `%s` differs at byte %d (%02x vs %02x)\n", v.loc.toChars(), v.toChars(), cast(int)i, a[i], b[i]);
+            }
+        }
+    }
+    return true;
 }
