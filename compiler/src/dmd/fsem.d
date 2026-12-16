@@ -508,7 +508,7 @@ StructDeclaration plainStruct(Type t)
     if (!ts)
         return null;
     auto sd = ts.sym;
-    if (sd.semanticRun < PASS.semanticdone || sd.errors || sd.aliasthis || sd.sizeok != Sizeok.done)
+    if (sd.semanticRun < PASS.semanticdone || sd.errors || sd.sizeok != Sizeok.done)
         return null;
     return sd;
 }
@@ -546,7 +546,7 @@ ClassDeclaration plainClass(Type t)
         return null;
     auto cd = tc.sym;
     if (cd.isInterfaceDeclaration() || cd.classKind != ClassKind.d || cd.semanticRun < PASS.semanticdone ||
-        cd.errors || cd.aliasthis || cd.sizeok != Sizeok.done)
+        cd.errors || cd.sizeok != Sizeok.done)
         return null;
     return cd;
 }
@@ -1030,6 +1030,7 @@ Expression call(CallExp ce, Scope* sc)
     FuncDeclaration f;
     Expression ethis;
     Loc e1loc = ce.e1.loc;
+    Loc dotloc = ce.e1.loc;
     if (auto ie = ce.e1.isIdentifierExp())
     {
         if (ie.rvalue)
@@ -1050,7 +1051,20 @@ Expression call(CallExp ce, Scope* sc)
             s = ad.aliassym;
         }
         f = s.isFuncDeclaration();
-        if (!f || f.needThis() || f.isNested())
+        if (f && f.needThis() && !f.isNested())
+        {
+            // `f(args)` of a member function in a member function: `this.f(args)`
+            // (CallExp semantic supplies `this` at the call's location)
+            auto te = thisExp(ce.loc, sc);
+            auto sd = te ? plainStruct(te.type) : null;
+            if (!sd || sd.isNested())
+                return fail(ce, "method with implicit this");
+            if (auto why = methodWhy(f, te, sd, sc))
+                return fail(ce, why);
+            ethis = te;
+            dotloc = ce.loc;
+        }
+        else if (!f || f.needThis() || f.isNested())
             return fail(ce, stats ? calleeWhy(s) : null);
     }
     else if (auto die = ce.e1.isDotIdExp())
@@ -1069,16 +1083,8 @@ Expression call(CallExp ce, Scope* sc)
         f = s ? s.isFuncDeclaration() : null;
         if (!f || f.toParent() !is sd || !f.needThis() || f.isNested())
             return fail(ce, !s ? "method not found (ufcs/alias this)" : !s.isFuncDeclaration() ? "member not function" : s.isFuncDeclaration().toParent() !is sd ? "inherited/mixin method" : "static/nested method");
-        // the method's `this` qualifier must take e1's
-        const fmod = f.type.mod;
-        const emod = e1.type.mod;
-        if (!(fmod == emod || fmod == MODFlags.const_ && (emod == 0 || emod == MODFlags.immutable_)))
-            return fail(ce, "this qualifier");
-        if (f.isCtorDeclaration() || f.isDtorDeclaration() || f.isPostBlitDeclaration() ||
-            f.isInvariantDeclaration() || f.isStatic() || !f.vthis && f.semanticRun < PASS.semantic3done && false)
-            return fail(ce, "special member");
-        if (sc.func.isInvariantDeclaration())
-            return fail(ce, "in invariant");
+        if (auto why = methodWhy(f, e1, sd, sc))
+            return fail(ce, why);
         ethis = e1;
     }
     else
@@ -1171,12 +1177,30 @@ Expression call(CallExp ce, Scope* sc)
     foreach (i; 0 .. n)
         (*ce.arguments)[i] = buf[i];
     callsTyped++;
-    auto r = fastCallCommit(ce, e1loc, f, ethis, ce.e1.loc, sc);
+    auto r = fastCallCommit(ce, e1loc, f, ethis, dotloc, sc);
     if (!r)
         return null;    // (errors reported, generic path reports them again)
     if (r !is ce)
         needOptimize = true;
     return r;
+}
+
+/// Why the fast path does not call method `f` of `sd` on `e1`, or null
+const(char)* methodWhy(FuncDeclaration f, Expression e1, StructDeclaration sd, Scope* sc)
+{
+    if (f.toParent() !is sd || !f.needThis() || f.isNested())
+        return "inherited/mixin/static method";
+    // the method's `this` qualifier must take e1's
+    const fmod = f.type.mod;
+    const emod = e1.type.mod;
+    if (!(fmod == emod || fmod == MODFlags.const_ && (emod == 0 || emod == MODFlags.immutable_)))
+        return "this qualifier";
+    if (f.isCtorDeclaration() || f.isDtorDeclaration() || f.isPostBlitDeclaration() ||
+        f.isInvariantDeclaration() || f.isStatic())
+        return "special member";
+    if (sc.func.isInvariantDeclaration())
+        return "in invariant";
+    return null;
 }
 
 /// Why the callee symbol is not a plain function (stats only)
@@ -1207,8 +1231,10 @@ Expression lvalue(Expression e, Scope* sc)
     }
     if (auto ae = e.isArrayExp())
     {
-        // element of a slice of mutable scalars
-        if (!ae.arguments || ae.arguments.length != 1 || (*ae.arguments)[0].op == EXP.interval)
+        // element of a slice of mutable scalars (not in constructors, where the
+        // first assignment to an element of a field's static array constructs it)
+        if (!ae.arguments || ae.arguments.length != 1 || (*ae.arguments)[0].op == EXP.interval ||
+            sc.func.isCtorDeclaration() || sc.func.isPostBlitDeclaration() || sc.func.isDtorDeclaration())
             return null;
         auto r = index(ae.loc, ae.e1, (*ae.arguments)[0], true, null, sc);
         if (!r || r.type.mod || !localType(r.type))
