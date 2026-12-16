@@ -1054,7 +1054,16 @@ struct Direct
         return tb.ty == Tstruct || tb.ty == Tsarray ? Type_toCtype(t) : null;
     }
 
-    static TI ti(Type t) { return tinfo(totym(t), typeOf(t)); }
+    static TI ti(Type t)
+    {   // a direct-mapped cache: types repeat a lot, and totym + tinfo is a long way round
+        __gshared Type[1024] cacheT;
+        __gshared TI[1024] cacheI;
+        const h = (cast(size_t) cast(void*) t >> 4) & 1023;
+        if (cacheT[h] is t) return cacheI[h];
+        const r = tinfo(totym(t), typeOf(t));
+        cacheT[h] = t; cacheI[h] = r;
+        return r;
+    }
 
     static ubyte kty(Type t) { return ti(t).ty; }
 
