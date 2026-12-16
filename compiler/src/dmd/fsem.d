@@ -22,6 +22,7 @@ module dmd.fsem;
 import dmd.astenums;
 import dmd.declaration;
 import dmd.dscope;
+import dmd.id : Id;
 import dmd.dsymbol;
 import dmd.dsymbolsem : search;
 import dmd.aggregate;
@@ -434,11 +435,13 @@ bool okVar(VarDeclaration v, Scope* sc)
 /// The local variable an identifier names, or null.
 VarDeclaration localVar(IdentifierExp ie, Scope* sc)
 {
-    if (ie.rvalue)
-        return null;
+    if (ie.rvalue || ie.ident == Id.dollar)
+        return null;    // (`$` is the length of the array the generic path is indexing)
     Dsymbol scopesym;
     Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
-    if (!s || s.errors || scopesym.isWithScopeSymbol())
+    // the generic path searches again if this gives up: let it reuse the result
+    cache = SearchCache(ie, sc, s, scopesym, symtabEpoch);
+    if (!s || s.errors || scopesym.isWithScopeSymbol() || scopesym.isArrayScopeSymbol())
         return null;
     auto v = s.isVarDeclaration();
     if (v && v.isField() && !(v.storage_class & STC.static_))
@@ -739,6 +742,7 @@ Expression call(CallExp ce, Scope* sc)
             return fail(ce);
         Dsymbol scopesym;
         Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
+        cache = SearchCache(ie, sc, s, scopesym, symtabEpoch);
         if (!s || s.errors || scopesym.isWithScopeSymbol())
             return fail(ce);
         f = s.isFuncDeclaration();
@@ -1464,6 +1468,31 @@ Expression declaration(DeclarationExp de, Scope* sc)
  * type (semantic3 declares every parameter this way).
  * Returns: false if `v` needs the generic path.
  */
+private struct SearchCache
+{
+    IdentifierExp ie;
+    Scope* sc;
+    Dsymbol s, scopesym;
+    uint epoch;
+}
+private __gshared SearchCache cache;
+
+/***************************************
+ * `sc.search(ie.ident)` for the generic IdentifierExp semantic: the result
+ * the fast path found for the same expression and scope if no symbol table
+ * changed since.
+ */
+public Dsymbol searchIdent(IdentifierExp ie, Scope* sc, out Dsymbol scopesym)
+{
+    if (cache.ie is ie && cache.sc is sc && cache.epoch == symtabEpoch)
+    {
+        cache.ie = null;
+        scopesym = cache.scopesym;
+        return cache.s;
+    }
+    return sc.search(ie.loc, ie.ident, scopesym);
+}
+
 public bool fastParam(VarDeclaration v, Scope* sc)
 {
     import dsem = dmd.dsymbolsem;

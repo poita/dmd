@@ -1139,6 +1139,7 @@ public:
 
     void importScope(Dsymbol s, Visibility visibility) nothrow
     {
+        symtabEpoch++;
         //printf("%s.ScopeDsymbol::importScope(%s, %d)\n", toChars(), s.toChars(), visibility);
         // No circular or redundant import's
         if (s != this)
@@ -1523,6 +1524,10 @@ extern (C++) final class AliasAssign : Dsymbol
     }
 }
 
+/// Counts changes to symbol tables and import lists (a scope search
+/// result can be reused while it is unchanged)
+__gshared uint symtabEpoch;
+
 /***********************************************************
  * Table of Dsymbol's
  */
@@ -1554,6 +1559,7 @@ extern (C++) final class DsymbolTable : RootObject
     void update(Dsymbol s)
     {
         *tab.getLvalue(s.ident) = s;
+        symtabEpoch++;
     }
 
     /**************************
@@ -1583,6 +1589,7 @@ extern (C++) final class DsymbolTable : RootObject
         if (*ps)
             return null; // already in table
         *ps = s;
+        symtabEpoch++;
         return s;
     }
 

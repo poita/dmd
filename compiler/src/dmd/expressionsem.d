@@ -5619,7 +5619,8 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
         }
 
         Dsymbol scopesym;
-        Dsymbol s = sc.search(exp.loc, exp.ident, scopesym);
+        import dmd.fsem : searchIdent;
+        Dsymbol s = searchIdent(exp, sc, scopesym);
         if (s)
         {
             if (s.errors)
