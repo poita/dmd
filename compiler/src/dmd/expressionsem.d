@@ -2876,7 +2876,17 @@ Lagain:
         if (v.needThis() && hasThis(sc))
             e = new DotVarExp(loc, new ThisExp(loc), v);
         else
-            e = new VarExp(loc, v);
+        {
+            auto ve = new VarExp(loc, v);
+            // fast path: what VarExp semantic comes to for a variable of the
+            // current function (or scope) whose type is done
+            if (v.parent is sc.parent && v.type.deco)
+            {
+                ve.type = v.type;
+                return ve;
+            }
+            e = ve;
+        }
         e = e.expressionSemantic(sc);
         return e;
     }

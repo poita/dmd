@@ -275,6 +275,23 @@ package void setLengthVarIfKnown(VarDeclaration lengthVar, Type type)
 Expression optimize(Expression e, int result, bool keepLvalue = false)
 {
     //printf("optimize() e: %s result: %d keepLvalue %d\n", e.toChars(), result, keepLvalue);
+    // fast paths: leaves the loop below leaves alone
+    switch (e.op)
+    {
+        case EXP.int64, EXP.float64, EXP.null_, EXP.this_, EXP.string_:
+            return e;
+        case EXP.variable:
+            // a variable that is neither const, immutable nor a manifest constant and has no destructor
+            if (auto v = (cast(VarExp) e).var.isVarDeclaration())
+            {
+                if (v.type && !(v.storage_class & (STC.const_ | STC.immutable_ | STC.manifest)) && !v.edtor &&
+                    (v.originalType || v.semanticRun >= PASS.semanticdone))
+                    return e;
+            }
+            break;
+        default:
+            break;
+    }
     auto eSink = global.errorSink;
     Expression ret = e;
 
