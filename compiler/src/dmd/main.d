@@ -172,6 +172,12 @@ private:
  */
 private int tryMain(const(char)[][] argv, out Param params)
 {
+    {
+        // the front-end inliner's bookkeeping of the calls semantic finds
+        import dmd.inline : noteCall;
+        import dmd.nestedfunc : noteCallHook;
+        noteCallHook = &noteCall;
+    }
     { import dmd.templatesem : feStatOn; import core.stdc.stdlib : getenv; feStatOn = getenv("DMD_FESTAT") !is null;
       import dmd.templatesem : deduceCacheOff; deduceCacheOff = getenv("DMD_NODEDUCECACHE") !is null; }
     import dmd.common.charactertables;
@@ -698,6 +704,11 @@ private int tryMain(const(char)[][] argv, out Param params)
     timeTraceBeginEvent(TimeTraceEventType.inlineGeneral);
     scope (exit) timeTraceEndEvent(TimeTraceEventType.inlineGeneral);
 
+    {
+        import dmd.backend.arm.lir : newCodegenEnabled;
+        import dmd.inline : newCodegenOn;
+        newCodegenOn = newCodegenEnabled();
+    }
     // Scan for modules with always inline functions
     foreach (m; modules)
     {
@@ -717,7 +728,7 @@ private int tryMain(const(char)[][] argv, out Param params)
         /* With the backend kernel, which inlines the rest, the front end only inlines the functions
          * that reach the frame of a function they are nested in (DMD_KERN_OLDINLINE=1: all)
          */
-        import dmd.inline : kernelInlining;
+        import dmd.glue.tocsym : kernelInlining;
         feInlineNestedOnly = getenv("DMD_FEINLINE_NESTED") !is null || kernelInlining();
         // Scan for functions to inline
         foreach (m; modules)

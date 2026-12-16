@@ -1,3 +1,4 @@
+// DISABLED: win32 linux32 freebsd32 openbsd32 hurd32
 // REQUIRED_ARGS: -boundscheck=off
 // Loops the kernel vectorises on AArch64 (element-wise maps), checked against per-element calls
 

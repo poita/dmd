@@ -6,7 +6,7 @@ struct S
     int[] arr;
     float[] fs;
     int last() { return arr[$ - 1]; }
-    int lastU() const { return arr[$ - 1LU]; }
+    int lastU() const { return arr[$ - size_t(1)]; }
     float lastF() { return fs[$ - 1] + fs[0]; }
     void setLast(int v) { arr[$ - 1] = v; }
 }

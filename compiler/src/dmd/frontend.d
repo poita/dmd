@@ -204,12 +204,12 @@ void deinitializeDMD()
     // caches of the compile-speed work that hold declarations of this session
     import dmd.clone : deinitializeCloneCaches;
     import dmd.fsem : deinitializeFsem;
-    import dmd.inline : deinitializeInlineCaches;
+    import dmd.nestedfunc : deinitializeNestedFunctions;
     import dmd.semantic3 : deinitializeRTInfoShortcut;
     import dmd.templatesem : deinitializeDeduceCache;
     deinitializeCloneCaches();
     deinitializeFsem();
-    deinitializeInlineCaches();
+    deinitializeNestedFunctions();
     deinitializeRTInfoShortcut();
     deinitializeDeduceCache();
 }
