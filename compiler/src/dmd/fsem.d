@@ -27,11 +27,12 @@ import dmd.dsymbol;
 import dmd.dsymbolsem : search;
 import dmd.aggregate;
 import dmd.dstruct;
+import dmd.dclass;
 import dmd.func;
 import dmd.funcsem : isVirtual;
 import dmd.expression;
 import dmd.mtype;
-import dmd.typesem : mutableOf, constOf, addMod, toBasetype;
+import dmd.typesem : mutableOf, constOf, addMod, toBasetype, nextOf;
 import dmd.tokens;
 import dmd.hdrgen : EXPtoString;
 import dmd.location;
@@ -74,7 +75,7 @@ private __gshared bool nestedSeen;     // the generic path came back to the fast
 Expression fastSemantic(Expression e, Scope* sc)
 {
     if (!sc || !sc.func || sc.intypeof || sc.condition || sc.inCfile || sc.parent !is sc.func ||
-        sc.contract != Contract.none || skipInstances && inInstance(sc.func))
+        sc.contract != Contract.none || inInstance(sc.func))
     {
         if (stats)
             note(e.op, 1);
@@ -117,7 +118,7 @@ Expression fastSemantic(Expression e, Scope* sc)
     auto r = fexp(e, sc);
     if (r && copy && r.op != EXP.error)
         r = checkResult(r, copy, sc);
-    if (r && !needOptimize && !nestedSeen && !nested && r.op != EXP.error)
+    if (r && !needOptimize && !nestedSeen && !nested && r.op != EXP.error && (kindTab[r.type.ty] || r.type.ty == Tvoid))
     {
         r.fastSimple = true;
         r.fastNoThrow = callsTyped == calls0;
@@ -149,14 +150,15 @@ bool fsemWorth(Expression e)
     case EXP.dotVariable:
     {
         auto v = e.isDotVarExp().var.isVarDeclaration();
-        return v && v.type && valueType(v.type);
+        return v && v.type && readType(v.type);
     }
     default:
         return true;
     }
 }
 
-/// Whether fd is in a template instance (cached for the last function asked)
+/// Whether the fast path skips the body of fd: template instances (unless
+/// DMD_FSEMINST=1) (cached for the last function asked)
 private bool inInstance(FuncDeclaration fd)
 {
     __gshared FuncDeclaration lastFd;
@@ -164,7 +166,7 @@ private bool inInstance(FuncDeclaration fd)
     if (fd !is lastFd)
     {
         lastFd = fd;
-        lastIn = fd.isInstantiated() !is null;
+        lastIn = skipInstances && fd.isInstantiated() !is null;
     }
     return lastIn;
 }
@@ -536,13 +538,57 @@ bool valueType(Type t)
     return plainStruct(t) || scalarSlice(t);
 }
 
+/// A class the fast path reads fields of through a reference
+ClassDeclaration plainClass(Type t)
+{
+    auto tc = t.isTypeClass();
+    if (!tc)
+        return null;
+    auto cd = tc.sym;
+    if (cd.isInterfaceDeclaration() || cd.classKind != ClassKind.d || cd.semanticRun < PASS.semanticdone ||
+        cd.errors || cd.aliasthis || cd.sizeok != Sizeok.done)
+        return null;
+    return cd;
+}
+
+/// The struct or class whose fields `e1.v` reads, for a receiver of type `t`
+AggregateDeclaration plainAgg(Type t)
+{
+    if (t.mod & (MODFlags.shared_ | MODFlags.wild))
+        return null;
+    if (auto sd = plainStruct(t))
+        return sd;
+    return plainClass(t);
+}
+
+/// Types the fast path reads (as an operand of something it types): the
+/// value types, slices, static arrays of them, class references, pointers
+bool readType(Type t)
+{
+    if (t.mod & (MODFlags.shared_ | MODFlags.wild))
+        return false;
+    if (valueType(t))
+        return true;
+    switch (t.ty)
+    {
+    case Tarray, Tpointer:
+        return !(t.nextOf().mod & (MODFlags.shared_ | MODFlags.wild));
+    case Tsarray:
+        return readType(t.nextOf());
+    case Tclass:
+        return plainClass(t) !is null;
+    default:
+        return false;
+    }
+}
+
 /// Whether `v` is a local scalar variable of the function being compiled
 /// that the fast path may read.
 bool okVar(VarDeclaration v, Scope* sc)
 {
     if (!v || v.parent !is sc.parent || !v.type || v.semanticRun < PASS.semanticdone || v.errors)
         return false;
-    if (!valueType(v.type))
+    if (!readType(v.type))
         return false;
     if (v.storage_class & (STC.templateparameter | STC.manifest | STC.out_ | STC.lazy_ |
                            STC.deprecated_ | STC.disable | STC.system | STC.field | STC.shared_ | STC.gshared |
@@ -632,7 +678,17 @@ Expression thisExp(Loc loc, Scope* sc)
     auto fd = sc.func;
     if (!fd.vthis || fd.isNested() || !fd.isThis())
         return null;
-    auto sd = fd.isMemberLocal() ? fd.isMemberLocal().isStructDeclaration() : null;
+    auto ad = fd.isMemberLocal();
+    if (auto cd = ad ? ad.isClassDeclaration() : null)
+    {
+        if (cd.isNested() || !plainClass(cd.type) || fd.vthis.type.mod & (MODFlags.shared_ | MODFlags.wild))
+            return null;
+        auto te = new ThisExp(loc);
+        te.var = fd.vthis;
+        te.type = fd.vthis.type;
+        return te;
+    }
+    auto sd = ad ? ad.isStructDeclaration() : null;
     if (!sd || sd.isNested() || !plainStruct(sd.type))
         return null;
     auto te = new ThisExp(loc);
@@ -642,16 +698,31 @@ Expression thisExp(Loc loc, Scope* sc)
 }
 
 /// A field of a struct the fast path reads: a scalar of a plain struct.
-bool okField(VarDeclaration v, StructDeclaration sd, Scope* sc)
+bool okField(VarDeclaration v, AggregateDeclaration ad, Scope* sc)
 {
-    if (!v.isField() || v.toParent() !is sd || v.isBitFieldDeclaration() || !v.type || v.errors ||
+    if (!v.isField() || !fieldOf(v, ad) || v.isBitFieldDeclaration() || !v.type || v.errors ||
         v.semanticRun < PASS.semanticdone)
         return false;
     if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
         return false;
     if (v.userAttribDecl || v.aliasTuple || sc && !fieldVisible(v, sc))
         return false;
-    return valueType(v.type);
+    return readType(v.type);
+}
+
+/// Whether `v` is declared in `ad` (or, for a class, in a base class)
+bool fieldOf(VarDeclaration v, AggregateDeclaration ad)
+{
+    auto p = v.toParent();
+    if (p is ad)
+        return true;
+    if (!ad)
+        return false;
+    if (auto cd = ad.isClassDeclaration())
+        for (auto b = cd.baseClass; b; b = b.baseClass)
+            if (p is b)
+                return true;
+    return false;
 }
 
 /// Whether field `v` may be accessed from `sc` (D's private and package
@@ -678,9 +749,9 @@ bool symVisible(Declaration v, Scope* sc)
 }
 
 /// Why okField turns `v` down (stats only)
-const(char)* fieldWhy(VarDeclaration v, StructDeclaration sd, Scope* sc)
+const(char)* fieldWhy(VarDeclaration v, AggregateDeclaration sd, Scope* sc)
 {
-    if (!v.isField() || v.toParent() !is sd) return "not a field of it";
+    if (!v.isField() || !fieldOf(v, sd)) return "not a field of it";
     if (v.isBitFieldDeclaration()) return "bit field";
     if (!v.type || v.errors || v.semanticRun < PASS.semanticdone) return "not analysed";
     if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
@@ -702,7 +773,7 @@ Expression dotVar(Loc loc, Expression e1, VarDeclaration v)
 Expression fieldExp(IdentifierExp ie, VarDeclaration v, Scope* sc)
 {
     auto te = thisExp(ie.loc, sc);
-    if (!te || !okField(v, plainStruct(te.type), sc))
+    if (!te || !okField(v, plainAgg(te.type), sc))
         return null;
     return dotVar(ie.loc, te, v);
 }
@@ -892,8 +963,10 @@ Expression index(Loc loc, Expression e1, Expression e2, bool modifiable, IndexEx
     e1 = fexp(e1, sc);
     if (!e1)
         return null;
-    if (!scalarSlice(e1.type) || e1.op != EXP.variable && e1.op != EXP.dotVariable)
-        return fail(e1);
+    const tya = e1.type.ty;
+    if (tya != Tarray && tya != Tsarray || !readType(e1.type.nextOf()) ||
+        e1.op != EXP.variable && e1.op != EXP.dotVariable)
+        return fail(e1, "indexed", stats ? typeKind(e1.type) : null);
     e2 = fexp(e2, sc);
     if (!e2)
         return null;
@@ -919,7 +992,23 @@ Expression index(Loc loc, Expression e1, Expression e2, bool modifiable, IndexEx
         ie.e2 = e2;
     }
     ie.modifiable = modifiable;
-    ie.type = e1.type.isTypeDArray().next;
+    ie.type = e1.type.nextOf();
+    if (auto tsa = e1.type.isTypeSArray())
+    {
+        // as IndexExp semantic: the index is folded, and proven in bounds if it can be
+        import dmd.intrange : IntRange, SignExtendedNumber;
+        import dmd.dcast : getIntRange;
+        import dmd.expressionsem : toInteger;
+        const length = tsa.dim.toInteger();
+        if (!length)
+            return null;
+        ie.e2 = ie.e2.optimize(WANTvalue);
+        if (auto lit = ie.e2.isIntegerExp())
+            if (lit.getInteger() >= length)
+                return null;    // (optimize() reports it)
+        auto bounds = IntRange(SignExtendedNumber(0), SignExtendedNumber(length - 1));
+        ie.indexIsInBounds |= bounds.contains(getIntRange(ie.e2));
+    }
     return ie;
 }
 
@@ -1464,7 +1553,7 @@ private Expression fexpImpl(Expression e, Scope* sc)
         auto e1 = fexp(dve.e1, sc);
         if (!e1)
             return null;
-        auto sd = plainStruct(e1.type);
+        auto sd = plainAgg(e1.type);
         if (!sd)
             return fail(e, "receiver", stats ? typeKind(e1.type) : null);
         // (a resolved DotVarExp gets no access check: the generic path or the
@@ -1523,13 +1612,29 @@ private Expression fexpImpl(Expression e, Scope* sc)
         auto e1 = fexp(die.e1, sc);
         if (!e1)
             return null;
-        if (scalarSlice(e1.type) && die.ident == Id.length)
+        if (e1.type.ty == Tarray && die.ident == Id.length)
         {
             auto le = new ArrayLengthExp(die.loc, e1);
             le.type = Type.tsize_t;
             return le;
         }
-        auto sd = plainStruct(e1.type);
+        if (e1.type.ty == Tsarray && die.ident == Id.length &&
+            (e1.op == EXP.variable || e1.op == EXP.dotVariable || e1.op == EXP.this_))
+        {
+            import dmd.expressionsem : toInteger;
+            needOptimize = true;    // (as the generic path, which gives the dimension)
+            return new IntegerExp(die.loc, e1.type.isTypeSArray().dim.toInteger(), Type.tsize_t);
+        }
+        if (auto tp = e1.type.isTypePointer())
+        {
+            // `p.v` is `(*p).v`
+            if (!plainStruct(tp.next) || tp.next.mod & (MODFlags.shared_ | MODFlags.wild))
+                return fail(e, "receiver", "pointer");
+            auto pe = new PtrExp(die.loc, e1);
+            pe.type = tp.next;
+            e1 = pe;
+        }
+        auto sd = plainAgg(e1.type);
         if (!sd)
             return fail(e, "receiver", stats ? typeKind(e1.type) : null);
         auto s = sd.search(die.loc, die.ident);
