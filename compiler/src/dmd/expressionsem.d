@@ -16073,14 +16073,20 @@ private bool expressionSemanticDone(Expression e)
 {
     // Usually, Expression.type gets set by expressionSemantic and is `null` beforehand
     // There are some exceptions however:
-    return e.type !is null && !(
-        e.isRealExp() // type sometimes gets set already before semantic
-        || e.isTypeExp() // stores its type in the Expression.type field
-        || e.isCompoundLiteralExp() // stores its `(type) {}` in type field, gets rewritten to struct literal
-        || e.isVarExp() // type sometimes gets set already before semantic
-        || (e.isAssocArrayLiteralExp() && // semanticTypeInfo not run during initialization
-            (!e.type.vtinfo || !e.isAssocArrayLiteralExp().lowering))
-    );
+    if (e.type is null)
+        return false;
+    switch (e.op)
+    {
+        case EXP.float64:           // type sometimes gets set already before semantic
+        case EXP.type:              // stores its type in the Expression.type field
+        case EXP.compoundLiteral:   // stores its `(type) {}` in type field, gets rewritten to struct literal
+        case EXP.variable:          // type sometimes gets set already before semantic
+            return false;
+        case EXP.assocArrayLiteral: // semanticTypeInfo not run during initialization
+            return e.type.vtinfo && e.isAssocArrayLiteralExp().lowering;
+        default:
+            return true;
+    }
 }
 
 // entrypoint for semantic ExpressionSemanticVisitor

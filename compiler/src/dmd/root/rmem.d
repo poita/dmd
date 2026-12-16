@@ -365,12 +365,10 @@ private extern(C) pragma(crt_constructor) void register_bump_gc()
  */
 private __gshared const(void)*[4096] profTi;
 private __gshared ulong[4096] profBytes, profCount;
-private __gshared int profOn = -1;
+private __gshared int profOn = 0;  // set from DMD_ALLOCPROF when BumpPointerGC starts
 private void profNote(const TypeInfo ti, size_t size) nothrow @nogc
 {
     import core.stdc.stdlib : getenv;
-    if (profOn < 0)
-        profOn = getenv("DMD_ALLOCPROF") !is null;
     if (!profOn)
         return;
     size_t h = (cast(size_t) cast(void*) ti >> 4) & 4095;
@@ -409,6 +407,8 @@ class BumpPointerGC : GCInterface
         assert(init.length == buf.length);
         auto instance = cast(BumpPointerGC) memcpy(buf.ptr, init.ptr, init.length);
         instance.__ctor();
+        import core.stdc.stdlib : getenv;
+        profOn = getenv("DMD_ALLOCPROF") !is null;
         return instance;
     }
 
@@ -493,7 +493,7 @@ class BumpPointerGC : GCInterface
         version (none)
             assert(ti, "unexpected malloc, this usually happens for closure allocations");
         allocated += size;
-        profNote(ti, size);
+        if (profOn) profNote(ti, size);
         return _allocmemoryNoFree(size, determineAlignment(bits));
     }
 
@@ -502,7 +502,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.qalloc(size, bits, ti);
         allocated += size;
-        profNote(ti, size);
+        if (profOn) profNote(ti, size);
         GC.BlkInfo bi;
         bi.base = _allocmemoryNoFree(size, determineAlignment(bits));
         bi.size = size;
@@ -514,7 +514,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.calloc(size, bits, ti);
         allocated += size;
-        profNote(ti, size);
+        if (profOn) profNote(ti, size);
         void* p = _allocmemoryNoFree(size, determineAlignment(bits));
         memset(p, 0, size);
         return p;
