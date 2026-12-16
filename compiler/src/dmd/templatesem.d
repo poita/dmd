@@ -8702,7 +8702,7 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     deduceMisses++;
     const key = b[].idup;
     auto de = new DeduceEntry;
-    void record(const(char)* m, Loc l)
+    void record(const(char)* m, Loc l = Loc.initial)
     {
         de.msgs ~= m;
         de.locs ~= l;
@@ -8712,7 +8712,10 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     const e0 = global.errors, g0 = global.gaggedErrors, d0 = global.deprecations, w0 = global.warnings,
         gd0 = global.gaggedDeprecations;
     const f0 = fd;
-    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper ? &record : null);
+    scope void delegate(const(char)*, Loc argloc = Loc.initial) scope rec = null;
+    if (errorHelper)
+        rec = &record;
+    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, rec);
     if (global.errors != e0 || global.gaggedErrors != g0 || global.deprecations != d0 || global.warnings != w0 ||
         global.gaggedDeprecations != gd0 || (fd && fd.errors) || f0.errors)
         return x;
