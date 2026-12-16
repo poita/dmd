@@ -8564,17 +8564,48 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
         case EXP.star:
             break;
         case EXP.call:
-            // a pure call may be unique and convert to immutable
-            if (!tb.isTypeBasic())
+        {
+            // a pure call may be unique and convert to immutable: ImplicitConvTo of a call
+            // looks at its type, the callee (purity, isolation), the type of `this` and of
+            // the arguments; the callee's attributes must be final
+            if (tb.isTypeBasic())
+                break;
+            auto ce = e.isCallExp();
+            auto tf = (ce.f ? ce.f.type : ce.e1.type).toBasetype().isTypeFunction();
+            if (!tf || tf.purity == PURE.fwdref || ce.f && (ce.f.purityInprocess || ce.f.inferRetType))
                 return no("arg call non-basic");
-            break;
-        case EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod, EXP.and, EXP.or, EXP.xor,
+            void wp(const void* p) { b.write(&p, p.sizeof); }
+            b.writestring(e.type.deco);
+            b.writeByte('(');
+            wp(cast(void*)ce.f);
+            wp(cast(void*)tf);
+            if (auto dve = ce.e1.isDotVarExp())
+            {
+                if (!dve.e1.type || !dve.e1.type.deco)
+                    return no("arg call non-basic");
+                b.writestring(dve.e1.type.deco);
+            }
+            b.writeByte(':');
+            if (ce.arguments) foreach (a; *ce.arguments)
+            {
+                if (!a || !a.type || !a.type.deco)
+                    return no("arg call non-basic");
+                b.writestring(a.type.deco);
+                b.writeByte(';');
+            }
+            b.writeByte(')');
+            b.writeByte(e.isLvalue() ? 'L' : 'R');
+            b.writeByte(',');
+            return true;
+        }
+        case EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod,
              EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
              EXP.equal, EXP.notEqual, EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual,
-             EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde, EXP.arrayLength, EXP.cast_:
+             EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde, EXP.arrayLength:
         {
             /* an integral rvalue converts by its type and value range (ImplicitConvTo of
-             * these is the type's, then getIntRange()); others are not keyed
+             * these is the type's, then getIntRange()); not &, |, ^, casts, ?: and `,`,
+             * whose ImplicitConvTo also looks at their operands
              */
             if (!integral || !tb.isTypeBasic())
             {
