@@ -17099,6 +17099,15 @@ private bool checkArithmeticBin(BinExp e)
  */
 bool checkValue(Expression e)
 {
+    // fast path: the kinds below are the only ones without a value, besides void
+    switch (e.op)
+    {
+        case EXP.type, EXP.dotTemplateInstance, EXP.scope_, EXP.template_, EXP.function_, EXP.dotTemplateDeclaration:
+            break;
+        default:
+            if (!e.type || (e.type.ty != Tvoid && e.type.ty != Tenum))
+                return false;
+    }
     auto eSink = global.errorSink;
     if (auto te = e.isTypeExp())
     {

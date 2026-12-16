@@ -395,11 +395,24 @@ struct BaseLoc
     private size_t lastLineIndex = 0;
     /// Cache for the last substitution lookup
     private size_t lastSubstIndex = 0;
+    /// Room allocated behind `lines` (0: `lines` is not ours to extend)
+    private size_t linesCap = 0;
 
     /// Register that a new line starts at `offset` bytes from the start of the source file
-    void newLine(uint offset)
+    void newLine(uint offset) @trusted
     {
-        lines ~= offset;
+        // grow by hand: `~=` goes through the GC's array cache for every line
+        const n = lines.length;
+        if (n >= linesCap)
+        {
+            linesCap = n * 2 > 64 + fileContents.length / 32 ? n * 2 : 64 + fileContents.length / 32;
+            import dmd.root.rmem : mem;
+            auto nb = cast(uint*) mem.xmalloc_noscan(linesCap * uint.sizeof);
+            nb[0 .. n] = lines[];
+            lines = nb[0 .. n];
+        }
+        lines = lines.ptr[0 .. n + 1];
+        lines[n] = offset;
     }
 
     /// Construct a `Loc` entry for the start of the source file + `offset` bytes
