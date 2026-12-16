@@ -8714,7 +8714,7 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     const f0 = fd;
     scope void delegate(const(char)*, Loc argloc = Loc.initial) scope rec = null;
     if (errorHelper)
-        rec = &record;
+        rec = cast(typeof(rec)) &record;
     MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, rec);
     if (global.errors != e0 || global.gaggedErrors != g0 || global.deprecations != d0 || global.warnings != w0 ||
         global.gaggedDeprecations != gd0 || (fd && fd.errors) || f0.errors)
