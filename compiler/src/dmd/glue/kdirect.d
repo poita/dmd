@@ -5,6 +5,7 @@
  * It takes a function only if every statement and expression in it is one it handles;
  * otherwise, or if the kernel gives up on the way, the function goes the usual way.
  * DMD_KERN_DIRECT=0 turns it off; DMD_KERN_DIRECTWHY=1 prints why a function is left.
+ * DMD_KERN_DIRECTNOROT=1 lowers loops with the test at the top (the kernel rotates them).
  *
  * Copyright:   Copyright (C) 2026 by The D Language Foundation, All Rights Reserved
  * License:     $(LINK2 https://www.boost.org/LICENSE_1_0.txt, Boost License 1.0)
@@ -156,6 +157,7 @@ private void writeStaticLocal(VarDeclaration v)
 private:
 
 __gshared int directSwitch = -1, whySwitch = -1;
+__gshared bool kdNoRotate;     // DMD_KERN_DIRECTNOROT: leave loop rotation to the kernel pass
 __gshared ulong statDone, statLeft;
 
 bool directOn()
@@ -164,6 +166,7 @@ bool directOn()
     {
         auto p = getenv("DMD_KERN_DIRECT");
         directSwitch = p is null || p[0] != '0';
+        kdNoRotate = getenv("DMD_KERN_DIRECTNOROT") !is null;
         if (directSwitch && getenv("DMD_KERN_PASSTIME"))
         {
             import core.stdc.stdlib : atexit;
@@ -1080,6 +1083,41 @@ struct Direct
         }
     }
 
+    /// A loop condition cheap enough to test twice: no calls, assignments or declarations
+    static bool smallCond(Expression e)
+    {
+        int budget = 12;
+        bool walk(Expression e)
+        {
+            if (!e || --budget < 0) return false;
+            switch (e.op)
+            {
+                case EXP.int64: case EXP.float64: case EXP.null_: case EXP.variable: case EXP.this_:
+                    return true;
+                case EXP.arrayLength: case EXP.not: case EXP.negate: case EXP.tilde: case EXP.star:
+                case EXP.cast_: case EXP.dotVariable:
+                    return walk(e.isUnaExp().e1);
+                case EXP.index:
+                {
+                    auto ie = e.isIndexExp();
+                    return walk(ie.e1) && walk(ie.e2);
+                }
+                case EXP.lessThan: case EXP.greaterThan: case EXP.lessOrEqual: case EXP.greaterOrEqual:
+                case EXP.equal: case EXP.notEqual: case EXP.identity: case EXP.notIdentity:
+                case EXP.andAnd: case EXP.orOr:
+                case EXP.add: case EXP.min: case EXP.mul: case EXP.and: case EXP.or: case EXP.xor:
+                case EXP.leftShift: case EXP.rightShift: case EXP.unsignedRightShift:
+                {
+                    auto be = e.isBinExp();
+                    return walk(be.e1) && walk(be.e2);
+                }
+                default:
+                    return false;
+            }
+        }
+        return walk(e);
+    }
+
     void lowerS(Statement s)
     {
         if (!s || bailed) return;
@@ -1118,6 +1156,27 @@ struct Direct
             {
                 auto sf = s.isForStatement();
                 lowerS(sf._init);
+                if (sf.condition && !kdNoRotate && smallCond(sf.condition))
+                {   /* rotated here, as the kernel's rotateLoops would do (with a control flow analysis
+                     * for each loop): the test before the loop and again at its bottom
+                     *      if (c) { ph: do { body; c: increment; } while (c); }
+                     */
+                    const ph = newBlock(), bd = newBlock(), c = newBlock(), x = newBlock();
+                    branch(sf.condition, ph, x);
+                    sealBlock(ph); startBlock(ph);
+                    jumpTo(bd);
+                    startBlock(bd);
+                    loops ~= Loop(x, c);
+                    lowerS(sf._body);
+                    loops = loops[0 .. $ - 1];
+                    jumpTo(c);
+                    sealBlock(c); startBlock(c);
+                    if (sf.increment) effect(sf.increment);
+                    branch(sf.condition, bd, x);
+                    sealBlock(bd);
+                    sealBlock(x); startBlock(x);
+                    break;
+                }
                 const h = newBlock(), bd = newBlock(), c = newBlock(), x = newBlock();
                 jumpTo(h);
                 startBlock(h);
