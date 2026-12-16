@@ -92,6 +92,7 @@ import dmd.tokens;
 import dmd.traits;
 import dmd.typesem;
 import dmd.typinf;
+import dmd.fsem : fsemOn;
 import dmd.utils;
 import dmd.utils : arrayCastBigEndian;
 import dmd.visitor;
@@ -16100,15 +16101,108 @@ private bool expressionSemanticDone(Expression e)
     }
 }
 
+/// Expression kinds `dmd.fsem.fastSemantic` may type
+private immutable bool[EXP.max + 1] fsemOps = () {
+    bool[EXP.max + 1] a;
+    foreach (op; [EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod, EXP.and, EXP.or, EXP.xor,
+                  EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
+                  EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual,
+                  EXP.equal, EXP.notEqual, EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde,
+                  EXP.assign, EXP.addAssign, EXP.minAssign, EXP.mulAssign, EXP.divAssign, EXP.modAssign,
+                  EXP.andAssign, EXP.orAssign, EXP.xorAssign,
+                  EXP.leftShiftAssign, EXP.rightShiftAssign, EXP.unsignedRightShiftAssign,
+                  EXP.plusPlus, EXP.minusMinus, EXP.prePlusPlus, EXP.preMinusMinus, EXP.declaration,
+                  EXP.array, EXP.index, EXP.dotIdentifier, EXP.dotVariable, EXP.question, EXP.cast_, EXP.call])
+        a[op] = true;
+    return a;
+}();
+
 // entrypoint for semantic ExpressionSemanticVisitor
 Expression expressionSemantic(Expression e, Scope* sc)
 {
     if (e.expressionSemanticDone)
         return e;
 
+    if (fsemOps[e.op] && fsemOn())
+    {
+        import dmd.fsem : fastSemantic;
+        if (auto r = fastSemantic(e, sc))
+            return r;
+    }
+
+    version (LDC)
+    {
+        if (semProfOn)
+            return expressionSemanticProf(e, sc);
+    }
     scope v = new ExpressionSemanticVisitor(sc);
     e.accept(v);
     return v.result;
+}
+
+/* DMD_SEMPROF=1: cycles spent in expressionSemantic by expression kind, exclusive
+ * of nested expressionSemantic calls, printed at exit (a development aid).
+ */
+version (LDC)
+{
+    __gshared bool semProfOn;
+    __gshared ulong[256] semProfCycles, semProfCount, semProfChild;
+    __gshared ulong semProfChildAcc;
+    __gshared ulong[256] semProfStmtCycles, semProfStmtCount;
+    shared static this()
+    {
+        import core.stdc.stdlib : getenv, atexit;
+        semProfOn = getenv("DMD_SEMPROF") !is null;
+        if (semProfOn)
+            atexit(&semProfDump);
+    }
+    extern (C) void semProfDump()
+    {
+        import core.stdc.stdio : fprintf, stderr;
+        ulong total = 0;
+        foreach (c; semProfCycles) total += c;
+        foreach (k; 0 .. 60)
+        {
+            size_t best = 0; ulong bv = 0;
+            foreach (i, c; semProfCycles) if (c > bv) { bv = c; best = i; }
+            if (!bv) break;
+            const name = EXPtoString(cast(EXP) best);
+            fprintf(stderr, "SEMPROF %-16.*s %6.2f%% %9llu calls %8.0f cyc/call\n", cast(int) name.length, name.ptr,
+                100.0 * bv / total, semProfCount[best], cast(double) bv / semProfCount[best]);
+            semProfCycles[best] = 0;
+        }
+        fprintf(stderr, "SEMPROF total %llu Mcycles\n", total / 1_000_000);
+        import dmd.astenums : STMT;
+        ulong stotal = 0;
+        foreach (c; semProfStmtCycles) stotal += c;
+        foreach (k; 0 .. 30)
+        {
+            size_t best = 0; ulong bv = 0;
+            foreach (i, c; semProfStmtCycles) if (c > bv) { bv = c; best = i; }
+            if (!bv) break;
+            import core.stdc.string : strlen;
+            static immutable names = [__traits(allMembers, STMT)];
+            fprintf(stderr, "SEMPROF stmt %-12s %6.2f%% %9llu calls %8.0f cyc/call\n", best < names.length ? names[best].ptr : "?".ptr,
+                100.0 * bv / stotal, semProfStmtCount[best], cast(double) bv / semProfStmtCount[best]);
+            semProfStmtCycles[best] = 0;
+        }
+        fprintf(stderr, "SEMPROF statements total %llu Mcycles\n", stotal / 1_000_000);
+    }
+    private Expression expressionSemanticProf(Expression e, Scope* sc)
+    {
+        import ldc.intrinsics : llvm_readcyclecounter;
+        const op = cast(ubyte) e.op;
+        const savedChild = semProfChildAcc;
+        semProfChildAcc = 0;
+        const t0 = llvm_readcyclecounter();
+        scope v = new ExpressionSemanticVisitor(sc);
+        e.accept(v);
+        const dt = llvm_readcyclecounter() - t0;
+        semProfCycles[op] += dt - semProfChildAcc;
+        semProfCount[op]++;
+        semProfChildAcc = savedChild + dt;
+        return v.result;
+    }
 }
 
 // ditto, but passes alias this stop types, see trySemanticAliasThis
@@ -20394,6 +20488,74 @@ BitFieldDeclaration isBitField(Expression e)
         return dve.var.isBitFieldDeclaration();
 
     return null;
+}
+
+/***************************************
+ * The rest of the semantic of `f(args)` for `dmd.fsem`, which has resolved
+ * the free function `f` (no overloads, nothing to infer) and typed the
+ * arguments so they match the parameters: what the generic `CallExp`
+ * semantic does from there.
+ * Returns: the typed call, or null on errors.
+ */
+package(dmd) Expression fastCallCommit(CallExp exp, Loc e1loc, FuncDeclaration f, Expression ethis, Loc dotloc, Scope* sc)
+{
+    if (f._scope)
+        f.cppnamespace = f._scope.namespace;   // as functionSemantic
+    auto tf = cast(TypeFunction)f.type;
+    if (ethis)
+    {
+        // `ethis.f(args)` of a struct member function
+        auto dve = new DotVarExp(dotloc, ethis, f, true);
+        dve.type = f.type;
+        exp.e1 = dve;
+    }
+    else
+    {
+        auto ve = new VarExp(e1loc, f, false);
+        ve.type = f.type;
+        exp.e1 = ve;
+    }
+    exp.f = f;
+    scope (exit)
+    {
+        exp.f.calledDirectly = true;
+        if (!exp.f.isVirtual() || exp.directcall)
+            noteCallee(sc, exp.f);
+        if (!sc.func.callsFeInlinable)
+        {
+            import dmd.inline : noteCall;
+            noteCall(sc.func, exp.f);
+        }
+    }
+    if (ethis)
+    {
+        if (!tf.isScopeQual)
+        {
+            if (checkParamArgumentEscape(*sc, f, Id.This, f.vthis, STC.none, ethis, false, false))
+                return ErrorExp.get();
+        }
+        checkFunctionAttributes(exp, sc, f);
+        if (!checkSymbolAccess(sc, f))
+            return ErrorExp.get();
+        if (ethis.checkRightThis(sc))
+            return ErrorExp.get();
+    }
+    else
+    {
+        checkFunctionAttributes(exp, sc, f);
+        checkAccess(exp.loc, sc, null, f);
+        if (f.checkNestedFuncReference(sc, exp.loc))
+            return ErrorExp.get();
+    }
+    Expression argprefix;
+    if (!exp.arguments)
+        exp.arguments = new Expressions();
+    if (functionParameters(exp.loc, sc, tf, ethis, ethis ? ethis.type : null, exp.argumentList, f, exp.type, argprefix))
+        return ErrorExp.get();
+    exp.names = null;
+    if (!exp.type)
+        return null;
+    return Expression.combine(argprefix, exp);
 }
 
 /* Records that the body of `sc.func` calls `f` directly (FuncDeclaration.semCallees),

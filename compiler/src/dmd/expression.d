@@ -136,6 +136,10 @@ extern (C++) abstract class Expression : ASTNode
      */
     bool boundsCheckFixed;
     bool boundsCheck;
+    /* Typed by the fast path (dmd.fsem) and holds nothing that `optimize`
+     * or `checkGC` would change
+     */
+    bool fastSimple;
     }
     import dmd.common.bitfields;
     mixin(generateBitFields!(BitFields, ubyte));

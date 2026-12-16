@@ -1,0 +1,1341 @@
+/**
+ * Fast front-end semantic for simple expressions in function bodies.
+ *
+ * Types expression trees made only of local scalar variables, literals,
+ * arithmetic, comparisons and assignments in one pass, building exactly
+ * the typed tree that the generic `expressionSemantic` builds. Anything
+ * outside that set makes it give up and the generic path takes over.
+ *
+ * A subtree is changed only once all of its operands were typed, and then
+ * exactly as the generic path would type it, so the generic path can take
+ * over from any point: it skips subtrees that are done.
+ *
+ * `DMD_NOFSEM=1` turns it off.
+ *
+ * Copyright:   Copyright (C) 1999-2026 by The D Language Foundation, All Rights Reserved
+ * License:     $(LINK2 https://www.boost.org/LICENSE_1_0.txt, Boost License 1.0)
+ * Source:      $(LINK2 https://github.com/dlang/dmd/blob/master/compiler/src/dmd/fsem.d, _fsem.d)
+ */
+
+module dmd.fsem;
+
+import dmd.astenums;
+import dmd.declaration;
+import dmd.dscope;
+import dmd.dsymbol;
+import dmd.dsymbolsem : search;
+import dmd.aggregate;
+import dmd.dstruct;
+import dmd.func;
+import dmd.funcsem : isVirtual;
+import dmd.expression;
+import dmd.mtype;
+import dmd.typesem : mutableOf, constOf, addMod;
+import dmd.tokens;
+import dmd.hdrgen : EXPtoString;
+import dmd.location;
+import dmd.optimize : optimize;
+
+__gshared byte fsemState;   // 0 unknown, 1 on, 2 off
+
+/// Whether the fast path is enabled (`DMD_NOFSEM=1` turns it off).
+bool fsemOn()
+{
+    if (fsemState == 0)
+    {
+        import core.stdc.stdlib : getenv;
+        fsemState = getenv("DMD_NOFSEM") ? 2 : 1;
+        stats = getenv("DMD_FSEMSTATS") !is null;
+        check = getenv("DMD_FSEMCHECK") !is null;
+        if (stats)
+        {
+            import core.stdc.stdlib : atexit;
+            atexit(&dumpStats);
+        }
+    }
+    return fsemState == 1;
+}
+
+/// Set while typing a tree when it holds something `optimize` may change.
+private __gshared bool needOptimize;
+private __gshared int depth;
+
+/***************************************
+ * Try to type `e` in one pass.
+ * Returns: the typed expression, or null if `e` needs the generic path
+ *  (some of its subtrees may be typed then, exactly as the generic path
+ *  types them).
+ */
+Expression fastSemantic(Expression e, Scope* sc)
+{
+    if (!sc || !sc.func || sc.intypeof || sc.condition || sc.inCfile || sc.parent !is sc.func ||
+        sc.contract != Contract.none)
+    {
+        if (stats)
+            note(e.op, 1);
+        return null;
+    }
+    // the generic functions the fast path calls may come back here: then the
+    // outer tree is not simple
+    const nested = depth > 0;
+    const savedFailOp = failOp;
+    depth++;
+    scope (exit)
+    {
+        depth--;
+        failOp = savedFailOp;
+        if (nested)
+            needOptimize = true;
+    }
+    needOptimize = false;
+    failOp = EXP.reserved;
+    Expression copy = check && e.op != EXP.declaration && copyable(e) ? e.syntaxCopy() : null;
+    if (copy)
+    {
+        // syntaxCopy drops the flag the assignment set before semantic
+        if (auto ae = e.isArrayExp())
+            copy.isArrayExp().modifiable = ae.modifiable;
+        else if (auto ie = e.isIndexExp())
+            copy.isIndexExp().modifiable = ie.modifiable;
+    }
+    auto r = fexp(e, sc);
+    if (r && copy && r.op != EXP.error)
+        r = checkResult(r, copy, sc);
+    if (r && !needOptimize && !nested && r.op != EXP.error)
+        r.fastSimple = true;
+    if (stats)
+    {
+        if (r)
+            note(e.op, 0);
+        else
+            note(failOp == EXP.reserved ? e.op : failOp, 2);
+    }
+    return r;
+}
+
+/* DMD_FSEMCHECK=1: type a copy of each tree the fast path typed with the
+ * generic path too and report any difference (the generic result is used then)
+ */
+private __gshared bool check, quiet;
+
+private Expression checkResult(Expression r, Expression copy, Scope* sc)
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import dmd.expressionsem : expressionSemantic;
+    fsemState = 2;
+    const simple = !needOptimize;
+    auto g = copy.expressionSemantic(sc);
+    const(char)* before = g.toChars();
+    quiet = !simple;
+    bool ok = same(r, g);
+    quiet = false;
+    if (!ok && !simple)
+    {
+        // the fast path left folding to optimize(): compare folded trees
+        r = r.optimize(WANTvalue);
+        g = g.optimize(WANTvalue);
+        ok = same(r, g);
+    }
+    if (ok && simple)
+    {
+        auto go = g.optimize(WANTvalue);
+        import core.stdc.string : strcmp;
+        ok = strcmp(before, go.toChars()) == 0;
+        g = go;
+    }
+    fsemState = 1;
+    if (ok)
+        return r;
+    fprintf(stderr, "FSEMCHECK %s: fast `%s` generic `%s`\n", r.loc.toChars(), r.toChars(), before);
+    dumpTree(r, 1);
+    dumpTree(g, 1);
+    return g;
+}
+
+/// Whether syntaxCopy is safe on `e`: only the shapes the fast path knows
+/// (a tree holding analysed declarations cannot be copied)
+private bool copyable(Expression e)
+{
+    switch (e.op)
+    {
+    case EXP.int64, EXP.float64, EXP.identifier, EXP.variable, EXP.this_:
+        return true;
+    case EXP.call:
+    {
+        auto ce = e.isCallExp();
+        if (!copyable(ce.e1))
+            return false;
+        if (ce.arguments)
+            foreach (a; *ce.arguments)
+                if (!a || !copyable(a))
+                    return false;
+        return true;
+    }
+    case EXP.array:
+    {
+        auto ae = e.isArrayExp();
+        if (ae.arguments)
+            foreach (a; *ae.arguments)
+                if (!a || !copyable(a))
+                    return false;
+        return copyable(ae.e1);
+    }
+    case EXP.question:
+    {
+        auto ce = e.isCondExp();
+        return copyable(ce.econd) && copyable(ce.e1) && copyable(ce.e2);
+    }
+    case EXP.declaration, EXP.function_, EXP.comma, EXP.type, EXP.typeid_, EXP.new_, EXP.newAnonymousClass:
+        return false;
+    default:
+        if (auto be = e.isBinExp())
+            return copyable(be.e1) && copyable(be.e2);
+        if (auto ue = e.isUnaExp())
+            return copyable(ue.e1);
+        return false;
+    }
+}
+
+private void dumpTree(Expression e, int depth)
+{
+    import core.stdc.stdio : fprintf, stderr;
+    fprintf(stderr, "%*s%p %s : %s  %s\n", depth * 2, "".ptr, e, EXPtoString(e.op).ptr,
+        e.type ? e.type.toChars() : "null", e.toChars());
+    if (auto be = e.isBinExp())
+    {
+        dumpTree(be.e1, depth + 1);
+        dumpTree(be.e2, depth + 1);
+    }
+    else if (auto ue = e.isUnaExp())
+        dumpTree(ue.e1, depth + 1);
+}
+
+/// Whether two typed trees are the same.
+private bool same(Expression a, Expression b)
+{
+    const r = same2(a, b);
+    if (!r && !quiet)
+    {
+        import core.stdc.stdio : fprintf, stderr;
+        fprintf(stderr, "  differ at %p %s (%s) vs %p %s (%s)\n", a, a.toChars(), a.type ? a.type.toChars() : "null".ptr, b,
+            b.toChars(), b.type ? b.type.toChars() : "null".ptr);
+    }
+    return r;
+}
+
+private bool same2(Expression a, Expression b)
+{
+    if (a.op != b.op || !a.type || !b.type || !a.type.equals(b.type))
+        return false;
+    if (auto ia = a.isIndexExp())
+    {
+        auto ib = b.isIndexExp();
+        if (ia.modifiable != ib.modifiable || ia.indexIsInBounds != ib.indexIsInBounds || ia.lengthVar !is ib.lengthVar)
+        {
+            import core.stdc.stdio : fprintf, stderr;
+            fprintf(stderr, "  index fields %d/%d %d/%d %p/%p\n", ia.modifiable, ib.modifiable,
+                ia.indexIsInBounds, ib.indexIsInBounds, ia.lengthVar, ib.lengthVar);
+            return false;
+        }
+    }
+    switch (a.op)
+    {
+    case EXP.int64:
+        return a.isIntegerExp().getInteger() == b.isIntegerExp().getInteger();
+    case EXP.float64:
+        return a.isRealExp().value is b.isRealExp().value || a.isRealExp().value == b.isRealExp().value;
+    case EXP.variable:
+        return a.isVarExp().var is b.isVarExp().var;
+    case EXP.this_:
+        return a.isThisExp().var is b.isThisExp().var;
+    case EXP.dotVariable:
+        return a.isDotVarExp().var is b.isDotVarExp().var && same(a.isDotVarExp().e1, b.isDotVarExp().e1);
+    case EXP.cast_:
+        if (!a.isCastExp().to.equals(b.isCastExp().to))
+            return false;
+        return same(a.isCastExp().e1, b.isCastExp().e1);
+    case EXP.call:
+    {
+        auto ca = a.isCallExp(), cb = b.isCallExp();
+        if (ca.f !is cb.f || !same(ca.e1, cb.e1))
+            return false;
+        const na = ca.arguments ? ca.arguments.length : 0;
+        const nb = cb.arguments ? cb.arguments.length : 0;
+        if (na != nb)
+            return false;
+        foreach (i; 0 .. na)
+            if (!same((*ca.arguments)[i], (*cb.arguments)[i]))
+                return false;
+        return true;
+    }
+    default:
+        break;
+    }
+    if (auto ba = a.isBinExp())
+        return same(ba.e1, b.isBinExp().e1) && same(ba.e2, b.isBinExp().e2);
+    if (auto ua = a.isUnaExp())
+        return same(ua.e1, b.isUnaExp().e1);
+    return false;
+}
+
+/* DMD_FSEMSTATS=1: per expression kind, how often the fast path typed a tree
+ * rooted there, how often it was not tried, and which kind made it give up
+ */
+private __gshared bool stats;
+private __gshared EXP failOp;
+private __gshared uint[3][EXP.max + 1] statCount;
+
+
+private void note(EXP op, int k)
+{
+    statCount[op][k]++;
+}
+
+private __gshared uint[8] declWhy;
+private immutable string[8] declWhyText = ["done/scope", "storage class", "scope attributes",
+    "inferred type", "type", "initializer", "conflict/shadow", "conversion"];
+
+private Expression why(int n)
+{
+    declWhy[n]++;
+    return null;
+}
+
+/// Records the first node kind the fast path does not handle.
+private Expression fail(Expression e)
+{
+    if (failOp == EXP.reserved)
+        failOp = e.op;
+    return null;
+}
+
+extern (C) private void dumpStats()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    foreach (i, c; statCount)
+        if (c[0] || c[1] || c[2])
+            fprintf(stderr, "FSEM %-24s typed %8u  untried %8u  gave up %8u\n",
+                EXPtoString(cast(EXP)i).ptr, c[0], c[1], c[2]);
+    foreach (i, c; declWhy)
+        if (c)
+            fprintf(stderr, "FSEM declaration: %-20s %8u\n", declWhyText[i].ptr, c);
+}
+
+private:
+
+/// Whether `t` is a scalar type the fast path does arithmetic on: no
+/// integral promotion is needed.
+bool arithType(Type t)
+{
+    return t is Type.tint32 || t is Type.tuns32 || t is Type.tint64 || t is Type.tuns64 ||
+           t is Type.tfloat32 || t is Type.tfloat64;
+}
+
+bool integralType(Type t)
+{
+    return t is Type.tint32 || t is Type.tuns32 || t is Type.tint64 || t is Type.tuns64;
+}
+
+/// Mutable scalar types a local may have for the fast path.
+bool localType(Type t)
+{
+    return arithType(t) || t is Type.tbool;
+}
+
+/// `t` without const/immutable, for the scalar types of `localType`.
+Type unqual(Type t)
+{
+    if (!t.mod)
+        return t;
+    if (t.mod != MODFlags.const_ && t.mod != MODFlags.immutable_)
+        return null;
+    return t.mutableOf();
+}
+
+/// A struct type the fast path takes values of (for field access).
+StructDeclaration plainStruct(Type t)
+{
+    auto ts = t.isTypeStruct();
+    if (!ts)
+        return null;
+    auto sd = ts.sym;
+    if (sd.semanticRun < PASS.semanticdone || sd.errors || sd.aliasthis || sd.sizeok != Sizeok.done)
+        return null;
+    return sd;
+}
+
+/// A dynamic array type of scalars.
+bool scalarSlice(Type t)
+{
+    auto ta = t.isTypeDArray();
+    if (!ta)
+        return false;
+    auto n = unqual(ta.next);
+    return n && localType(n);
+}
+
+/// Types of variables the fast path reads: scalars (possibly const),
+/// plain structs and slices of scalars.
+bool valueType(Type t)
+{
+    if (auto u = unqual(t))
+        if (localType(u))
+            return true;
+    return plainStruct(t) || scalarSlice(t);
+}
+
+/// Whether `v` is a local scalar variable of the function being compiled
+/// that the fast path may read.
+bool okVar(VarDeclaration v, Scope* sc)
+{
+    if (!v || v.parent !is sc.parent || !v.type || v.semanticRun < PASS.semanticdone || v.errors)
+        return false;
+    if (!valueType(v.type))
+        return false;
+    if (v.storage_class & (STC.templateparameter | STC.manifest | STC.out_ | STC.lazy_ |
+                           STC.deprecated_ | STC.disable | STC.system | STC.field | STC.shared_ | STC.gshared |
+                           STC.static_ | STC.tls | STC.extern_))
+        return false;
+    if (v.isDataseg() || v.isThis() || v.inuse || v.aliasTuple)
+        return false;
+    if (v.userAttribDecl)   // could hold `deprecated`
+        return false;
+    return true;
+}
+
+/// The local variable an identifier names, or null.
+VarDeclaration localVar(IdentifierExp ie, Scope* sc)
+{
+    if (ie.rvalue)
+        return null;
+    Dsymbol scopesym;
+    Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
+    if (!s || s.errors || scopesym.isWithScopeSymbol())
+        return null;
+    auto v = s.isVarDeclaration();
+    if (v && v.isField() && !(v.storage_class & STC.static_))
+    {
+        lastField = v;
+        return null;
+    }
+    return okVar(v, sc) ? v : null;
+}
+
+/// Set by `localVar` when the identifier names a field.
+__gshared VarDeclaration lastField;
+
+/// `this` of the struct member function being compiled, or null.
+Expression thisExp(Loc loc, Scope* sc)
+{
+    auto fd = sc.func;
+    if (!fd.vthis || fd.isNested() || !fd.isThis())
+        return null;
+    auto sd = fd.isMemberLocal() ? fd.isMemberLocal().isStructDeclaration() : null;
+    if (!sd || sd.isNested() || !plainStruct(sd.type))
+        return null;
+    auto te = new ThisExp(loc);
+    te.var = fd.vthis;
+    te.type = sd.type.addMod(fd.vthis.type.mod);
+    return te;
+}
+
+/// A field of a struct the fast path reads: a scalar of a plain struct.
+bool okField(VarDeclaration v, StructDeclaration sd)
+{
+    if (!v.isField() || v.toParent() !is sd || v.isBitFieldDeclaration() || !v.type || v.errors ||
+        v.semanticRun < PASS.semanticdone)
+        return false;
+    if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
+        return false;
+    if (v.userAttribDecl || v.visibility.kind != Visibility.Kind.public_ || v.aliasTuple)
+        return false;
+    auto t = unqual(v.type);
+    return t && localType(t);
+}
+
+/// `e1.v` for a field `v`.
+Expression dotVar(Loc loc, Expression e1, VarDeclaration v)
+{
+    auto dve = new DotVarExp(loc, e1, v);
+    dve.type = v.type.addMod(e1.type.mod);
+    return dve;
+}
+
+/// A field named by an identifier in a member function: `this.v`.
+Expression fieldExp(IdentifierExp ie, VarDeclaration v, Scope* sc)
+{
+    auto te = thisExp(ie.loc, sc);
+    if (!te || !okField(v, plainStruct(te.type)))
+        return null;
+    return dotVar(ie.loc, te, v);
+}
+
+Expression varExp(IdentifierExp ie, Scope* sc)
+{
+    lastField = null;
+    auto v = localVar(ie, sc);
+    if (!v && lastField)
+    {
+        if (auto r = fieldExp(ie, lastField, sc))
+            return r;
+    }
+    if (!v)
+        return fail(ie);
+    if (v.type.mod)
+        needOptimize = true;    // `optimize` may replace it by its value
+    auto ve = new VarExp(ie.loc, v);
+    ve.type = v.type;
+    return ve;
+}
+
+/// A type the fast path takes as is: a scalar basic type, or an alias of
+/// one written as a plain identifier (`size_t`). Returns the type after
+/// type semantic, or null.
+Type scalarType(Type t, Scope* sc)
+{
+    if (t.deco)
+        return localType(t) ? t : null;
+    auto ti = t.isTypeIdentifier();
+    if (!ti || ti.idents.length || ti.mod)
+        return null;
+    Dsymbol scopesym;
+    Dsymbol s = sc.search(ti.loc, ti.ident, scopesym);
+    if (!s || s.errors || scopesym.isWithScopeSymbol())
+        return null;
+    auto ad = s.isAliasDeclaration();
+    if (!ad || ad.semanticRun < PASS.semanticdone || ad.aliassym || !ad.type || !ad.type.deco ||
+        ad.isDeprecated() || (ad.storage_class & STC.disable) || ad.userAttribDecl ||
+        ad.visibility.kind != Visibility.Kind.public_)
+        return null;
+    return localType(ad.type) ? ad.type : null;
+}
+
+/// The type both operands of arithmetic on `t1` and `t2` are converted to
+/// (the usual arithmetic conversions), or null if the fast path does not do it.
+Type arithMerge(Type t1, Type t2)
+{
+    if (t1 is t2)   // no conversion, qualifiers kept
+    {
+        auto u = unqual(t1);
+        return u && arithType(u) ? t1 : null;
+    }
+    t1 = unqual(t1);
+    t2 = unqual(t2);
+    if (!t1 || !t2)
+        return null;
+    if (t1 is t2)
+        return arithType(t1) ? t1 : null;
+    if (!arithType(t1) || !arithType(t2))
+        return null;
+    const i1 = integralType(t1), i2 = integralType(t2);
+    if (i1 && i2)
+    {
+        const big1 = t1 is Type.tint64 || t1 is Type.tuns64;
+        const big2 = t2 is Type.tint64 || t2 is Type.tuns64;
+        if (big1 != big2)
+            return big1 ? t1 : t2;
+        // same size, one of them unsigned
+        return (t1 is Type.tuns32 || t1 is Type.tuns64) ? t1 : t2;
+    }
+    if (i1)
+        return t2;
+    if (i2)
+        return t1;
+    return Type.tfloat64;   // float and double
+}
+
+/// `e` converted to `t` as the usual arithmetic conversions do.
+Expression convert(Expression e, Type t, Scope* sc)
+{
+    import dmd.dcast : castTo;
+    if (e.type is t)
+        return e;
+    if (auto ie = e.isIntegerExp())
+    {
+        // VRP may narrow negative literals differently; keep to the plain cases
+        if (cast(long)ie.getInteger() < 0)
+            return null;
+    }
+    needOptimize = true;
+    return e.castTo(sc, t);
+}
+
+/// `e1[e2]` for a slice of scalars; reuses `ie` if given.
+Expression index(Loc loc, Expression e1, Expression e2, bool modifiable, IndexExp ie, Scope* sc)
+{
+    e1 = fexp(e1, sc);
+    if (!e1)
+        return null;
+    if (!scalarSlice(e1.type) || e1.op != EXP.variable && e1.op != EXP.dotVariable)
+        return fail(e1);
+    e2 = fexp(e2, sc);
+    if (!e2)
+        return null;
+    auto t2 = unqual(e2.type);
+    if (!t2 || !integralType(t2) && !smallIntegral(t2))
+        return null;
+    if (e2.type !is Type.tsize_t)
+    {
+        if (t2 is Type.tint64)
+            return null;
+        if (auto lit = e2.isIntegerExp())
+            if (cast(long)lit.getInteger() < 0)
+                return null;
+        import dmd.dcast : implicitCastTo;
+        e2 = e2.implicitCastTo(sc, Type.tsize_t);
+        needOptimize = true;
+    }
+    if (!ie)
+        ie = new IndexExp(loc, e1, e2);
+    else
+    {
+        ie.e1 = e1;
+        ie.e2 = e2;
+    }
+    ie.modifiable = modifiable;
+    ie.type = e1.type.isTypeDArray().next;
+    return ie;
+}
+
+bool smallIntegral(Type t)
+{
+    return t is Type.tint8 || t is Type.tuns8 || t is Type.tint16 || t is Type.tuns16 ||
+           t is Type.tchar || t is Type.twchar || t is Type.tdchar;
+}
+
+/// `f(args)` of a free function, or `e.f(args)` of a member function of a
+/// plain struct, with scalar (or `ref` struct) parameters and a scalar result.
+Expression call(CallExp ce, Scope* sc)
+{
+    import dmd.expressionsem : fastCallCommit;
+    if (ce.rvalue || ce.isUfcsRewrite || ce.directcall || ce.f)
+        return fail(ce);
+    if (ce.names)
+    {
+        foreach (ref nm; *ce.names)
+            if (nm.name)
+                return fail(ce);
+    }
+    FuncDeclaration f;
+    Expression ethis;
+    Loc e1loc = ce.e1.loc;
+    if (auto ie = ce.e1.isIdentifierExp())
+    {
+        if (ie.rvalue)
+            return fail(ce);
+        Dsymbol scopesym;
+        Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
+        if (!s || s.errors || scopesym.isWithScopeSymbol())
+            return fail(ce);
+        f = s.isFuncDeclaration();
+        if (!f || f.needThis() || f.isNested())
+            return fail(ce);
+    }
+    else if (auto die = ce.e1.isDotIdExp())
+    {
+        if (die.arrow || die.wantsym || die.noderef || die.rvalue)
+            return fail(ce);
+        auto e1 = fexp(die.e1, sc);
+        if (!e1)
+            return null;
+        if (e1.op != EXP.variable && e1.op != EXP.this_ && e1.op != EXP.dotVariable)
+            return fail(ce);
+        auto sd = plainStruct(e1.type);
+        if (!sd || sd.isNested())
+            return fail(ce);
+        auto s = sd.search(die.loc, die.ident);
+        f = s ? s.isFuncDeclaration() : null;
+        if (!f || f.toParent() !is sd || !f.needThis() || f.isNested())
+            return fail(ce);
+        // the method's `this` qualifier must take e1's
+        const fmod = f.type.mod;
+        const emod = e1.type.mod;
+        if (!(fmod == emod || fmod == MODFlags.const_ && (emod == 0 || emod == MODFlags.immutable_)))
+            return fail(ce);
+        if (f.isCtorDeclaration() || f.isDtorDeclaration() || f.isPostBlitDeclaration() ||
+            f.isInvariantDeclaration() || f.isStatic() || !f.vthis && f.semanticRun < PASS.semantic3done && false)
+            return fail(ce);
+        if (sc.func.isInvariantDeclaration())
+            return fail(ce);
+        ethis = e1;
+    }
+    else
+        return fail(ce);
+    if (f.overnext || f.isFuncAliasDeclaration() || f.isFuncLiteralDeclaration() || f.errors || f.interfaceVirtual)
+        return fail(ce);
+    if (f.semanticRun < PASS.semanticdone || !f.originalType || f.inferRetType || f.deferred3 ||
+        (f.storage_class & (STC.inference | STC.deprecated_ | STC.disable | STC.templateparameter)) ||
+        f._scope && f._scope.deferSemantic3InCompilerHook)
+        return fail(ce);
+    if (f.isInstantiated() || f.hasDualContext || f.userAttribDecl ||
+        f.visibility.kind != Visibility.Kind.public_ || f.isCtorDeclaration() || f.tintro || f.isVirtual())
+        return fail(ce);
+    auto tf = f.type.isTypeFunction();
+    if (!tf || !tf.deco || !tf.next || tf.isRef || tf.isRvalue || tf.parameterList.varargs != VarArg.none ||
+        tf.isWild() || tf.isScopeQual || tf.isReturn || tf.isReturnScope)
+        return fail(ce);
+    auto tret = unqual(tf.next);
+    if (tf.next.ty != Tvoid && !(tret && localType(tret)))
+        return fail(ce);
+    const n = ce.arguments ? ce.arguments.length : 0;
+    auto params = tf.parameterList.parameters;
+    if ((params ? params.length : 0) != n)
+        return fail(ce);
+    // the caller's attributes must hold for the callee (else errors or inference)
+    auto caller = sc.func;
+    if (caller.purityInprocess || caller.safetyInprocess || caller.nothrowInprocess || caller.nogcInprocess)
+        return fail(ce);
+    auto ctf = caller.type.isTypeFunction();
+    if (!ctf || ctf.purity && !tf.purity || ctf.isNothrow && !tf.isNothrow ||
+        ctf.isNogc && !tf.isNogc || ctf.trust >= TRUST.safe && tf.trust < TRUST.trusted)
+        return fail(ce);
+    if (sc.debug_ || sc.ctfe || sc.ctfeBlock || sc.traitsCompiles || sc.deferSemantic3InCompilerHook)
+        return fail(ce);
+
+    foreach (i; 0 .. n)
+    {
+        auto p = (*params)[i];
+        if (p.storageClass & (STC.out_ | STC.lazy_ | STC.return_ | STC.scope_ | STC.auto_ |
+                              STC.autoref | STC.variadic | STC.alias_ | STC.manifest | STC.constscoperef) ||
+            p.userAttribDecl)
+            return fail(ce);
+        if (p.storageClass & STC.ref_)
+        {
+            if (!plainStruct(p.type))
+                return fail(ce);
+        }
+        else
+        {
+            auto pt = unqual(p.type);
+            if (!pt || !localType(pt))
+                return fail(ce);
+        }
+    }
+    // type the arguments; they are stored only once all are typed
+    Expression[8] buf;
+    if (n > buf.length)
+        return fail(ce);
+    foreach (i; 0 .. n)
+    {
+        auto arg = fexp((*ce.arguments)[i], sc);
+        if (!arg)
+            return null;
+        auto p = (*params)[i];
+        auto pt = p.type;
+        if (p.storageClass & STC.ref_)
+        {
+            // an lvalue struct of the parameter's type (const may be added)
+            if (arg.op != EXP.variable && arg.op != EXP.dotVariable && arg.op != EXP.this_)
+                return fail(ce);
+            if (!arg.type.equals(pt) &&
+                !(pt.mod == MODFlags.const_ && arg.type.mod != MODFlags.shared_ && plainStruct(arg.type) is plainStruct(pt)))
+                return fail(ce);
+            if (auto ve = arg.isVarExp())
+                if (ve.var.storage_class & STC.temp)
+                    return fail(ce);
+        }
+        else if (arg.type !is pt)
+        {
+            auto u = unqual(pt);
+            if (arithMerge(u, arg.type) !is u || unqual(arg.type) is Type.tfloat64 && u !is Type.tfloat64)
+                return fail(ce);
+            if (auto lit = arg.isIntegerExp())
+                if (cast(long)lit.getInteger() < 0)
+                    return fail(ce);
+            needOptimize = true;    // the arguments are converted by functionParameters
+        }
+        buf[i] = arg;
+    }
+    foreach (i; 0 .. n)
+        (*ce.arguments)[i] = buf[i];
+    auto r = fastCallCommit(ce, e1loc, f, ethis, ce.e1.loc, sc);
+    if (!r)
+        return null;    // (errors reported, generic path reports them again)
+    if (r !is ce)
+        needOptimize = true;
+    return r;
+}
+
+/// Whether `e` is a local the fast path may assign to.
+Expression lvalue(Expression e, Scope* sc)
+{
+    if (auto ve = e.isVarExp())
+    {
+        auto v = ve.var.isVarDeclaration();
+        if (!okVar(v, sc) || !localType(v.type) || (v.storage_class & (STC.const_ | STC.immutable_)) ||
+            ve.type && ve.type !is v.type)
+            return null;
+        ve.type = v.type;
+        return ve;
+    }
+    if (auto ae = e.isArrayExp())
+    {
+        // element of a slice of mutable scalars
+        if (!ae.arguments || ae.arguments.length != 1 || (*ae.arguments)[0].op == EXP.interval)
+            return null;
+        auto r = index(ae.loc, ae.e1, (*ae.arguments)[0], true, null, sc);
+        if (!r || r.type.mod || !localType(r.type))
+            return null;
+        return r;
+    }
+    auto ie = e.isIdentifierExp();
+    if (!ie || ie.parens)
+        return null;
+    lastField = null;
+    auto v = localVar(ie, sc);
+    if (!v && lastField)
+    {
+        // a field of `this` outside constructors
+        if (sc.func.isCtorDeclaration() || sc.func.isPostBlitDeclaration() || sc.func.isDtorDeclaration() ||
+            !localType(lastField.type))
+            return null;
+        auto r = fieldExp(ie, lastField, sc);
+        if (!r || r.isDotVarExp().e1.type.mod)
+            return null;
+        return r;
+    }
+    if (!v || !localType(v.type) || (v.storage_class & (STC.const_ | STC.immutable_)))
+        return null;
+    auto ve = new VarExp(ie.loc, v);
+    ve.type = v.type;
+    return ve;
+}
+
+bool isLiteral(Expression e)
+{
+    return e.op == EXP.int64 || e.op == EXP.float64;
+}
+
+/// Checks on a literal right operand: false if the generic path reports
+/// an error for it (division by zero, shift count out of range).
+bool literalOk(EXP op, Expression e2, Type t)
+{
+    auto ie = e2.isIntegerExp();
+    if (!ie)
+        return true;
+    t = unqual(t);
+    switch (op)
+    {
+    case EXP.div, EXP.mod, EXP.divAssign, EXP.modAssign:
+        return !integralType(t) || ie.getInteger() != 0;
+    case EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
+         EXP.leftShiftAssign, EXP.rightShiftAssign, EXP.unsignedRightShiftAssign:
+        return ie.getInteger() < ((t is Type.tint32 || t is Type.tuns32) ? 32 : 64);
+    default:
+        return true;
+    }
+}
+
+Expression fexp(Expression e, Scope* sc)
+{
+    switch (e.op)
+    {
+    case EXP.int64:
+        if (!e.type || !integralType(e.type) && e.type !is Type.tbool)
+            return null;
+        return e;
+
+    case EXP.float64:
+        if (e.type !is Type.tfloat64 && e.type !is Type.tfloat32)
+            return null;
+        return e;
+
+    case EXP.identifier:
+        return varExp(e.isIdentifierExp(), sc);
+
+    case EXP.variable:
+    {
+        auto ve = e.isVarExp();
+        auto v = ve.var.isVarDeclaration();
+        if (!okVar(v, sc) || ve.type && ve.type !is v.type)
+            return fail(e);
+        if (v.type.mod)
+            needOptimize = true;
+        ve.type = v.type;
+        return ve;
+    }
+
+    case EXP.cast_:
+    {
+        import dmd.dcast : castTo;
+        auto ce = e.isCastExp();
+        if (!ce.to || ce.mod != cast(ubyte)~0 || ce.e1.op == EXP.address || ce.e1.op == EXP.star ||
+            ce.e1.op == EXP.negate || ce.e1.op == EXP.uadd)
+            return fail(e);
+        Type to = scalarType(ce.to, sc);
+        if (!to)
+            return fail(e);
+        auto e1 = fexp(ce.e1, sc);
+        if (!e1 || !localType(unqual(e1.type)))
+            return null;
+        if (unqual(e1.type) is to && e1.type !is to)
+            return fail(e);     // qualifier-only cast
+        if (isLiteral(e1) || e1.type.mod)
+            needOptimize = true;
+        ce.to = to;
+        ce.e1 = e1;
+        auto r = e1.castTo(sc, to);
+        if (!r.isCastExp() && r !is e1)
+            needOptimize = true;    // e.g. pushed into the branches of ?:
+        return r;
+    }
+
+    case EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod:
+    case EXP.and, EXP.or, EXP.xor:
+    case EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual:
+    case EXP.equal, EXP.notEqual:
+    {
+        auto be = cast(BinExp)e;
+        auto e1 = fexp(be.e1, sc);
+        if (!e1)
+            return null;
+        auto e2 = fexp(be.e2, sc);
+        if (!e2)
+            return null;
+        auto u1 = unqual(e1.type), u2 = unqual(e2.type);
+        if (!u1 || !u2 || !localType(u1) || !localType(u2))
+            return null;
+        const bitop = e.op == EXP.and || e.op == EXP.or || e.op == EXP.xor;
+        const cmp = e.op == EXP.lessThan || e.op == EXP.lessOrEqual || e.op == EXP.greaterThan ||
+                    e.op == EXP.greaterOrEqual || e.op == EXP.equal || e.op == EXP.notEqual;
+        const eq = e.op == EXP.equal || e.op == EXP.notEqual;
+        if ((u1 is Type.tbool || u2 is Type.tbool) && !eq)
+            return null;
+        if (isLiteral(e1) && isLiteral(e2))
+            return null;    // constant folding
+        Type t;
+        if (e1.type is e2.type && !e1.type.mod && u1 !is Type.tbool)
+            t = e1.type;    // typeMerge: no conversions
+        else
+        {
+            // the usual arithmetic conversions, as the generic path does them
+            import dmd.dcast : typeMerge;
+            Expression x1 = e1, x2 = e2;
+            t = typeMerge(sc, e.op, x1, x2);
+            if (!t || x1.op == EXP.error || x2.op == EXP.error)
+                return null;    // (no errors: all operands are scalars)
+            e1 = x1;
+            e2 = x2;
+            needOptimize = true;
+        }
+        auto ut = unqual(t);
+        if (!ut || !localType(ut) || bitop && !integralType(ut))
+            return null;
+        if (!literalOk(e.op, e2, ut))
+            return null;
+        be.e1 = e1;
+        be.e2 = e2;
+        be.type = cmp ? Type.tbool : t;
+        return be;
+    }
+
+    case EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift:
+    {
+        auto be = cast(BinExp)e;
+        auto e1 = fexp(be.e1, sc);
+        if (!e1)
+            return null;
+        auto e2 = fexp(be.e2, sc);
+        if (!e2)
+            return null;
+        Type t1 = unqual(e1.type);
+        if (!t1 || !integralType(t1) || unqual(e2.type) !is Type.tint32 || isLiteral(e1))
+            return null;
+        if (!literalOk(e.op, e2, t1))
+            return null;
+        if (e2.type !is Type.tint32)
+        {
+            import dmd.dcast : castTo;
+            e2 = e2.castTo(sc, Type.tint32);
+            needOptimize = true;
+        }
+        be.e1 = e1;
+        be.e2 = e2;
+        be.type = e1.type;
+        return be;
+    }
+
+    case EXP.andAnd, EXP.orOr:
+    {
+        auto be = cast(BinExp)e;
+        auto e1 = fexp(be.e1, sc);
+        if (!e1 || e1.type !is Type.tbool || isLiteral(e1))
+            return null;
+        auto e2 = fexp(be.e2, sc);
+        if (!e2 || e2.type !is Type.tbool || isLiteral(e2))
+            return null;
+        be.e1 = e1;
+        be.e2 = e2;
+        be.type = Type.tbool;
+        return be;
+    }
+
+    case EXP.not:
+    {
+        auto ue = cast(UnaExp)e;
+        auto e1 = fexp(ue.e1, sc);
+        if (!e1 || e1.type !is Type.tbool || isLiteral(e1))
+            return null;
+        ue.e1 = e1;
+        ue.type = Type.tbool;
+        return ue;
+    }
+
+    case EXP.negate, EXP.tilde:
+    {
+        auto ue = cast(UnaExp)e;
+        auto e1 = fexp(ue.e1, sc);
+        if (!e1 || isLiteral(e1) || !arithType(e1.type))
+            return null;
+        if (e.op == EXP.tilde && !integralType(e1.type))
+            return null;
+        ue.e1 = e1;
+        ue.type = e1.type;
+        return ue;
+    }
+
+    case EXP.assign:
+    {
+        auto ae = cast(AssignExp)e;
+        if (ae.memset != MemorySet.none)
+            return null;
+        auto e1 = lvalue(ae.e1, sc);
+        if (!e1)
+            return null;
+        auto e2 = fexp(ae.e2, sc);
+        if (!e2 || e2.type !is e1.type)
+            return null;
+        ae.e1 = e1;
+        ae.e2 = e2;
+        ae.type = e1.type;
+        return ae;
+    }
+
+    case EXP.addAssign, EXP.minAssign, EXP.mulAssign, EXP.divAssign, EXP.modAssign,
+         EXP.andAssign, EXP.orAssign, EXP.xorAssign:
+    {
+        auto be = cast(BinExp)e;
+        auto e1 = lvalue(be.e1, sc);
+        if (!e1 || !arithType(e1.type))
+            return null;
+        auto e2 = fexp(be.e2, sc);
+        if (!e2)
+            return null;
+        if (arithMerge(e1.type, e2.type) !is e1.type)
+            return null;
+        if (e.op == EXP.andAssign || e.op == EXP.orAssign || e.op == EXP.xorAssign)
+        {
+            if (!integralType(e1.type) || !integralType(e2.type))
+                return null;
+        }
+        if (!literalOk(e.op, e2, e1.type))
+            return null;
+        e2 = convert(e2, e1.type, sc);
+        if (!e2)
+            return null;
+        be.e1 = e1;
+        be.e2 = e2;
+        be.type = e1.type;
+        return be;
+    }
+
+    case EXP.leftShiftAssign, EXP.rightShiftAssign, EXP.unsignedRightShiftAssign:
+    {
+        auto be = cast(BinExp)e;
+        auto e1 = lvalue(be.e1, sc);
+        if (!e1 || e1.type !is Type.tint32)   // else the shift count gets two casts
+            return null;
+        auto e2 = fexp(be.e2, sc);
+        if (!e2 || e2.type !is Type.tint32 || !literalOk(e.op, e2, e1.type))
+            return null;
+        be.e1 = e1;
+        be.e2 = e2;
+        be.type = e1.type;
+        return be;
+    }
+
+    case EXP.plusPlus, EXP.minusMinus:
+    {
+        auto pe = cast(PostExp)e;
+        auto e1 = lvalue(pe.e1, sc);
+        if (!e1 || e1.type !is Type.tint32 || pe.e2.type !is Type.tint32)
+            return null;
+        Expression e2 = pe.e2;
+        if (e1.type !is Type.tint32)
+        {
+            import dmd.dcast : castTo;
+            e2 = e2.castTo(sc, e1.type);
+            needOptimize = true;
+        }
+        pe.e1 = e1;
+        pe.e2 = e2;
+        pe.type = e1.type;
+        return pe;
+    }
+
+    case EXP.prePlusPlus, EXP.preMinusMinus:
+    {
+        // the generic path rewrites ++e1 as e1 += 1
+        auto pe = cast(PreExp)e;
+        auto e1 = lvalue(pe.e1, sc);
+        if (!e1 || e1.type !is Type.tint32)
+            return null;
+        Expression e2 = IntegerExp.literal!1;
+        if (e1.type !is Type.tint32)
+        {
+            import dmd.dcast : castTo;
+            e2 = e2.castTo(sc, e1.type);
+            needOptimize = true;
+        }
+        BinExp r = e.op == EXP.prePlusPlus ? new AddAssignExp(e.loc, e1, e2) : new MinAssignExp(e.loc, e1, e2);
+        r.type = e1.type;
+        return r;
+    }
+
+    case EXP.declaration:
+        return declaration(e.isDeclarationExp(), sc);
+
+    case EXP.dotVariable:
+    {
+        auto dve = e.isDotVarExp();
+        auto v = dve.var.isVarDeclaration();
+        if (!v)
+            return fail(e);
+        auto e1 = fexp(dve.e1, sc);
+        if (!e1)
+            return null;
+        auto sd = plainStruct(e1.type);
+        if (!sd || !okField(v, sd))
+            return fail(e);
+        dve.e1 = e1;
+        dve.type = v.type.addMod(e1.type.mod);
+        return dve;
+    }
+
+    case EXP.array:
+    {
+        auto ae = e.isArrayExp();
+        if (!ae.arguments || ae.arguments.length != 1 || (*ae.arguments)[0].op == EXP.interval)
+            return fail(e);
+        return index(ae.loc, ae.e1, (*ae.arguments)[0], ae.modifiable, null, sc);
+    }
+
+    case EXP.index:
+    {
+        auto ie = e.isIndexExp();
+        if (ie.lengthVar || ie.indexIsInBounds)
+            return fail(e);
+        return index(ie.loc, ie.e1, ie.e2, ie.modifiable, ie, sc);
+    }
+
+    case EXP.call:
+        return call(e.isCallExp(), sc);
+
+    case EXP.this_:
+    {
+        auto te = thisExp(e.loc, sc);
+        if (!te)
+            return fail(e);
+        return te;
+    }
+
+    case EXP.dotIdentifier:
+    {
+        import dmd.id : Id;
+        import dmd.dsymbolsem : search;
+        auto die = e.isDotIdExp();
+        if (die.arrow || die.wantsym || die.noderef || die.rvalue)
+            return fail(e);
+        auto e1 = fexp(die.e1, sc);
+        if (!e1)
+            return null;
+        if (scalarSlice(e1.type) && die.ident == Id.length)
+        {
+            auto le = new ArrayLengthExp(die.loc, e1);
+            le.type = Type.tsize_t;
+            return le;
+        }
+        auto sd = plainStruct(e1.type);
+        if (!sd)
+            return fail(e);
+        auto s = sd.search(die.loc, die.ident);
+        auto v = s ? s.isVarDeclaration() : null;
+        if (!v || !okField(v, sd))
+            return fail(e);
+        return dotVar(die.loc, e1, v);
+    }
+
+    case EXP.question:
+    {
+        auto ce = e.isCondExp();
+        auto ec = fexp(ce.econd, sc);
+        if (!ec || isLiteral(ec) || !localType(unqual(ec.type)))
+            return null;
+        auto e1 = fexp(ce.e1, sc);
+        if (!e1)
+            return null;
+        auto e2 = fexp(ce.e2, sc);
+        if (!e2)
+            return null;
+        Type t;
+        if (e1.type is e2.type)
+        {
+            if (!localType(unqual(e1.type)))
+                return null;
+            t = e1.type;
+        }
+        else
+        {
+            t = arithMerge(e1.type, e2.type);
+            if (!t)
+                return null;
+            e1 = convert(e1, t, sc);
+            if (!e1)
+                return null;
+            e2 = convert(e2, t, sc);
+            if (!e2)
+                return null;
+        }
+        ce.econd = ec;
+        ce.e1 = e1;
+        ce.e2 = e2;
+        ce.type = t;
+        return ce;
+    }
+
+    default:
+        return fail(e);
+    }
+}
+
+/***************************************
+ * `T v = init;` of a local scalar: what DeclarationExp semantic and
+ * VarDeclaration semantic come to for it.
+ */
+Expression declaration(DeclarationExp de, Scope* sc)
+{
+    import dmd.dsymbolsem : insert;
+    import dsem = dmd.dsymbolsem;
+    import dmd.globals : global;
+    import dmd.init : ExpInitializer;
+    import tsem = dmd.typesem;
+
+    __gshared void* varVtbl;
+    if (!varVtbl)
+        varVtbl = *cast(void**) cast(void*) new VarDeclaration(Loc.initial, null, null, null);
+    auto v = de.declaration.isVarDeclaration();
+    if (!v || *cast(void**) cast(void*) v != varVtbl)
+        return null;
+    if (v.semanticRun != PASS.initial || v._scope || !v.ident || v.overlapped || v.aliasTuple)
+        return why(0);
+    const stc = v.storage_class;
+    if (stc & ~(STC.temp | STC.foreach_ | STC.const_ | STC.auto_))
+        return why(1);
+    if (sc.stc != STC.none || sc.inunion || sc.userAttribDecl || sc.aligndecl || sc.func.fes)
+        return why(2);
+    Type declared;      // the written type after type semantic; null if inferred
+    if (v.type)
+    {
+        if (stc & STC.auto_)
+            return why(1);
+        declared = scalarType(v.type, sc);
+        if (!declared)
+            return why(4);
+    }
+    else if (!(stc & (STC.auto_ | STC.const_)))
+        return why(3);
+    auto ei = v._init ? v._init.isExpInitializer() : null;
+    if (!ei)
+        return why(5);
+
+    // `v` must go into the scope without conflict or shadowing (else the
+    // generic path reports it)
+    auto inner = sc.inner();
+    if (!inner || !inner.scopesym)
+        return null;
+    if (inner.scopesym.symtab && inner.scopesym.symtab.lookup(v.ident))
+        return why(6);
+    for (Scope* scx = sc.enclosing; scx && scx.func == sc.func; scx = scx.enclosing)
+    {
+        if (!scx.scopesym || !scx.scopesym.symtab)
+            continue;
+        if (scx.scopesym.symtab.lookup(v.ident))
+            return why(6);
+    }
+
+    auto orig = sc.func.localsymtab.lookup(v.ident);
+    if (orig && orig.localNum == ushort.max)
+        return null;
+
+    // the initializer is typed before `v` is in scope
+    auto e2 = fexp(ei.exp, sc);
+    if (!e2)
+        return null;
+    Type t = declared;
+    if (!t)
+    {
+        // inferred from the initializer
+        if (e2.type.mod || !localType(e2.type))
+            return why(3);
+        t = e2.type;
+    }
+    Type vtype = (stc & STC.const_) ? t.constOf() : t;
+    if (e2.type !is vtype)
+    {
+        if (arithMerge(t, e2.type) !is t || e2.type is Type.tfloat64 && t !is Type.tfloat64)
+            return why(7);
+        if (auto ie = e2.isIntegerExp())
+        {
+            if (cast(long)ie.getInteger() < 0)
+                return why(7);
+        }
+        import dmd.dcast : implicitCastTo;
+        e2 = e2.implicitCastTo(sc, vtype);
+        needOptimize = true;
+    }
+
+    // VarDeclaration semantic
+    if (!declared)
+    {
+        v.storage_class &= ~STC.auto_;
+        v.originalType = t;     // syntaxCopy of a basic type is itself
+    }
+    else if (!v.originalType)
+        v.originalType = v.type.syntaxCopy();
+    v.type = vtype;
+    v.sequenceNumber = global.varSequenceNumber++;
+    v.maybeScope = true;
+    v.userAttribDecl = sc.userAttribDecl;
+    v.cppnamespace = sc.namespace;
+    v._linkage = sc.linkage;
+    v.visibility = sc.visibility;
+    v.alignment = dsem.alignment(sc);
+    v.parent = sc.parent;
+    if (v.alignment.isDefault())
+        v.alignment = tsem.alignment(v.type);
+
+    auto ve = new VarExp(v.loc, v);
+    ve.type = v.type;
+    auto ce = new ConstructExp(v.loc, ve, e2);
+    ce.type = v.type;
+    ei.exp = needOptimize ? ce.optimize(WANTvalue) : ce;
+    v.semanticRun = PASS.semanticdone;
+    if (sc.scopesym && !sc.scopesym.isAggregateDeclaration())
+    {
+        for (ScopeDsymbol sym = sc.scopesym; sym && v.endlinnum == 0;
+             sym = sym.parent ? sym.parent.isScopeDsymbol() : null)
+            v.endlinnum = sym.endlinnum;
+    }
+
+    // DeclarationExp semantic
+    v.parent = sc.parent;
+    sc.insert(v);
+    if (!sc.func.localsymtab.insert(v))
+    {
+        v.localNum = cast(ushort)(orig.localNum + 1);
+        sc.func.localsymtab.update(v);
+    }
+    v.semanticRun = PASS.semantic2done;
+    de.type = Type.tvoid;
+    return de;
+}
