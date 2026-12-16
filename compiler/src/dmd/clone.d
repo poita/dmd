@@ -13,6 +13,7 @@
 module dmd.clone;
 
 import core.stdc.stdio;
+import core.stdc.stdlib : getenv;
 import dmd.aggregate;
 import dmd.arraytypes;
 import dmd.astenums;
@@ -913,6 +914,18 @@ private Statement hashStatements(StructDeclaration sd, Loc loc)
                 break;
         }
     }
+    __gshared FuncDeclaration getHashFd;
+    __gshared bool getHashLooked;
+    if (!getHashLooked && Type.dtypeinfo && Type.dtypeinfo.semanticRun >= PASS.semanticdone && !getenv("DMD_NOGETHASHFD"))
+    {
+        getHashLooked = true;
+        if (auto s = Type.dtypeinfo.search(loc, Identifier.idPool("getHash")))
+        {
+            auto fd = s.isFuncDeclaration();
+            if (fd && !fd.overnext && fd.type && fd.type.deco && fd.isVirtual())
+                getHashFd = fd;
+        }
+    }
     auto idh = Identifier.idPool("h");
     Statements stmts;
     // .object.size_t h = 0;
@@ -924,7 +937,9 @@ private Statement hashStatements(StructDeclaration sd, Loc loc)
         Expression ef = new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false);
         Expression ea = new CastExp(loc, new AddrExp(loc, ef), Type.tvoid.constOf().pointerTo());
         Expression eti = new TypeidExp(loc, v.type.addMod(MODFlags.const_));
-        Expression call = new CallExp(loc, new DotIdExp(loc, eti, Identifier.idPool("getHash")), ea);
+        // TypeInfo.getHash resolved once instead of a member lookup for each field
+        Expression call = getHashFd ? new CallExp(loc, new DotVarExp(loc, eti, getHashFd, false), ea)
+                                    : new CallExp(loc, new DotIdExp(loc, eti, Identifier.idPool("getHash")), ea);
         Expression sum = new AddExp(loc, new MulExp(loc, new IdentifierExp(loc, idh), new IntegerExp(loc, 33, Type.tint32)), call);
         stmts.push(new ExpStatement(loc, new AssignExp(loc, new IdentifierExp(loc, idh), sum)));
     }

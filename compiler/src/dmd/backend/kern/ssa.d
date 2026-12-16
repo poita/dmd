@@ -314,7 +314,7 @@ long sconstVal(uint v)
     switch (ins[v].ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
 }
 
-private uint bsfU(ulong v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
+private uint bsfU(ulong v) { import core.bitop : bsf; return bsf(v); }
 
 /// Binary integer operation with folding and algebraic simplification
 uint binop(Op op, ubyte ty, uint a, uint b)
@@ -615,7 +615,7 @@ uint divByConst(Op op, ubyte ty, uint a, ulong y)
     return binop(Op.sub, ty, a, binop(Op.mul, ty, q, konst(ty, y)));
 }
 
-uint bsfU64(ulong v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
+uint bsfU64(ulong v) { import core.bitop : bsf; return bsf(v); }
 
 /// The value v, known to be 0 or 1, negated
 uint notBool(uint b)

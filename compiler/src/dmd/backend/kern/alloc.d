@@ -327,11 +327,19 @@ private void computeWant()
 {
     want.setLen(ins.n); takenUntil.setLen(ins.n);
     foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
+    bool anyWant;
     foreach (p; 0 .. order.n)
     {
         const v = order[p];
         if (v == none || ins[v].op != Op.phi || (isFloat(ins[v].ty) && noFloatWant)) continue;
-        foreach (k; 0 .. ins[v].b) { const o = phiops[ins[v].a + k]; if (!isVirtual(ins[o].op) && (ins[o].fl & Flive) && want[o] == none && o != v) want[o] = v; }
+        foreach (k; 0 .. ins[v].b) { const o = phiops[ins[v].a + k]; if (!isVirtual(ins[o].op) && (ins[o].fl & Flive) && want[o] == none && o != v) { want[o] = v; anyWant = true; } }
+    }
+    if (!anyWant)
+    {
+        candIdx.setLen(ins.n);
+        memset(candIdx.p, 0xFF, ins.n);
+        ncand = 0;
+        return;
     }
     foreach_reverse (p; 0 .. order.n)
     {
@@ -469,7 +477,7 @@ void liveness()
     callsW[order.n] = nw;
 }
 
-uint bsfU(uint v) { uint n = 0; while (!(v & 1)) { v >>= 1; n++; } return n; }
+uint bsfU(uint v) { import core.bitop : bsf; return bsf(v); }
 uint popcntU(uint v) { uint n = 0; for (; v; v &= v - 1) n++; return n; }
 
 /// A merge phi may take over loop phi ph's register if nothing is in that register at the ends of its predecessors
