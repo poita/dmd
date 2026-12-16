@@ -3349,6 +3349,8 @@ private bool checkPurity(VarDeclaration v, Loc loc, Scope* sc)
      */
     if (!sc.func)
         return false;
+    if (v.parent is sc.func && !v.isDataseg())
+        return false; // a local of the function itself (the common case: nothing below applies)
     if (sc.intypeof == 1)
         return false; // allow violations inside typeof(expression)
     if (sc.ctfe || sc.debug_)
@@ -3943,6 +3945,30 @@ private bool checkRightThis(Expression e, Scope* sc)
 Expression resolveProperties(Scope* sc, Expression e)
 {
     //printf("resolveProperties(%s)\n", e.toChars());
+    // fast paths for what resolvePropertiesX leaves as it is (most operands)
+    if (e.type)
+    {
+        switch (e.op)
+        {
+            case EXP.dot, EXP.overloadSet, EXP.dotTemplateInstance, EXP.dotTemplateDeclaration, EXP.scope_,
+                 EXP.template_, EXP.dotVariable, EXP.call, EXP.error:
+                break;
+            case EXP.variable:
+            {   // a variable that is not lazy: only the purity and `this` checks
+                auto ve = e.isVarExp();
+                auto v = ve.var.isVarDeclaration();
+                if (!v || (v.storage_class & STC.lazy_) || (sc && sc.inCfile) || e.type.toBasetype().isTypeFunction())
+                    break;
+                if (v.checkPurity(ve.loc, sc))
+                    return ErrorExp.get();
+                if (e.checkRightThis(sc))
+                    return ErrorExp.get();
+                return e;
+            }
+            default:
+                return e;
+        }
+    }
     e = resolvePropertiesX(sc, e);
     if (e.checkRightThis(sc))
         return ErrorExp.get();

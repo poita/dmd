@@ -329,6 +329,9 @@ MATCH implicitConvTo(Expression e, Type t)
             eSink.error(e.loc, "`%s` is not an expression", e.toErrMsg());
             e.type = Type.terror;
         }
+        // (optimizing keeps the type: the same type is an exact match without folding the whole operand)
+        if (e.type.equals(t) && t.ty != Terror)
+            return MATCH.exact;
 
         Expression ex = e.optimize(WANTvalue);
         if (ex.type.equals(t))

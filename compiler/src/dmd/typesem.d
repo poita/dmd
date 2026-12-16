@@ -1978,13 +1978,6 @@ void purityLevel(TypeFunction typeFunction)
  */
 extern (D) bool checkComplexTransition(Type type, Loc loc, Scope* sc)
 {
-    if (sc.isDeprecated())
-        return false;
-    // Don't complain if we're inside a template constraint
-    // https://issues.dlang.org/show_bug.cgi?id=21831
-    if (sc.inTemplateConstraint)
-        return false;
-
     Type t = type.baseElemOf();
     while (t.ty == Tpointer || t.ty == Tarray)
         t = t.nextOf().baseElemOf();
@@ -1995,6 +1988,13 @@ extern (D) bool checkComplexTransition(Type type, Loc loc, Scope* sc)
 
     if (t.isImaginary() || t.isComplex())
     {
+        // (these walk the scopes: asked only for a type that may need the message)
+        if (sc.isDeprecated())
+            return false;
+        // Don't complain if we're inside a template constraint
+        // https://issues.dlang.org/show_bug.cgi?id=21831
+        if (sc.inTemplateConstraint)
+            return false;
         if (sc.inCfile)
             return true;            // complex/imaginary not deprecated in C code
         Type rt;
