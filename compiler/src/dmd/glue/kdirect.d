@@ -230,6 +230,15 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
     return null;
 }
 
+/// v holds the address of its value: a ref variable, or a parameter the ABI passes as
+/// the address of a copy (AArch64 aggregates over 16 bytes; Win64 odd sizes), whose
+/// symbol has pointer type (see ISX64REF in e2ir)
+bool refVar(VarDeclaration v)
+{
+    import dmd.glue.e2ir : ISX64REF;
+    return v.isReference() || (v.isParameter() && ISX64REF(v));
+}
+
 /// A scalar the kernel holds in one register
 bool scalarOk(Type t)
 {
@@ -866,7 +875,7 @@ struct Direct
         {
             if (auto v = localVar(e, fd))
             {
-                if (v.isReference()) return null;
+                if (refVar(v)) return null;
                 return v;
             }
             if (e.op == EXP.dotVariable)
@@ -1482,7 +1491,7 @@ struct Direct
             {
                 auto v = e.isVarExp().var.isVarDeclaration();
                 Symbol* s = symOf(v);
-                if (v.isReference())
+                if (refVar(v))
                 {   // the parameter is the address
                     const si = localIndex(s);
                     r.a = splitAddr(val(readLocal(si, 0, Ty.i64, 8)));
