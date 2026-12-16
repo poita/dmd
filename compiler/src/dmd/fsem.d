@@ -157,12 +157,22 @@ bool fsemWorth(Expression e)
     }
 }
 
+private __gshared FuncDeclaration lastFd;
+private __gshared bool lastIn;
+
+/// Forget what the fast path caches about the current session (for deinitializeDMD)
+public void deinitializeFsem()
+{
+    lastFd = null;
+    lastIn = false;
+    lastField = null;
+    cache = SearchCache.init;
+}
+
 /// Whether the fast path skips the body of fd: template instances (unless
 /// DMD_FSEMINST=1) (cached for the last function asked)
 private bool inInstance(FuncDeclaration fd)
 {
-    __gshared FuncDeclaration lastFd;
-    __gshared bool lastIn;
     if (fd !is lastFd)
     {
         lastFd = fd;
@@ -1730,7 +1740,7 @@ Expression declaration(DeclarationExp de, Scope* sc)
 
     __gshared void* varVtbl;
     if (!varVtbl)
-        varVtbl = *cast(void**) cast(void*) new VarDeclaration(Loc.initial, null, null, null);
+        varVtbl = *cast(void**) cast(void*) new VarDeclaration(Loc.initial, null, Id.This, null);
     auto v = de.declaration.isVarDeclaration();
     if (!v || *cast(void**) cast(void*) v != varVtbl)
         return null;

@@ -200,6 +200,18 @@ void deinitializeDMD()
     Dsymbol.deinitialize();
     EscapeState.reset();
     DFAAllocator.deinitialize();
+
+    // caches of the compile-speed work that hold declarations of this session
+    import dmd.clone : deinitializeCloneCaches;
+    import dmd.fsem : deinitializeFsem;
+    import dmd.inline : deinitializeInlineCaches;
+    import dmd.semantic3 : deinitializeRTInfoShortcut;
+    import dmd.templatesem : deinitializeDeduceCache;
+    deinitializeCloneCaches();
+    deinitializeFsem();
+    deinitializeInlineCaches();
+    deinitializeRTInfoShortcut();
+    deinitializeDeduceCache();
 }
 
 /**

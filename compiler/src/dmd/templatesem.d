@@ -8454,6 +8454,16 @@ private struct DeduceEntry
 }
 private __gshared DeduceEntry*[const(char)[]] deduceCache;
 private __gshared ubyte[void*] deduceTdOk;      // 1: cacheable template, 2: not
+
+/// Forget the deduction cache and the FESTAT tables (for deinitializeDMD):
+/// they hold declarations of the current session
+public void deinitializeDeduceCache()
+{
+    deduceCache = null;
+    deduceTdOk = null;
+    feSeen = null;
+    feProf = null;
+}
 __gshared ulong deduceHits, deduceMisses, deduceUncacheable;
 
 private bool deduceTdCacheable(TemplateDeclaration td)

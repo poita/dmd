@@ -928,6 +928,18 @@ FuncDeclaration buildXtoHash(StructDeclaration sd, Scope* sc)
     return fop;
 }
 
+
+// object.TypeInfo.getHash, looked up once per compiler session
+private __gshared FuncDeclaration getHashFd;
+private __gshared bool getHashLooked;
+
+/// Forget what clone.d caches about the current session (for deinitializeDMD)
+public void deinitializeCloneCaches()
+{
+    getHashFd = null;
+    getHashLooked = false;
+}
+
 /* The statements the code mixed in by `buildXtoHash` comes to for a struct whose
  * fields all take its last branch (no class references, no bit fields, no context
  * pointer), built
@@ -951,8 +963,6 @@ private Statement hashStatements(StructDeclaration sd, Loc loc)
                 break;
         }
     }
-    __gshared FuncDeclaration getHashFd;
-    __gshared bool getHashLooked;
     if (!getHashLooked && Type.dtypeinfo && Type.dtypeinfo.semanticRun >= PASS.semanticdone && !getenv("DMD_NOGETHASHFD"))
     {
         getHashLooked = true;

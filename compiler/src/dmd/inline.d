@@ -3389,6 +3389,12 @@ private __gshared bool[void*] inlinedInto;
 /// The functions that have a function nested in them, directly or deeper, or in code inlined into them
 private __gshared bool[void*] declaresNested;
 
+/// Forget per-session inliner caches (for deinitializeDMD)
+public void deinitializeInlineCaches()
+{
+    declaresNested = null;
+}
+
 /// Records that `nested` is declared inside the functions around it
 public void noteNestedFunction(FuncDeclaration nested)
 {
