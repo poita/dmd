@@ -3483,6 +3483,19 @@ Type typeMerge(Scope* sc, EXP op, ref Expression pe1, ref Expression pe2)
         return Lret(towards);
     }
 
+    // fast path: both operands of the same unqualified basic type that integral
+    // promotion leaves alone
+    if (op != EXP.question && e1.type is e2.type && !e1.type.mod && !(sc && sc.inCfile))
+    {
+        switch (e1.type.ty)
+        {
+            case Tint32, Tuns32, Tint64, Tuns64, Tfloat32, Tfloat64, Tfloat80:
+                return Lret(e1.type);
+            default:
+                break;
+        }
+    }
+
     Type t1b = e1.type.toBasetype();
     Type t2b = e2.type.toBasetype();
 

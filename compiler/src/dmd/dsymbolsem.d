@@ -2336,7 +2336,9 @@ private extern(C++) final class DsymbolSemanticVisitor : Visitor
             }
 
             auto tid = t ? t.isTypeIdentifier() : null;
-            auto autoIdent = Identifier.idPool(Token.toString(TOK.auto_));
+            __gshared Identifier autoIdent;
+            if (tid && !autoIdent)
+                autoIdent = Identifier.idPool(Token.toString(TOK.auto_));
             if (!tid || tid.ident != autoIdent)
                 autoDollarDims = null;
         }

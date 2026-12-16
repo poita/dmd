@@ -17014,6 +17014,17 @@ private bool checkArithmetic(Expression e, EXP op)
 {
     if (op == EXP.error)
         return true;
+    // fast path: a value of a basic arithmetic type
+    switch (e.type.ty)
+    {
+        case Tint8, Tuns8, Tint16, Tuns16, Tint32, Tuns32, Tint64, Tuns64,
+             Tfloat32, Tfloat64, Tfloat80, Tchar, Twchar, Tdchar:
+            if (e.op != EXP.type)
+                return e.checkValue();
+            break;
+        default:
+            break;
+    }
     if (e.type.toBasetype().ty == Terror)
         return true;
     auto eSink = global.errorSink;

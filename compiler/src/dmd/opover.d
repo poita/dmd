@@ -556,6 +556,10 @@ Expression opOverloadBinary(BinExp e, Scope* sc, Type[2] aliasThisStop)
     if (Expression err = binSemanticProp(e, sc))
         return err;
 
+    // fast path: no struct or class (or enum of one) on either side, nothing to overload
+    if (plainOperand(e.e1.type) && plainOperand(e.e2.type))
+        return null;
+
     auto eSink = global.errorSink;
 
     AggregateDeclaration ad1 = isAggregate(e.e1.type);
@@ -1136,8 +1140,22 @@ private Expression pickBestBinaryOverload(Scope* sc, Objects* tiargs, Dsymbol s,
 /******************************************
  * Common code for overloading of EqualExp and CmpExp
  */
+/// True if `t` can be neither an aggregate nor an enum of one, so no operator overloading or `alias this` applies
+private bool plainOperand(Type t)
+{
+    switch (t.ty)
+    {
+        case Tstruct, Tclass, Tenum:
+            return false;
+        default:
+            return true;
+    }
+}
+
 private Expression compare_overload(BinExp e, Scope* sc, Identifier id, ref EXP cmpOp, Type[2] aliasThisStop)
 {
+    if (plainOperand(e.e1.type) && plainOperand(e.e2.type))
+        return null;
     //printf("BinExp::compare_overload(id = %s) %s\n", id.toChars(), e.toChars());
     AggregateDeclaration ad1 = isAggregate(e.e1.type);
     AggregateDeclaration ad2 = isAggregate(e.e2.type);
