@@ -7788,7 +7788,7 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
                 Expression e1 = exp.e1;
                 if (auto pe = e1.isPtrExp())
                     e1 = pe.e1;
-                while (auto ce = e1.isCastExp())
+                for (auto ce = e1.isCastExp(); ce; ce = e1.isCastExp())
                     e1 = ce.e1;
                 if (auto ae = e1.isAddrExp())
                     if (auto ve = ae.e1.isVarExp())
