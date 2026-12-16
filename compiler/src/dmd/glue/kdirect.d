@@ -590,6 +590,11 @@ struct Direct
                 if (ae.memset != MemorySet.none) return no("block assign");
                 if (!valueTypeOk(t1, false)) return no("assign type");
                 if (ae.e1.op == EXP.arrayLength || ae.e1.op == EXP.slice) return no("assign to length or slice");
+                if (t1.ty == Tstruct && ae.e2.op == EXP.int64)
+                {   // T x; of an all-zero struct: the initializer is the integer 0 (see dsymbolsem)
+                    if (ae.e2.isIntegerExp().toInteger() != 0) return no("struct from integer");
+                    return checkLvalue(ae.e1);
+                }
                 if (ae.e2.op == EXP.structLiteral)
                 {
                     if (!checkLvalue(ae.e1)) return false;
@@ -979,6 +984,11 @@ struct Direct
             case EXP.assign: case EXP.construct: case EXP.blit:
             {
                 auto ae = cast(AssignExp)e;
+                if (ae.e1.type.toBasetype().ty == Tstruct && ae.e2.op == EXP.int64)
+                {
+                    scanLvalue(ae.e1, true, false);
+                    break;
+                }
                 if (auto sle = ae.e2.isStructLiteralExp())
                 {
                     scanLvalue(ae.e1, true, false);
@@ -1710,6 +1720,12 @@ struct Direct
             case EXP.assign: case EXP.construct: case EXP.blit:
             {
                 auto ae = cast(AssignExp)e;
+                if (ae.e1.type.toBasetype().ty == Tstruct && ae.e2.op == EXP.int64)
+                {
+                    zeroFill(ae.e1);
+                    if (unused) return r;
+                    return read(lvalue(ae.e1), ae.e1.type);
+                }
                 if (auto sle = ae.e2.isStructLiteralExp())
                 {
                     structLit(ae.e1, sle);
@@ -1960,6 +1976,40 @@ struct Direct
     }
 
     /// Construct the struct lvalue e1 from the literal sle
+    /// write zeros over the whole of a struct lvalue
+    void zeroLv(LV lv, Type t)
+    {
+        const size = cast(uint)t.size();
+        const tt = ti(t);
+        V z;
+        if (tt.kind == K.int_ || tt.kind == K.flt)
+            z.lo = konst(tt.ty, 0);
+        else if (tt.kind == K.pair)
+        {
+            z.lo = konst(Ty.i64, 0); z.hi = konst(Ty.i64, 0);
+        }
+        else if (size <= 16 && size % 8 == 0)
+        {
+            z.lo = konst(Ty.i64, 0);
+            if (size == 16) z.hi = konst(Ty.i64, 0);
+        }
+        else
+        {
+            const tmp = newTemp((size + 7) & ~7);
+            const fa = frameAddr(tmp, 0);
+            foreach (k; 0 .. (size + 7) / 8) store(Ty.i64, Addr(fa, k * 8), konst(Ty.i64, 0));
+            z.lo = fa; z.addr = true;
+        }
+        write(lv, z, t);
+    }
+
+    void zeroFill(Expression e1)
+    {
+        const lv = lvalue(e1);
+        if (bailed) return;
+        zeroLv(lv, e1.type);
+    }
+
     void structLit(Expression e1, StructLiteralExp sle)
     {
         auto sd = sle.sd;
@@ -1975,23 +2025,7 @@ struct Direct
             end = v.offset + cast(uint)v.type.size();
         }
         if (end != size) holes = true;
-        if (holes)
-        {
-            V z;
-            if (size <= 16 && size % 8 == 0)
-            {
-                z.lo = konst(Ty.i64, 0);
-                if (size == 16) z.hi = konst(Ty.i64, 0);
-            }
-            else
-            {
-                const t = newTemp((size + 7) & ~7);
-                const fa = frameAddr(t, 0);
-                foreach (k; 0 .. (size + 7) / 8) store(Ty.i64, Addr(fa, k * 8), konst(Ty.i64, 0));
-                z.lo = fa; z.addr = true;
-            }
-            write(lv, z, e1.type);
-        }
+        if (holes) zeroLv(lv, e1.type);
         foreach (i, v; sd.fields)
         {
             auto el = (*sle.elements)[i];
