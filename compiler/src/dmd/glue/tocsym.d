@@ -503,7 +503,9 @@ Symbol* toSymbol(Dsymbol s)
             //printf("\ttype = %s\n", fd.type.toChars());
             auto s = symbol_calloc(id[0 .. strlen(id)]);
 
-            s.prettyIdent = fd.toPrettyChars(true);
+            // (only debug information shows it; Mach-O FDE labels fall back to the mangled name)
+            if (driverParams.symdebug)
+                s.prettyIdent = fd.toPrettyChars(true);
 
             /* Make C static functions SCstatic
              */
