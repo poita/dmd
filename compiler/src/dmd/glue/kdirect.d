@@ -13,7 +13,7 @@
 module dmd.glue.kdirect;
 
 import core.stdc.stdio;
-import core.stdc.stdlib : getenv, atoi;
+import core.stdc.stdlib : getenv, atoi, realloc, free;
 import core.stdc.string : strcmp;
 
 import dmd.aggregate;
@@ -306,17 +306,61 @@ struct Loop { uint brk, cont; }
 /// A place in memory or a local: si != none: the local of frame object si, at off
 struct LV { uint si = none; uint off; Addr a; }
 
+/* A stack whose storage is kept between functions (no GC append per function).
+ * The first user at each nesting depth reuses that depth's buffer.
+ */
+struct Stack(T)
+{
+    private T* p;
+    private size_t n, cap;
+    private bool pooled;
+    private __gshared T*[4] poolP;
+    private __gshared size_t[4] poolCap;
+    private __gshared uint poolDepth;
+
+    @disable this(this);
+    ~this()
+    {
+        if (pooled) { --poolDepth; poolP[poolDepth] = p; poolCap[poolDepth] = cap; }
+        else if (p) free(p);
+    }
+    void opOpAssign(string op : "~")(T x)
+    {
+        if (n == cap)
+        {
+            if (!p && !cap && poolDepth < poolP.length)
+            {
+                pooled = true;
+                p = poolP[poolDepth]; cap = poolCap[poolDepth]; poolP[poolDepth] = null;
+                ++poolDepth;
+            }
+            if (n == cap)
+            {
+                cap = cap ? cap * 2 : 16;
+                p = cast(T*) realloc(p, cap * T.sizeof);
+                if (!p) assert(0);
+            }
+        }
+        p[n++] = x;
+    }
+    void pop() { --n; }
+    size_t length() const { return n; }
+    size_t opDollar() const { return n; }
+    ref T opIndex(size_t i) { return p[i]; }
+    T[] opSlice() { return p[0 .. n]; }
+}
+
 struct Direct
 {
     FuncDeclaration fd;
     IRState* irs;
     Symbol* sfunc;
-    VarDeclaration[] locals;        // declared in the body, in order
+    Stack!VarDeclaration locals;    // declared in the body, in order
     const(char)* why;
-    Loop[] loops;
-    uint[] defs;                    // default blocks of the open switches
+    Stack!Loop loops;
+    Stack!uint defs;                // default blocks of the open switches
     bool refResult;                 // fd returns a reference: its return statements give lvalues
-    VarDeclaration[] statics;       // the static locals declared in the body
+    Stack!VarDeclaration statics;   // the static locals declared in the body
 
     // ------------------------------------------------------------ what it handles
 
@@ -1178,7 +1222,7 @@ struct Direct
                     startBlock(bd);
                     loops ~= Loop(x, c);
                     lowerS(sf._body);
-                    loops = loops[0 .. $ - 1];
+                    loops.pop();
                     jumpTo(c);
                     sealBlock(c); startBlock(c);
                     if (sf.increment) effect(sf.increment);
@@ -1195,7 +1239,7 @@ struct Direct
                 sealBlock(bd); startBlock(bd);
                 loops ~= Loop(x, c);
                 lowerS(sf._body);
-                loops = loops[0 .. $ - 1];
+                loops.pop();
                 jumpTo(c);
                 sealBlock(c); startBlock(c);
                 if (sf.increment) effect(sf.increment);
@@ -1212,7 +1256,7 @@ struct Direct
                 startBlock(bd);
                 loops ~= Loop(x, c);
                 lowerS(sd._body);
-                loops = loops[0 .. $ - 1];
+                loops.pop();
                 jumpTo(c);
                 sealBlock(c); startBlock(c);
                 branch(sd.condition, bd, x);
@@ -1246,8 +1290,8 @@ struct Direct
                 loops ~= Loop(x, loops.length ? loops[$ - 1].cont : none);
                 defs ~= def;
                 lowerS(ss._body);
-                defs = defs[0 .. $ - 1];
-                loops = loops[0 .. $ - 1];
+                defs.pop();
+                loops.pop();
                 jumpTo(x);
                 sealBlock(x); startBlock(x);
                 break;
