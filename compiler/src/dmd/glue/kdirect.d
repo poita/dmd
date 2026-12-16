@@ -318,6 +318,17 @@ struct Direct
 
     bool no(const(char)* w) { if (!why) why = w; return false; }
 
+    /// The initialization of ref local v (`ref x = lvalue`), if that is what it has
+    static AssignExp refInit(VarDeclaration v)
+    {
+        auto ie = v._init ? v._init.isExpInitializer() : null;
+        if (!ie || (ie.exp.op != EXP.construct && ie.exp.op != EXP.assign && ie.exp.op != EXP.blit)) return null;
+        auto ae = cast(AssignExp)ie.exp;
+        if (ae.memset != MemorySet.referenceInit) return null;
+        auto ve = ae.e1.isVarExp();
+        return ve && ve.var is v ? ae : null;
+    }
+
     bool check(Statement s)
     {
         if (!s) return true;
@@ -476,7 +487,7 @@ struct Direct
         }
         if (v.toParent2() !is fd) return no("variable of another function");
         if (v.inClosure || v.inAlignSection) return no("closure variable");
-        if (v.isReference() && !v.isParameter()) return no("ref local");
+        if (v.isReference() && !v.isParameter() && !refInit(v)) return no("ref local");
         if (!v.isReference() && !valueTypeOk(v.type, false)) return no("variable type");
         return true;
     }
@@ -497,7 +508,7 @@ struct Direct
             case EXP.float64:
                 return isFloatType(tb) || no("real constant");
             case EXP.null_:
-                return tb.ty != Tarray || no("null slice");
+                return true;
             case EXP.variable:
             {
                 auto v = e.isVarExp().var.isVarDeclaration();
@@ -550,7 +561,14 @@ struct Direct
                 }
                 if (v.isDataseg())
                     return no("static local");
-                if (v.isReference()) return no("ref local");
+                if (v.isReference())
+                {   // a pointer in a local, set once by its initializer
+                    if (v.toParent2() !is fd || v.toAlias() !is v) return no("ref local");
+                    auto ae = refInit(v);
+                    if (!ae) return no("ref local initializer");
+                    locals ~= v;
+                    return checkLvalue(ae.e2, true);
+                }
                 if (v.needsScopeDtor() || v.edtor) return no("destructor");
                 if (!valueTypeOk(v.type, false)) return no("local type");
                 if (v.toParent2() !is fd) return no("local of another function");
@@ -611,6 +629,8 @@ struct Direct
             {
                 auto be = e.isBinExp();
                 auto t1 = be.e1.type.toBasetype(), t2 = be.e2.type.toBasetype();
+                if (t1.ty == Tarray && t2.ty == Tarray && (e.op == EXP.identity || e.op == EXP.notIdentity))
+                    return check(be.e1, false) && check(be.e2, false);
                 if (!scalarOk(t1) || !scalarOk(t2)) return no("comparison type");
                 if ((e.op == EXP.identity || e.op == EXP.notIdentity) && isFloatType(t1)) return no("float identity");
                 if (t1.ty == Tclass && (e.op == EXP.equal || e.op == EXP.notEqual)) return no("class equality");
@@ -636,7 +656,12 @@ struct Direct
                 auto ce = e.isCastExp();
                 auto from = ce.e1.type.toBasetype();
                 if (tb.ty == Tvoid) return check(ce.e1, true);
-                if (!castOk(from, tb)) return no("cast");
+                if (!castOk(from, tb))
+                {
+                    if (!why && getenv("DMD_KERN_DIRECTWHY") && getenv("DMD_KERN_DIRECTWHY")[0] == '2')
+                        fprintf(stderr, "KDCAST %s -> %s\n", from.toChars(), tb.toChars());
+                    return no("cast");
+                }
                 return check(ce.e1, false);
             }
             case EXP.comma:
@@ -710,6 +735,7 @@ struct Direct
     {
         if (!scalarOk(from) && from.ty != Tarray) return false;
         if (!scalarOk(to) && to.ty != Tarray) return false;
+        if (from.ty == Tarray && to.ty == Tpointer) return true;     // its .ptr
         if (from.ty == Tarray || to.ty == Tarray)
             return from.ty == Tarray && to.ty == Tarray && from.nextOf().size() == to.nextOf().size();
         if (from.ty == Tclass || to.ty == Tclass)
@@ -936,6 +962,16 @@ struct Direct
             case EXP.declaration:
             {
                 auto v = e.isDeclarationExp().declaration.isVarDeclaration();
+                if (v && v.isReference())
+                {
+                    if (auto ae = refInit(v))
+                    {
+                        scanAddress(ae.e2);
+                        kernAccess(symOf(v), 0, TYnptr, null, true);
+                        kernAccess(symOf(v), 0, TYnptr, null, false);
+                    }
+                    break;
+                }
                 if (v && v._init && !isStaticLocal(v) && !(v.storage_class & STC.manifest))
                     if (auto ie = v._init.isExpInitializer()) scanE(ie.exp);
                 break;
@@ -1275,6 +1311,15 @@ struct Direct
     uint compare(BinExp be)
     {
         auto t1 = be.e1.type;
+        if (t1.toBasetype().ty == Tarray)
+        {   // `is` / `!is` of slices: both the length and the pointer
+            V x = value(be.e1), y = value(be.e2);
+            if (bailed) return konst(Ty.i32, 0);
+            const same = be.op == EXP.identity;
+            const c = same ? Cond.eq : Cond.ne;
+            const l = cmpop(c, Ty.i64, val(x.lo), val(y.lo)), h = cmpop(c, Ty.i64, val(x.hi), val(y.hi));
+            return binop(same ? Op.and : Op.or, Ty.i32, l, h);
+        }
         const a = val(value(be.e1).lo), b = val(value(be.e2).lo);
         if (bailed) return konst(Ty.i32, 0);
         uint op;
@@ -1609,6 +1654,7 @@ struct Direct
             }
             case EXP.null_:
                 r.lo = konst(Ty.i64, 0);
+                if (tb.ty == Tarray) r.hi = konst(Ty.i64, 0);     // (length and pointer)
                 return r;
             case EXP.variable:
             {
@@ -1650,6 +1696,13 @@ struct Direct
             case EXP.declaration:
             {
                 auto v = e.isDeclarationExp().declaration.isVarDeclaration();
+                if (v && v.isReference())
+                {   // the local holds the address
+                    const a = address(refInit(v).e2);
+                    if (bailed) return r;
+                    writeLocal(localIndex(symOf(v)), 0, Ty.i64, 8, a);
+                    return r;
+                }
                 if (v && v._init && !isStaticLocal(v) && !(v.storage_class & STC.manifest))
                     if (auto ie = v._init.isExpInitializer()) effect(ie.exp);
                 return r;
@@ -1851,6 +1904,8 @@ struct Direct
         V r;
         auto fb = from.toBasetype(), tb = to.toBasetype();
         const tf = ti(from), tt = ti(to);
+        if (fb.ty == Tarray && tb.ty == Tpointer) { r.lo = val(v.hi); return r; }    // (lo is the length, hi the pointer)
+        if (fb.ty == Tnull && tb.ty == Tarray) { r.lo = konst(Ty.i64, 0); r.hi = konst(Ty.i64, 0); return r; }
         if (fb.ty == Tarray || tb.ty == Tarray || fb.ty == Tclass || fb.ty == Tnull) return v;
         if (tb.ty == Tbool && fb.ty != Tbool)
         {
