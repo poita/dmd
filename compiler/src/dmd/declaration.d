@@ -576,6 +576,14 @@ extern (C++) class VarDeclaration : Declaration
      */
     override final bool isDataseg()
     {
+        // the cached answer first, in a body small enough to be inlined
+        if (isdataseg)
+            return isdataseg == 1;
+        return isDatasegFirst();
+    }
+
+    private final bool isDatasegFirst()
+    {
         version (none)
         {
             printf("VarDeclaration::isDataseg(%p, '%s')\n", this, toChars());
