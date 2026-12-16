@@ -74,7 +74,7 @@ private __gshared bool nestedSeen;     // the generic path came back to the fast
 Expression fastSemantic(Expression e, Scope* sc)
 {
     if (!sc || !sc.func || sc.intypeof || sc.condition || sc.inCfile || sc.parent !is sc.func ||
-        sc.contract != Contract.none || skipInstances && sc.func.isInstantiated())
+        sc.contract != Contract.none || skipInstances && inInstance(sc.func))
     {
         if (stats)
             note(e.op, 1);
@@ -125,6 +125,19 @@ Expression fastSemantic(Expression e, Scope* sc)
             note(failOp == EXP.reserved ? e.op : failOp, 2);
     }
     return r;
+}
+
+/// Whether fd is in a template instance (cached for the last function asked)
+private bool inInstance(FuncDeclaration fd)
+{
+    __gshared FuncDeclaration lastFd;
+    __gshared bool lastIn;
+    if (fd !is lastFd)
+    {
+        lastFd = fd;
+        lastIn = fd.isInstantiated() !is null;
+    }
+    return lastIn;
 }
 
 /* DMD_FSEMCHECK=1: type a copy of each tree the fast path typed with the
@@ -947,7 +960,17 @@ bool literalOk(EXP op, Expression e2, Type t)
     }
 }
 
+/// Type `e`, or return null and mark it so that the generic path, which types its
+/// operands through expressionSemantic, does not try the fast path on it again
 Expression fexp(Expression e, Scope* sc)
+{
+    auto r = fexpImpl(e, sc);
+    if (!r)
+        e.fastFailed = true;
+    return r;
+}
+
+private Expression fexpImpl(Expression e, Scope* sc)
 {
     switch (e.op)
     {

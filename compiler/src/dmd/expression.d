@@ -141,6 +141,7 @@ extern (C++) abstract class Expression : ASTNode
      */
     bool fastSimple;
     bool fastNoThrow;   // fastSimple with no call: cannot throw
+    bool fastFailed;    // the fast path gave up on this tree: do not try it again
     }
     import dmd.common.bitfields;
     mixin(generateBitFields!(BitFields, ubyte));
