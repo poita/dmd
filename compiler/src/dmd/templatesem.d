@@ -8344,7 +8344,7 @@ void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tia
     import dmd.common.outbuffer : OutBuffer;
     const dt = feNow() - t0;
     feDepth--;
-    
+
     OutBuffer b;
     b.printf("%p %p|", cast(void*)td, cast(void*)f);
     if (tiargs) foreach (o; *tiargs)
@@ -8395,7 +8395,7 @@ private void feCharge(ulong now)
 
 void feEnter(TemplateInstance ti, ubyte kind)
 {
-    
+
     const now = feNow();
     feCharge(now);
     void* key = ti.tempdecl ? cast(void*)ti.tempdecl : cast(void*)ti;
