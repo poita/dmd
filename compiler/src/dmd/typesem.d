@@ -1978,13 +1978,6 @@ void purityLevel(TypeFunction typeFunction)
  */
 extern (D) bool checkComplexTransition(Type type, Loc loc, Scope* sc)
 {
-    if (sc.isDeprecated())
-        return false;
-    // Don't complain if we're inside a template constraint
-    // https://issues.dlang.org/show_bug.cgi?id=21831
-    if (sc.inTemplateConstraint)
-        return false;
-
     Type t = type.baseElemOf();
     while (t.ty == Tpointer || t.ty == Tarray)
         t = t.nextOf().baseElemOf();
@@ -1995,6 +1988,13 @@ extern (D) bool checkComplexTransition(Type type, Loc loc, Scope* sc)
 
     if (t.isImaginary() || t.isComplex())
     {
+        // (these walk the scopes: asked only for a type that may need the message)
+        if (sc.isDeprecated())
+            return false;
+        // Don't complain if we're inside a template constraint
+        // https://issues.dlang.org/show_bug.cgi?id=21831
+        if (sc.inTemplateConstraint)
+            return false;
         if (sc.inCfile)
             return true;            // complex/imaginary not deprecated in C code
         Type rt;
@@ -3773,7 +3773,7 @@ Type typeSemantic(Type type, Loc loc, Scope* sc)
             tf.parameterList.parameters = mtype.parameterList.parameters.copy();
             for (size_t i = 0; i < mtype.parameterList.parameters.length; i++)
             {
-                Parameter p = cast(Parameter)mem.xmalloc(__traits(classInstanceSize, Parameter));
+                Parameter p = cast(Parameter)allocmemoryNoFree(__traits(classInstanceSize, Parameter), (void*).alignof);
                 memcpy(cast(void*)p, cast(void*)(*mtype.parameterList.parameters)[i], __traits(classInstanceSize, Parameter));
                 (*tf.parameterList.parameters)[i] = p;
             }
@@ -4887,12 +4887,23 @@ Type merge(Type type)
     }
 
     //printf("merge(%s)\n", toChars());
-    OutBuffer buf;
-    buf.reserve(32);
+    // one buffer kept between calls (merge can nest: a nested call uses a buffer of its own)
+    __gshared OutBuffer keptBuf;
+    __gshared bool keptBusy;
+    OutBuffer localBuf;
+    const useKept = !keptBusy;
+    OutBuffer* pbuf = useKept ? &keptBuf : &localBuf;
+    if (useKept)
+    {
+        keptBusy = true;
+        keptBuf.setsize(0);
+    }
+    scope (exit) if (useKept) keptBusy = false;
+    pbuf.reserve(32);
 
-    mangleToBuffer(type, buf);
+    mangleToBuffer(type, *pbuf);
 
-    auto sv = type.stringtable.update(buf[]);
+    auto sv = type.stringtable.update((*pbuf)[]);
     if (sv.value)
     {
         Type t = sv.value;

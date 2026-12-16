@@ -251,8 +251,3 @@ Unqual!(dchar, dchar)
 	alias Unqual = dchar;
 
 }
-RTInfo!(_R)
-{
-	enum immutable(void)* RTInfo = null;
-
-}

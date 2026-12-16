@@ -40,7 +40,29 @@ void* mem_malloc(size_t u)
     return p;
 }
 
-alias mem_fmalloc = mem_malloc;
+/* Memory that is never freed (see mem_ffree): cut from the chunks of the compiler's
+ * own allocator, which takes less time than malloc and less memory per allocation.
+ */
+private __gshared void* fheap;
+private __gshared size_t fleft;
+
+@trusted
+void* mem_fmalloc(size_t u)
+{
+    import dmd.root.rmem : chunkAlloc, CHUNK_SIZE;
+    u = (u + 15) & ~cast(size_t)15;
+    if (u > fleft)
+    {
+        if (u > CHUNK_SIZE / 8)
+            return mem_malloc(u);
+        fheap = chunkAlloc();
+        fleft = CHUNK_SIZE & ~cast(size_t)15;
+    }
+    void* p = fheap;
+    fheap += u;
+    fleft -= u;
+    return p;
+}
 
 @trusted
 void* mem_calloc(size_t u)

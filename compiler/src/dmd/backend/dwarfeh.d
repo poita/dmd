@@ -89,7 +89,6 @@ static if (0)
 
     deh.reset();
     OutBuffer atbuf;
-    OutBuffer cstbuf;
 
     /* Build deh table, and Action Table
      */
@@ -176,6 +175,25 @@ static if (0)
     }
     //printf("deh.dim = %d\n", cast(int)deh.dim);
 
+    writeDwarfEh(sfunc, seg, et, cast(uint)startblock.Boffset, deh, atbuf);
+}
+
+/****************************
+ * Write the LSDA of sfunc from its table of call site ranges and its Action Table.
+ * Params:
+ *      sfunc = function to generate table for
+ *      seg = .gcc_except_table segment
+ *      et = buffer to insert table into
+ *      funcStart = what the offsets in deh are relative to the start of the function by
+ *      deh = the ranges, sorted by start, nested ones behind the ones they are in
+ *      atbuf = Action Table
+ */
+void writeDwarfEh(Funcsym* sfunc, int seg, OutBuffer* et, uint funcStart, ref DwEhTable deh, ref OutBuffer atbuf)
+{
+    uint startsize = cast(uint)et.length();
+    assert((startsize & 3) == 0);       // should be aligned
+    OutBuffer cstbuf;
+
 static if (1)
 {
     /* Build Call Site Table
@@ -196,11 +214,11 @@ static if (1)
                         cstbuf.write32(v);
                 }
 
-                uint CallSiteStart = cast(uint)(d.start - startblock.Boffset);
+                uint CallSiteStart = cast(uint)(d.start - funcStart);
                 WRITE(CallSiteStart);
                 uint CallSiteRange = d.end - d.start;
                 WRITE(CallSiteRange);
-                uint LandingPad = cast(uint)(d.lpad ? d.lpad - startblock.Boffset : 0);
+                uint LandingPad = cast(uint)(d.lpad ? d.lpad - funcStart : 0);
                 WRITE(LandingPad);
                 uint ActionTable = d.action;
                 cstbuf.writeuLEB128(ActionTable);
@@ -241,11 +259,11 @@ else
                 {
                     void writeCallSite(void delegate(uint) WRITE)
                     {
-                        uint CallSiteStart = start - startblock.Boffset;
+                        uint CallSiteStart = start - funcStart;
                         WRITE(CallSiteStart);
                         uint CallSiteRange = dend - start;
                         WRITE(CallSiteRange);
-                        uint LandingPad = d.lpad - startblock.Boffset;
+                        uint LandingPad = d.lpad - funcStart;
                         cstbuf.WRITE(LandingPad);
                         uint ActionTable = d.action;
                         WRITE(ActionTable);

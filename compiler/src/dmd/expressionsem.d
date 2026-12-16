@@ -92,6 +92,7 @@ import dmd.tokens;
 import dmd.traits;
 import dmd.typesem;
 import dmd.typinf;
+import dmd.fsem : fsemOn, fsemState, fsemWorth;
 import dmd.utils;
 import dmd.utils : arrayCastBigEndian;
 import dmd.visitor;
@@ -2876,7 +2877,17 @@ Lagain:
         if (v.needThis() && hasThis(sc))
             e = new DotVarExp(loc, new ThisExp(loc), v);
         else
-            e = new VarExp(loc, v);
+        {
+            auto ve = new VarExp(loc, v);
+            // fast path: what VarExp semantic comes to for a variable of the
+            // current function (or scope) whose type is done
+            if (v.parent is sc.parent && v.type.deco)
+            {
+                ve.type = v.type;
+                return ve;
+            }
+            e = ve;
+        }
         e = e.expressionSemantic(sc);
         return e;
     }
@@ -3349,6 +3360,8 @@ private bool checkPurity(VarDeclaration v, Loc loc, Scope* sc)
      */
     if (!sc.func)
         return false;
+    if (v.parent is sc.func && !v.isDataseg())
+        return false; // a local of the function itself (the common case: nothing below applies)
     if (sc.intypeof == 1)
         return false; // allow violations inside typeof(expression)
     if (sc.ctfe || sc.debug_)
@@ -3943,6 +3956,30 @@ private bool checkRightThis(Expression e, Scope* sc)
 Expression resolveProperties(Scope* sc, Expression e)
 {
     //printf("resolveProperties(%s)\n", e.toChars());
+    // fast paths for what resolvePropertiesX leaves as it is (most operands)
+    if (e.type)
+    {
+        switch (e.op)
+        {
+            case EXP.dot, EXP.overloadSet, EXP.dotTemplateInstance, EXP.dotTemplateDeclaration, EXP.scope_,
+                 EXP.template_, EXP.dotVariable, EXP.call, EXP.error:
+                break;
+            case EXP.variable:
+            {   // a variable that is not lazy: only the purity and `this` checks
+                auto ve = e.isVarExp();
+                auto v = ve.var.isVarDeclaration();
+                if (!v || (v.storage_class & STC.lazy_) || (sc && sc.inCfile) || e.type.toBasetype().isTypeFunction())
+                    break;
+                if (v.checkPurity(ve.loc, sc))
+                    return ErrorExp.get();
+                if (e.checkRightThis(sc))
+                    return ErrorExp.get();
+                return e;
+            }
+            default:
+                return e;
+        }
+    }
     e = resolvePropertiesX(sc, e);
     if (e.checkRightThis(sc))
         return ErrorExp.get();
@@ -4594,7 +4631,8 @@ private bool functionParameters(Loc loc, Scope* sc,
                     : p.type;
 
                 const hasCopyCtor = arg.type.isTypeStruct() && arg.type.isTypeStruct().sym.hasCopyCtor;
-                const typesMatch = arg.type.mutableOf().unSharedOf().equals(tprm.mutableOf().unSharedOf());
+                // typesMatch only matters with a copy constructor
+                const typesMatch = hasCopyCtor && arg.type.mutableOf().unSharedOf().equals(tprm.mutableOf().unSharedOf());
                 if (!((hasCopyCtor && typesMatch) || tprm.equals(arg.type)))
                 {
                     //printf("arg.type = %s, p.type = %s\n", arg.type.toChars(), p.type.toChars());
@@ -5581,7 +5619,8 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
         }
 
         Dsymbol scopesym;
-        Dsymbol s = sc.search(exp.loc, exp.ident, scopesym);
+        import dmd.fsem : searchIdent;
+        Dsymbol s = searchIdent(exp, sc, scopesym);
         if (s)
         {
             if (s.errors)
@@ -6676,6 +6715,15 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
                 printf("\tthisexp = %s\n", exp.thisexp.toChars());
             printf("\tnewtype: %s\n", exp.newtype.toChars());
         }
+        scope (exit)
+        {
+            if (exp.member)
+            {
+                exp.member.calledDirectly = true;     // the constructor
+                if (sc.func)
+                    noteCallee(sc, exp.member);
+            }
+        }
 
         if (exp.placement)
         {
@@ -7722,6 +7770,36 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
 
         scope (exit)
         {
+            if (exp.f)
+            {
+                exp.f.calledDirectly = true;
+                if (sc.func && (!exp.f.isVirtual() || exp.directcall))
+                    noteCallee(sc, exp.f);
+                if (sc.func && !sc.func.callsFeInlinable)
+                {
+                    import dmd.inline : noteCall;
+                    noteCall(sc.func, exp.f);
+                }
+            }
+            else if (sc.func && !sc.func.callsFeInlinable)
+            {
+                // a function the inliner finds once the call is optimized: `(cast(T) &f)(...)`, a literal
+                import dmd.inline : noteCall;
+                Expression e1 = exp.e1;
+                if (auto pe = e1.isPtrExp())
+                    e1 = pe.e1;
+                while (auto ce = e1.isCastExp())
+                    e1 = ce.e1;
+                if (auto ae = e1.isAddrExp())
+                    if (auto ve = ae.e1.isVarExp())
+                        if (auto f = ve.var.isFuncDeclaration())
+                            noteCall(sc.func, f);
+                if (auto se = e1.isSymOffExp())
+                    if (auto f = se.var.isFuncDeclaration())
+                        noteCall(sc.func, f);
+                if (auto fe = e1.isFuncExp())
+                    noteCall(sc.func, fe.fd);
+            }
             if (TypeFunction tf = exp.f && exp.f.type ? exp.f.type.isTypeFunction() : null)
             {
                 if (tf.isRvalue)
@@ -16008,15 +16086,37 @@ private bool expressionSemanticDone(Expression e)
 {
     // Usually, Expression.type gets set by expressionSemantic and is `null` beforehand
     // There are some exceptions however:
-    return e.type !is null && !(
-        e.isRealExp() // type sometimes gets set already before semantic
-        || e.isTypeExp() // stores its type in the Expression.type field
-        || e.isCompoundLiteralExp() // stores its `(type) {}` in type field, gets rewritten to struct literal
-        || e.isVarExp() // type sometimes gets set already before semantic
-        || (e.isAssocArrayLiteralExp() && // semanticTypeInfo not run during initialization
-            (!e.type.vtinfo || !e.isAssocArrayLiteralExp().lowering))
-    );
+    if (e.type is null)
+        return false;
+    switch (e.op)
+    {
+        case EXP.float64:           // type sometimes gets set already before semantic
+        case EXP.type:              // stores its type in the Expression.type field
+        case EXP.compoundLiteral:   // stores its `(type) {}` in type field, gets rewritten to struct literal
+        case EXP.variable:          // type sometimes gets set already before semantic
+            return false;
+        case EXP.assocArrayLiteral: // semanticTypeInfo not run during initialization
+            return e.type.vtinfo && e.isAssocArrayLiteralExp().lowering;
+        default:
+            return true;
+    }
 }
+
+/// Expression kinds `dmd.fsem.fastSemantic` may type
+private immutable bool[EXP.max + 1] fsemOps = () {
+    bool[EXP.max + 1] a;
+    foreach (op; [EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod, EXP.and, EXP.or, EXP.xor,
+                  EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
+                  EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual,
+                  EXP.equal, EXP.notEqual, EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde,
+                  EXP.assign, EXP.addAssign, EXP.minAssign, EXP.mulAssign, EXP.divAssign, EXP.modAssign,
+                  EXP.andAssign, EXP.orAssign, EXP.xorAssign,
+                  EXP.leftShiftAssign, EXP.rightShiftAssign, EXP.unsignedRightShiftAssign,
+                  EXP.plusPlus, EXP.minusMinus, EXP.prePlusPlus, EXP.preMinusMinus, EXP.declaration,
+                  EXP.array, EXP.index, EXP.dotIdentifier, EXP.dotVariable, EXP.question, EXP.cast_, EXP.call])
+        a[op] = true;
+    return a;
+}();
 
 // entrypoint for semantic ExpressionSemanticVisitor
 Expression expressionSemantic(Expression e, Scope* sc)
@@ -16024,9 +16124,86 @@ Expression expressionSemantic(Expression e, Scope* sc)
     if (e.expressionSemanticDone)
         return e;
 
+    if (fsemOps[e.op] && !e.fastFailed && (fsemState == 1 || fsemState == 0 && fsemOn()) && fsemWorth(e))
+    {
+        import dmd.fsem : fastSemantic;
+        if (auto r = fastSemantic(e, sc))
+            return r;
+    }
+
+    version (LDC)
+    {
+        if (semProfOn)
+            return expressionSemanticProf(e, sc);
+    }
     scope v = new ExpressionSemanticVisitor(sc);
     e.accept(v);
     return v.result;
+}
+
+/* DMD_SEMPROF=1: cycles spent in expressionSemantic by expression kind, exclusive
+ * of nested expressionSemantic calls, printed at exit (a development aid).
+ */
+version (LDC)
+{
+    __gshared bool semProfOn;
+    __gshared ulong[256] semProfCycles, semProfCount, semProfChild;
+    __gshared ulong semProfChildAcc;
+    __gshared ulong[256] semProfStmtCycles, semProfStmtCount;
+    shared static this()
+    {
+        import core.stdc.stdlib : getenv, atexit;
+        semProfOn = getenv("DMD_SEMPROF") !is null;
+        if (semProfOn)
+            atexit(&semProfDump);
+    }
+    extern (C) void semProfDump()
+    {
+        import core.stdc.stdio : fprintf, stderr;
+        ulong total = 0;
+        foreach (c; semProfCycles) total += c;
+        foreach (k; 0 .. 60)
+        {
+            size_t best = 0; ulong bv = 0;
+            foreach (i, c; semProfCycles) if (c > bv) { bv = c; best = i; }
+            if (!bv) break;
+            const name = EXPtoString(cast(EXP) best);
+            fprintf(stderr, "SEMPROF %-16.*s %6.2f%% %9llu calls %8.0f cyc/call\n", cast(int) name.length, name.ptr,
+                100.0 * bv / total, semProfCount[best], cast(double) bv / semProfCount[best]);
+            semProfCycles[best] = 0;
+        }
+        fprintf(stderr, "SEMPROF total %llu Mcycles\n", total / 1_000_000);
+        import dmd.astenums : STMT;
+        ulong stotal = 0;
+        foreach (c; semProfStmtCycles) stotal += c;
+        foreach (k; 0 .. 30)
+        {
+            size_t best = 0; ulong bv = 0;
+            foreach (i, c; semProfStmtCycles) if (c > bv) { bv = c; best = i; }
+            if (!bv) break;
+            import core.stdc.string : strlen;
+            static immutable names = [__traits(allMembers, STMT)];
+            fprintf(stderr, "SEMPROF stmt %-12s %6.2f%% %9llu calls %8.0f cyc/call\n", best < names.length ? names[best].ptr : "?".ptr,
+                100.0 * bv / stotal, semProfStmtCount[best], cast(double) bv / semProfStmtCount[best]);
+            semProfStmtCycles[best] = 0;
+        }
+        fprintf(stderr, "SEMPROF statements total %llu Mcycles\n", stotal / 1_000_000);
+    }
+    private Expression expressionSemanticProf(Expression e, Scope* sc)
+    {
+        import ldc.intrinsics : llvm_readcyclecounter;
+        const op = cast(ubyte) e.op;
+        const savedChild = semProfChildAcc;
+        semProfChildAcc = 0;
+        const t0 = llvm_readcyclecounter();
+        scope v = new ExpressionSemanticVisitor(sc);
+        e.accept(v);
+        const dt = llvm_readcyclecounter() - t0;
+        semProfCycles[op] += dt - semProfChildAcc;
+        semProfCount[op]++;
+        semProfChildAcc = savedChild + dt;
+        return v.result;
+    }
 }
 
 // ditto, but passes alias this stop types, see trySemanticAliasThis
@@ -16943,6 +17120,17 @@ private bool checkArithmetic(Expression e, EXP op)
 {
     if (op == EXP.error)
         return true;
+    // fast path: a value of a basic arithmetic type
+    switch (e.type.ty)
+    {
+        case Tint8, Tuns8, Tint16, Tuns16, Tint32, Tuns32, Tint64, Tuns64,
+             Tfloat32, Tfloat64, Tfloat80, Tchar, Twchar, Tdchar:
+            if (e.op != EXP.type)
+                return e.checkValue();
+            break;
+        default:
+            break;
+    }
     if (e.type.toBasetype().ty == Terror)
         return true;
     auto eSink = global.errorSink;
@@ -17034,6 +17222,15 @@ private bool checkArithmeticBin(BinExp e)
  */
 bool checkValue(Expression e)
 {
+    // fast path: the kinds below are the only ones without a value, besides void
+    switch (e.op)
+    {
+        case EXP.type, EXP.dotTemplateInstance, EXP.scope_, EXP.template_, EXP.function_, EXP.dotTemplateDeclaration:
+            break;
+        default:
+            if (!e.type || (e.type.ty != Tvoid && e.type.ty != Tenum))
+                return false;
+    }
     auto eSink = global.errorSink;
     if (auto te = e.isTypeExp())
     {
@@ -20292,4 +20489,86 @@ BitFieldDeclaration isBitField(Expression e)
         return dve.var.isBitFieldDeclaration();
 
     return null;
+}
+
+/***************************************
+ * The rest of the semantic of `f(args)` for `dmd.fsem`, which has resolved
+ * the free function `f` (no overloads, nothing to infer) and typed the
+ * arguments so they match the parameters: what the generic `CallExp`
+ * semantic does from there.
+ * Returns: the typed call, or null on errors.
+ */
+package(dmd) Expression fastCallCommit(CallExp exp, Loc e1loc, FuncDeclaration f, Expression ethis, Loc dotloc, Scope* sc)
+{
+    if (f._scope)
+        f.cppnamespace = f._scope.namespace;   // as functionSemantic
+    auto tf = cast(TypeFunction)f.type;
+    if (ethis)
+    {
+        // `ethis.f(args)` of a struct member function
+        auto dve = new DotVarExp(dotloc, ethis, f, true);
+        dve.type = f.type;
+        exp.e1 = dve;
+    }
+    else
+    {
+        auto ve = new VarExp(e1loc, f, false);
+        ve.type = f.type;
+        exp.e1 = ve;
+    }
+    exp.f = f;
+    scope (exit)
+    {
+        exp.f.calledDirectly = true;
+        if (!exp.f.isVirtual() || exp.directcall)
+            noteCallee(sc, exp.f);
+        if (!sc.func.callsFeInlinable)
+        {
+            import dmd.inline : noteCall;
+            noteCall(sc.func, exp.f);
+        }
+    }
+    if (ethis)
+    {
+        if (!tf.isScopeQual)
+        {
+            if (checkParamArgumentEscape(*sc, f, Id.This, f.vthis, STC.none, ethis, false, false))
+                return ErrorExp.get();
+        }
+        checkFunctionAttributes(exp, sc, f);
+        if (!checkSymbolAccess(sc, f))
+            return ErrorExp.get();
+        if (ethis.checkRightThis(sc))
+            return ErrorExp.get();
+    }
+    else
+    {
+        checkFunctionAttributes(exp, sc, f);
+        checkAccess(exp.loc, sc, null, f);
+        if (f.checkNestedFuncReference(sc, exp.loc))
+            return ErrorExp.get();
+    }
+    Expression argprefix;
+    if (!exp.arguments)
+        exp.arguments = new Expressions();
+    if (functionParameters(exp.loc, sc, tf, ethis, ethis ? ethis.type : null, exp.argumentList, f, exp.type, argprefix))
+        return ErrorExp.get();
+    exp.names = null;
+    if (!exp.type)
+        return null;
+    return Expression.combine(argprefix, exp);
+}
+
+/* Records that the body of `sc.func` calls `f` directly (FuncDeclaration.semCallees),
+ * unless the call is in an expression that is not part of the body
+ */
+private void noteCallee(Scope* sc, FuncDeclaration f)
+{
+    if (sc.ctfe || sc.isFromSpeculativeSemanticContext())
+        return;
+    auto fd = sc.func;
+    foreach (g; fd.semCallees)
+        if (g is f)
+            return;
+    fd.semCallees ~= f;
 }

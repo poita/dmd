@@ -74,6 +74,122 @@ public void inlineScanPragmaInline(Module m, ErrorSink eSink)
  *    m = module to scan
  *    eSink = where to report errors
  */
+/// Inline only functions that reach the frame of a function they are nested in (and
+/// `pragma(inline, true)` ones), leaving the rest to the backend kernel's inliner
+public __gshared bool feInlineNestedOnly;
+
+/// Returns: true if the backend kernel does most of the inlining, the front end only what the
+/// kernel cannot (not with -profile, whose output depends on which calls are inlined;
+/// DMD_KERN_OLDINLINE=1 keeps the old division of the work)
+public bool kernelInlining()
+{
+    import core.stdc.stdlib : getenv;
+    import dmd.backend.kern.lower : kernEnabled;
+    import dmd.dmdparams : driverParams;
+    __gshared int on = -1;
+    if (on < 0)
+        on = driverParams.optimize && kernEnabled(true) && !global.params.trace &&
+            getenv("DMD_KERN_OLDINLINE") is null;
+    return on != 0;
+}
+
+/// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
+/// through the aggregates it is a member of
+public bool reachesOuterFrame(FuncDeclaration fd)
+{
+    if (fd.isNested())
+        return true;
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
+/// Returns: true if `fd` takes an aggregate of more than 16 bytes by value, which the backend's
+/// inliner does not take, as it is passed on the stack
+private bool takesLargeAggregate(FuncDeclaration fd)
+{
+    import dmd.typesem : size;
+    auto tf = fd.type ? fd.type.isTypeFunction() : null;
+    if (!tf)
+        return false;
+    foreach (i; 0 .. tf.parameterList.length)
+    {
+        auto p = tf.parameterList[i];
+        if (p.storageClass & (STC.ref_ | STC.out_ | STC.lazy_))
+            continue;
+        auto t = p.type ? p.type.toBasetype() : null;
+        if (t && (t.ty == Tstruct || t.ty == Tsarray) && t.size(fd.loc) > 16)
+            return true;
+    }
+    return false;
+}
+
+/// Returns: true if the body of `fd` is generated in this compilation, so the backend's
+/// inliner can see it. Functions of modules not being compiled are left to this inliner.
+private bool bodyEmittedHere(FuncDeclaration fd)
+{
+    if (auto ti = fd.isInstantiated())
+        return ti.minst && ti.minst.isRoot();
+    auto m = fd.getModule();
+    return m && m.isRoot();
+}
+
+/**
+ * Records, as the call of `callee` from `caller` is analyzed, whether the front-end inliner
+ * may take the call while the backend inlines the rest (see `feInlineNestedOnly` and
+ * `canInline`): the functions with no such call, nor nested ones that have one, are not
+ * scanned. A callee not analyzed yet counts, as its frame is not known.
+ */
+private bool feScanAll()
+{
+    import core.stdc.stdlib : getenv;
+    __gshared int all = -1;
+    if (all < 0)
+        all = getenv("DMD_FESCANALL") !is null;     // (for testing)
+    return all != 0;
+}
+
+/* Whether `fd` may call a function the front-end inliner takes (`noteCall`): the calls in a
+ * nested function may have been analyzed in the function around it (lazy arguments)
+ */
+private bool mayCallFeInlinable(FuncDeclaration fd)
+{
+    if (fd.inlinedNestedCallees)
+        return true;
+    for (Dsymbol p = fd; p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+        {
+            if (f.callsFeInlinable)
+                return true;
+        }
+    return false;
+}
+
+public void noteCall(FuncDeclaration caller, FuncDeclaration callee)
+{
+    if (callee.inlining == PINLINE.always || callee.semanticRun < PASS.semantic3done ||
+        reachesOuterFrame(callee) || callee.hasNestedFrameRefs() || !bodyEmittedHere(callee) ||
+        takesLargeAggregate(callee))
+    {
+        for (Dsymbol p = caller; p; p = p.toParent2())
+            if (auto f = p.isFuncDeclaration())
+            {
+                if (f.callsFeInlinable)
+                    break;
+                f.callsFeInlinable = true;
+            }
+    }
+}
+
 public void inlineScanAllFunctions(Module m, ErrorSink eSink)
 {
     if (m.semanticRun != PASS.semantic3done && m.semanticRun != PASS.inlinePragma)
@@ -1322,10 +1438,16 @@ public:
     bool smallCaller()
     {
         enum maxCallerLines = 150;
-        return registersToSpare() ||
-               parent.endloc.linnum >= parent.loc.linnum &&
-               parent.endloc.linnum - parent.loc.linnum <= maxCallerLines;
+        if (callerLines < 0)
+        {
+            // looked up once: going from one end of the function to the other and back
+            // costs a search of the line table each time
+            const first = parent.loc.linnum, last = parent.endloc.linnum;
+            callerLines = last >= first ? last - first : int.max;
+        }
+        return registersToSpare() || callerLines <= maxCallerLines;
     }
+    private int callerLines = -1;
 
     /* Calls in `exp` of functions with loops, which are inlined only as statements,
      * are moved into temporaries declared before the statement, as
@@ -2493,6 +2615,10 @@ public:
         if (!fd.hasAlwaysInlines && pass == PASS.inlinePragma)
             return;
 
+        // nothing in it for this inliner (and the semantic of its calls saw them all)
+        if (feInlineNestedOnly && pass == PASS.inlineAll && !feScanAll() && !mayCallFeInlinable(fd))
+            return;
+
         if (fd.semanticRun != pass)
         {
             fd.inlineStatusExp = ILS.uninitialized;
@@ -2806,6 +2932,16 @@ private FuncDeclaration attributeCastTarget(CastExp ce)
  * or functions given its variables as aliases: the literals, once inlined into
  * it, read its variables directly, not through its frame
  */
+/***********************************************************
+ * Whether functions nested in `fd` still refer to its frame, so that its body cannot be
+ * copied into other functions as it is. False when only function literals whose calls were
+ * all inlined referred to it.
+ */
+public bool frameRefsBlockBackend(FuncDeclaration fd)
+{
+    return fd.hasNestedFrameRefs() && !(onlyClosureVars(fd) && !refersToNested(fd));
+}
+
 private bool onlyClosureVars(FuncDeclaration fd)
 {
     if (!fd.closureVars.length || fd.fdrequire || fd.fdensure ||
@@ -3031,6 +3167,13 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
     if (fd.needThis() && !hasThis)
         return false;
 
+    /* the backend inlines the rest (it cannot inline what reaches the frame of the function
+     * it is nested in, as that frame is laid out only when that function is compiled)
+     */
+    if (feInlineNestedOnly && fd.inlining != PINLINE.always && !reachesOuterFrame(fd) && !takesLargeAggregate(fd) &&
+        !fd.hasNestedFrameRefs() && bodyEmittedHere(fd))
+        return false;
+
     if (fd.inlineNest)
     {
         static if (CANINLINE_LOG)
@@ -3194,6 +3337,10 @@ private bool canInline(FuncDeclaration fd, bool hasThis, bool statementsToo, PAS
     // its variables are referred to only by nested functions whose calls are inlined
     if (fd.closureVars.length && refersToNested(fd))
         goto Lno;
+    // the backend takes it too, now that the calls of the function literals in it are inlined
+    if (feInlineNestedOnly && fd.inlining != PINLINE.always && !reachesOuterFrame(fd) && !takesLargeAggregate(fd) &&
+        bodyEmittedHere(fd) && !frameRefsBlockBackend(fd))
+        return false;
     static if (CANINLINE_LOG)
     {
         printf("\tcost = %d for %s\n", cost, fd.toChars());
@@ -3238,6 +3385,27 @@ Lno:
 
 /// The functions a call was inlined into, and the functions enclosing them
 private __gshared bool[void*] inlinedInto;
+
+/// The functions that have a function nested in them, directly or deeper, or in code inlined into them
+private __gshared bool[void*] declaresNested;
+
+/// Records that `nested` is declared inside the functions around it
+public void noteNestedFunction(FuncDeclaration nested)
+{
+    for (Dsymbol p = nested.toParent2(); p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+        {
+            if (cast(void*)f in declaresNested)
+                break;              // the ones around it are recorded already
+            declaresNested[cast(void*)f] = true;
+        }
+}
+
+/// Returns: whether a function may be nested in `fd` or in code inlined into it
+public bool declaresNestedFunction(FuncDeclaration fd)
+{
+    return (cast(void*)fd in declaresNested) !is null;
+}
 
 /***********************************************************
  * Find, without analyzing it, whether the body of a function may have a
@@ -3343,6 +3511,24 @@ public bool hasInlinedCalls(FuncDeclaration fd)
     return (cast(void*)fd in inlinedInto) !is null;
 }
 
+/// Returns: true if `fd` is a member of an aggregate nested in a function, whose frame it
+/// reaches through the aggregate's context pointer
+private bool memberOfLocalAggregate(FuncDeclaration fd)
+{
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
 /***********************************************************
  * Expand a function call inline,
  *      ethis.fd(arguments)
@@ -3375,19 +3561,44 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
     scope ids = new InlineDoState(parent, fd);
     ids.propagateNRVO = propagateNRVO;
 
+    const nestedToo = declaresNestedFunction(fd);
     for (Dsymbol p = parent; p; p = p.toParent2())
         if (auto f = p.isFuncDeclaration())
+        {
             inlinedInto[cast(void*)f] = true;
+            if (nestedToo)
+                declaresNested[cast(void*)f] = true;    // (its body comes with what it declares)
+        }
 
     /* A function literal outside any function can still be called from other
      * modules (through an enum holding it), so the caller records it to be
      * emitted even though its call here is gone.
      */
-    if (fd.isNested() || fd.isFuncLiteralDeclaration())
+    if (fd.isNested() || fd.isFuncLiteralDeclaration() || memberOfLocalAggregate(fd))
     {
         if (!parent.inlinedNestedCallees)
             parent.inlinedNestedCallees = new FuncDeclarations();
         parent.inlinedNestedCallees.push(fd);
+    }
+    /* What was inlined into `fd` comes along with its body, and with it the offsets
+     * into the frames of the functions enclosing those callees
+     */
+    if (fd.inlinedNestedCallees && fd !is parent)
+    {
+        if (!parent.inlinedNestedCallees)
+            parent.inlinedNestedCallees = new FuncDeclarations();
+        foreach (g; *fd.inlinedNestedCallees)
+        {
+            bool have = false;
+            foreach (h; *parent.inlinedNestedCallees)
+                if (h is g)
+                {
+                    have = true;
+                    break;
+                }
+            if (!have)
+                parent.inlinedNestedCallees.push(g);
+        }
     }
 
     // Set up eret

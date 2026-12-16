@@ -476,6 +476,11 @@ void funcDeclarationSemantic(Scope* sc, FuncDeclaration funcdecl)
     funcdecl.cppnamespace = sc.namespace;
     funcdecl.parent = sc.parent;
     Dsymbol parent = funcdecl.toParent();
+    if (!parent.isModule())
+    {
+        import dmd.inline : noteNestedFunction;
+        noteNestedFunction(funcdecl);
+    }
 
     funcdecl.foverrides.setDim(0); // reset in case semantic() is being retried for this function
 

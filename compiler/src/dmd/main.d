@@ -148,7 +148,9 @@ extern (C) int _Dmain(const(char)[][] dargs)
             fputs(buf.peekChars(), stderr);
         }
 
-    return tryMain(dargs, global.params);
+    const rc = tryMain(dargs, global.params);
+    { import dmd.templatesem : feStatOn, feStatReport; if (feStatOn) feStatReport(); }
+    return rc;
 }
 
 /************************************************************************************/
@@ -170,6 +172,8 @@ private:
  */
 private int tryMain(const(char)[][] argv, out Param params)
 {
+    { import dmd.templatesem : feStatOn; import core.stdc.stdlib : getenv; feStatOn = getenv("DMD_FESTAT") !is null;
+      import dmd.templatesem : deduceCacheOff; deduceCacheOff = getenv("DMD_NODEDUCECACHE") !is null; }
     import dmd.common.charactertables;
     import dmd.sarif;
     import core.stdc.stdarg;
@@ -705,8 +709,16 @@ private int tryMain(const(char)[][] argv, out Param params)
         }
     }
 
-    if (params.useInline)
+    // (DMD_NOFEINLINE leaves all inlining to the backend: for testing)
+    import core.stdc.stdlib : getenv;
+    if (params.useInline && !getenv("DMD_NOFEINLINE"))
     {
+        import dmd.inline : feInlineNestedOnly;
+        /* With the backend kernel, which inlines the rest, the front end only inlines the functions
+         * that reach the frame of a function they are nested in (DMD_KERN_OLDINLINE=1: all)
+         */
+        import dmd.inline : kernelInlining;
+        feInlineNestedOnly = getenv("DMD_FEINLINE_NESTED") !is null || kernelInlining();
         // Scan for functions to inline
         foreach (m; modules)
         {

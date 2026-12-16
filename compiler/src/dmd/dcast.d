@@ -329,6 +329,9 @@ MATCH implicitConvTo(Expression e, Type t)
             eSink.error(e.loc, "`%s` is not an expression", e.toErrMsg());
             e.type = Type.terror;
         }
+        // (optimizing keeps the type: the same type is an exact match without folding the whole operand)
+        if (e.type.equals(t) && t.ty != Terror)
+            return MATCH.exact;
 
         Expression ex = e.optimize(WANTvalue);
         if (ex.type.equals(t))
@@ -3478,6 +3481,19 @@ Type typeMerge(Scope* sc, EXP op, ref Expression pe1, ref Expression pe2)
         e1 = e1.castTo(sc, towards);
         e2 = e2.castTo(sc, towards);
         return Lret(towards);
+    }
+
+    // fast path: both operands of the same unqualified basic type that integral
+    // promotion leaves alone
+    if (op != EXP.question && e1.type is e2.type && !e1.type.mod && !(sc && sc.inCfile))
+    {
+        switch (e1.type.ty)
+        {
+            case Tint32, Tuns32, Tint64, Tuns64, Tfloat32, Tfloat64, Tfloat80:
+                return Lret(e1.type);
+            default:
+                break;
+        }
     }
 
     Type t1b = e1.type.toBasetype();

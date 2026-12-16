@@ -16,6 +16,18 @@ import dmd.root.rmem;
 
 nothrow:
 
+/* Tables and their entries are never freed: take them from the compiler's bump allocator
+ * instead of malloc (less memory per entry, faster)
+ */
+private void* aaAlloc(size_t n) pure nothrow
+{
+    static void* impl(size_t n) nothrow
+    {
+        return mem.isGCEnabled ? mem.xmalloc(n) : allocmemoryNoFree(n, (void*).sizeof);
+    }
+    return (cast(void* function(size_t) pure nothrow) &impl)(n);
+}
+
 private size_t hash(size_t a) pure nothrow @nogc @safe
 {
     a ^= (a >> 20) ^ (a >> 12);
@@ -69,7 +81,7 @@ private Value* dmd_aaGet(AA** paa, Key key) pure nothrow
     //printf("paa = %p\n", paa);
     if (!*paa)
     {
-        AA* a = cast(AA*)mem.xmalloc(AA.sizeof);
+        AA* a = cast(AA*)aaAlloc(AA.sizeof);
         a.b = cast(aaA**)a.binit;
         a.b_length = 4;
         a.nodes = 0;
@@ -94,7 +106,7 @@ private Value* dmd_aaGet(AA** paa, Key key) pure nothrow
     // Not found, create new elem
     //printf("create new one\n");
     size_t nodes = ++(*paa).nodes;
-    e = (nodes != 1) ? cast(aaA*)mem.xmalloc(aaA.sizeof) : &(*paa).aafirst;
+    e = (nodes != 1) ? cast(aaA*)aaAlloc(aaA.sizeof) : &(*paa).aafirst;
     //e = new aaA();
     e.next = null;
     e.key = key;

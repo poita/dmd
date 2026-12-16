@@ -556,6 +556,10 @@ Expression opOverloadBinary(BinExp e, Scope* sc, Type[2] aliasThisStop)
     if (Expression err = binSemanticProp(e, sc))
         return err;
 
+    // fast path: no struct or class (or enum of one) on either side, nothing to overload
+    if (plainOperand(e.e1.type) && plainOperand(e.e2.type))
+        return null;
+
     auto eSink = global.errorSink;
 
     AggregateDeclaration ad1 = isAggregate(e.e1.type);
@@ -578,6 +582,9 @@ Expression opOverloadBinary(BinExp e, Scope* sc, Type[2] aliasThisStop)
     }
     if (s_r && s_r == s) // https://issues.dlang.org/show_bug.cgi?id=12778
         s_r = null;
+
+    if (!s && !s_r)     // nothing to overload: do not make the template argument
+        return binAliasThis(e, sc, aliasThisStop);
 
     bool choseReverse;
     if (auto result = pickBestBinaryOverload(sc, opToArg(sc, e.op), s, s_r, e, choseReverse))
@@ -1036,7 +1043,7 @@ Expression opOverloadBinaryAssign(BinAssignExp e, Scope* sc, Type[2] aliasThisSt
     }
 
     bool choseReverse;
-    if (auto res = pickBestBinaryOverload(sc, opToArg(sc, e.op), s, null, e, choseReverse))
+    if (auto res = s ? pickBestBinaryOverload(sc, opToArg(sc, e.op), s, null, e, choseReverse) : null)
         return res;
 
     Expression result = checkAliasThisForLhs(ad1, sc, e, aliasThisStop);
@@ -1133,8 +1140,22 @@ private Expression pickBestBinaryOverload(Scope* sc, Objects* tiargs, Dsymbol s,
 /******************************************
  * Common code for overloading of EqualExp and CmpExp
  */
+/// True if `t` can be neither an aggregate nor an enum of one, so no operator overloading or `alias this` applies
+private bool plainOperand(Type t)
+{
+    switch (t.ty)
+    {
+        case Tstruct, Tclass, Tenum:
+            return false;
+        default:
+            return true;
+    }
+}
+
 private Expression compare_overload(BinExp e, Scope* sc, Identifier id, ref EXP cmpOp, Type[2] aliasThisStop)
 {
+    if (plainOperand(e.e1.type) && plainOperand(e.e2.type))
+        return null;
     //printf("BinExp::compare_overload(id = %s) %s\n", id.toChars(), e.toChars());
     AggregateDeclaration ad1 = isAggregate(e.e1.type);
     AggregateDeclaration ad2 = isAggregate(e.e2.type);

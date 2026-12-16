@@ -1945,12 +1945,14 @@ bool createModule(const(char)* file, ref Strings libmodules, ref Param params, c
     {
         params.objfiles.push(file);
         libmodules.push(file);
+        driverParams.userObjects = true;
         return false;
     }
     if (FileName.equals(ext, target.lib_ext))
     {
         params.libfiles.push(file);
         libmodules.push(file);
+        driverParams.userObjects = true;
         return false;
     }
     if (target.os & (Target.OS.linux | Target.OS.OSX| Target.OS.FreeBSD | Target.OS.OpenBSD | Target.OS.Solaris | Target.OS.DragonFlyBSD | Target.OS.Hurd))

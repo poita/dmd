@@ -1382,7 +1382,7 @@ auto sourceFiles()
     }
     DmdSources dmd = {
         glue: fileArray(env["D"], "
-            dmsc.d iasm/dmdx86.d iasm/dmdaarch64.d glue/package.d glue/e2ir.d glue/objc.d
+            dmsc.d iasm/dmdx86.d iasm/dmdaarch64.d glue/package.d glue/e2ir.d glue/kdirect.d glue/objc.d
             glue/readnone.d glue/s2ir.d glue/tocsym.d glue/toctype.d glue/tocvdebug.d glue/todt.d glue/toir.d glue/toobj.d
         "),
         driver: fileArray(env["D"], "dinifile.d dmdparams.d lib/package.d lib/elf.d lib/mach.d lib/mscoff.d
@@ -1398,7 +1398,7 @@ auto sourceFiles()
             impcnvtab.d imphint.d importc.d init.d initsem.d inline.d inlinecost.d intrange.d json.d lambdacomp.d
             machomerge.d mtype.d mustuse.d nogc.d nspace.d ob.d objc.d opover.d optimize.d parallel.d
             parse.d pragmasem.d printast.d rootobject.d safe.d
-            semantic2.d semantic3.d sideeffect.d statement.d
+            semantic2.d semantic3.d fsem.d sideeffect.d statement.d
             statementsem.d staticassert.d staticcond.d stmtstate.d target.d targetcompiler.d templatesem.d templateparamsem.d traits.d
             typesem.d typinf.d utils.d
             iasm/package.d iasm/gcc.d
@@ -1460,6 +1460,7 @@ auto sourceFiles()
             x86/nteh.d x86/cgreg.d x86/cg87.d x86/cgxmm.d x86/disasm86.d
             x86/cgcod.d x86/cod1.d x86/cod2.d x86/cod3.d x86/cod4.d x86/cod5.d
             x86/lirx86.d
+            kern/ssa.d kern/lower.d kern/alloc.d kern/x64.d kern/a64.d kern/inl.d kern/unroll.d kern/vec.d
             arm/disasmarm.d arm/instr.d arm/cod1.d arm/cod2.d arm/cod3.d arm/cod4.d arm/lir.d arm/neon.d
         "),
     };

@@ -155,6 +155,52 @@ __gshared size_t heappos = CHUNK_SIZE;
 __gshared void* heapp;
 __gshared size_t heapTotal = 0; // Total amount of memory allocated using malloc
 
+/* The chunks are never freed and nearly all of each is used, so on Linux they are cut from
+ * regions the kernel is asked to back with huge pages: the page faults of 4 KB pages are
+ * a tenth of the time of a compilation otherwise.
+ */
+version (linux) version (X86_64) version = HugeChunks;
+
+version (HugeChunks)
+{
+    private extern (C) void* mmap(void*, size_t, int, int, int, long) nothrow @nogc;
+    private extern (C) int madvise(void*, size_t, int) nothrow @nogc;
+    private __gshared size_t regionPos, regionEnd;
+    private __gshared bool regionFailed;
+
+    void* chunkAlloc() nothrow @nogc
+    {
+        enum HUGE = 2 << 20;
+        enum REGION = 32 << 20;
+        enum CHUNK = CHUNK_SIZE + 64;
+        if (regionPos + CHUNK > regionEnd && !regionFailed)
+        {
+            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+            void* p = mmap(null, REGION + HUGE, 1 | 2, 2 | 0x20, -1, 0);
+            if (p is cast(void*)-1)
+                regionFailed = true;
+            else
+            {
+                regionPos = (cast(size_t)p + HUGE - 1) & ~cast(size_t)(HUGE - 1);
+                regionEnd = regionPos + REGION;
+                madvise(cast(void*)regionPos, REGION, 14);     // MADV_HUGEPAGE
+            }
+        }
+        if (regionPos + CHUNK > regionEnd)
+            return Mem.check(malloc(CHUNK_SIZE));
+        void* r = cast(void*)regionPos;
+        regionPos += CHUNK;
+        return r;
+    }
+}
+else
+{
+    void* chunkAlloc() nothrow @nogc
+    {
+        return Mem.check(malloc(CHUNK_SIZE));
+    }
+}
+
 private void* _allocmemoryNoFree(size_t m_size, size_t alignment) nothrow @nogc
 {
     size_t pos = (heappos + alignment - 1) & -alignment;
@@ -171,7 +217,7 @@ private void* _allocmemoryNoFree(size_t m_size, size_t alignment) nothrow @nogc
         return Mem.check(malloc(m_size));
     }
 
-    heapp = Mem.check(malloc(CHUNK_SIZE));
+    heapp = chunkAlloc();
     heapTotal += CHUNK_SIZE;
     heappos = m_size;
     return heapp;
@@ -314,6 +360,40 @@ private extern(C) pragma(crt_constructor) void register_bump_gc()
     registerGCFactory("bump", &BumpPointerGC.initialize);
 }
 
+/* Allocation profile by type (DMD_ALLOCPROF=1): bytes and count of each type
+ * allocated by the bump GC, printed at exit for types over 1 MB
+ */
+private __gshared const(void)*[4096] profTi;
+private __gshared ulong[4096] profBytes, profCount;
+private __gshared int profOn = 0;  // set from DMD_ALLOCPROF when BumpPointerGC starts
+private void profNote(const TypeInfo ti, size_t size) nothrow @nogc
+{
+    import core.stdc.stdlib : getenv;
+    if (!profOn)
+        return;
+    size_t h = (cast(size_t) cast(void*) ti >> 4) & 4095;
+    while (profTi[h] !is null && profTi[h] !is cast(void*) ti)
+        h = (h + 1) & 4095;
+    profTi[h] = cast(void*) ti;
+    profBytes[h] += size;
+    profCount[h]++;
+}
+private void profDump() nothrow
+{
+    if (profOn <= 0)
+        return;
+    foreach (i; 0 .. 4096)
+        if (profTi[i] && profBytes[i] > (1 << 20))
+        {
+            auto ti = cast(TypeInfo) profTi[i];
+            const(char)[] n = "?";
+            if (auto tc = cast(TypeInfo_Class) ti) n = tc.name;
+            else if (auto ts = cast(TypeInfo_Struct) ti) n = ts.mangledName;
+            else n = typeid(ti).name;
+            printf("ALLOC %10llu %8llu %.*s\n", profBytes[i], profCount[i], cast(int) n.length, n.ptr);
+        }
+}
+
 class BumpPointerGC : GCInterface
 {
     GCInterface gc;
@@ -327,6 +407,8 @@ class BumpPointerGC : GCInterface
         assert(init.length == buf.length);
         auto instance = cast(BumpPointerGC) memcpy(buf.ptr, init.ptr, init.length);
         instance.__ctor();
+        import core.stdc.stdlib : getenv;
+        profOn = getenv("DMD_ALLOCPROF") !is null;
         return instance;
     }
 
@@ -350,6 +432,7 @@ class BumpPointerGC : GCInterface
         destroy(gc);
 
         import core.gc.config;
+        profDump();
         if (config.profile)
             printf("\tAllocated by BumpGC:  %llu MB + %zd MB of %zd\n", allocated >> 20, allocatedNoFree >> 20, heapTotal >> 20);
     }
@@ -410,6 +493,7 @@ class BumpPointerGC : GCInterface
         version (none)
             assert(ti, "unexpected malloc, this usually happens for closure allocations");
         allocated += size;
+        if (profOn) profNote(ti, size);
         return _allocmemoryNoFree(size, determineAlignment(bits));
     }
 
@@ -418,6 +502,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.qalloc(size, bits, ti);
         allocated += size;
+        if (profOn) profNote(ti, size);
         GC.BlkInfo bi;
         bi.base = _allocmemoryNoFree(size, determineAlignment(bits));
         bi.size = size;
@@ -429,6 +514,7 @@ class BumpPointerGC : GCInterface
         if (bits & GC.BlkAttr.APPENDABLE)
             return gc.calloc(size, bits, ti);
         allocated += size;
+        if (profOn) profNote(ti, size);
         void* p = _allocmemoryNoFree(size, determineAlignment(bits));
         memset(p, 0, size);
         return p;

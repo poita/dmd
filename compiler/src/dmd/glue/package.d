@@ -144,11 +144,15 @@ public void generateCodeAndWrite(Module[] modules, const(char)*[] libmodules,
             {
                 firstm = m;
                 obj_start(objbuf, m.srcfile.toChars());
+                reachStart(oneobj, writeLibrary);
             }
             if (verbose)
                 eSink.message(Loc.initial, "code      %s", m.toChars());
             genObjFile(m, false, false);
         }
+        reachDrain();
+        if (reachStats)
+            fprintf(stderr, "reach: %u functions put off, %u of them generated\n", reachDeferred, reachRevived);
         if (!global.errors && firstm)
         {
             stressPause(StressPoint.writePart);
@@ -1100,11 +1104,127 @@ private __gshared bool[void*] inlineShapes;
 /// once that function is compiled, so it is not compiled ahead to be inlined.
 private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
 {
+    /* DMD_INLWHY=name: print why a function whose name contains `name` is not offered for
+     * inlining into the function being compiled
+     */
+    __gshared const(char)* whyName;
+    __gshared bool whyRead;
+    if (!whyRead) { whyRead = true; whyName = getenv("DMD_INLWHY"); }
+    if (whyName)
+    {
+        import core.stdc.string : strstr;
+        if (strstr(g.toPrettyChars(), whyName))
+        {
+            const r = backendInlinable2(g, f);
+            printf("INLWHY %s into %s: %s\n", g.toPrettyChars(), f.toPrettyChars(), r);
+            return r is null;
+        }
+    }
+    return backendInlinable2(g, f) is null;
+}
+
+private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
+{
     import dmd.templatesem : needsCodegen;
 
-    if (g is f || !g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
+    if (g is f) return "self";
+    if (!g.fbody) return "no body";
+    if (g.hasSemantic3Errors || g.skipCodegen || g.isNaked) return "errors, skipped or naked";
+    if (g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone) return "semantic not done";
+    if (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) return "reaches an outer frame";
+    if (!ownNestedCallees(g)) return "nested callees of another function";
+    if (inNonRootFunction(g)) return "in a non-root function";
+    if (registersWithModule(g)) return "registers with the module";
+    if (g.isUnitTestDeclaration()) return "unittest";
+    if (auto ti = g.isInstantiated())
+    {
+        if (isError(ti) || !ti.needsCodegen())
+            return "instance not generated";
+    }
+    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
+        return "other module";   // only on Mach-O is every function a weak definition
+    if (!(toSymbol(g).Sfunc.Fflags & Finline))
+        return "not Finline";
+    if (!inlineShape(g))
+        return "shape (too many statements, try/scope, or declares data/functions)";
+    /* With the backend kernel, which keeps the code of more than single blocks: a function
+     * that reaches no cycle of calls among the functions that can be inlined is compiled
+     * ahead whatever its rank, as that ends and gives the same code wherever it starts
+     */
+    if (ranksBefore(g, f) || (kernelInlines() && inlineAcyclic(g) <= 6))
+        return null;
+    return "rank (compiled after the caller, or a cycle / long chain)";
+}
+
+/* Whether the function literals and nested functions the front end inlined into `g` are all
+ * nested in `g` itself: their bodies then refer to no frame but that of `g`, which becomes
+ * part of the caller's when `g` is inlined
+ */
+private bool ownNestedCallees(FuncDeclaration g)
+{
+    if (!g.inlinedNestedCallees)
+        return true;
+    if (!kernelInlines() || reachesOuterFrame(g))
+        return false;
+    foreach (h; *g.inlinedNestedCallees)
+    {
+        bool own = false;
+        for (Dsymbol p = h.toParent2(); p; p = p.toParent2())
+            if (p is g)
+            {
+                own = true;
+                break;
+            }
+        if (!own)
+            return false;
+    }
+    return true;
+}
+
+private bool inlineShape(FuncDeclaration g)
+{
+    if (auto p = cast(void*)g in inlineShapes)
+        return *p;
+    return inlineShapes[cast(void*)g] = backendInlineShape(g);
+}
+
+private bool kernelInlines()
+{
+    import dmd.backend.kern.lower : kernEnabled;
+    __gshared int on = -1;
+    if (on < 0)
+        on = kernEnabled(true) && !getenv("DMD_KERN_RANKONLY");
+    return on != 0;
+}
+
+/// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
+/// through the aggregates it is a member of
+private bool reachesOuterFrame(FuncDeclaration fd)
+{
+    if (fd.isNested())
+        return true;
+    for (auto ad = fd.isThis(); ad; )
+    {
+        if (!ad.isNested())
+            return false;
+        auto p = ad.toParent2();
+        if (!p)
+            return false;
+        if (p.isFuncDeclaration())
+            return true;
+        ad = p.isAggregateDeclaration();
+    }
+    return false;
+}
+
+/// Whether `g` can be compiled ahead to be inlined, leaving aside what it is inlined into
+private bool inlineCandidate(FuncDeclaration g)
+{
+    import dmd.templatesem : needsCodegen;
+
+    if (!g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
         g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
-        frameRoot(g) !is g || g.inlinedNestedCallees || inNonRootFunction(g) || registersWithModule(g) ||
+        reachesOuterFrame(g) || !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
         g.isUnitTestDeclaration())
         return false;
     if (auto ti = g.isInstantiated())
@@ -1112,17 +1232,70 @@ private bool backendInlinable(FuncDeclaration g, FuncDeclaration f)
         if (isError(ti) || !ti.needsCodegen())
             return false;
     }
-    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
-        return false;   // only on Mach-O is every function a weak definition
-    if (!(toSymbol(g).Sfunc.Fflags & Finline) || !ranksBefore(g, f))
-        return false;
-    if (auto p = cast(void*)g in inlineShapes)
-        return *p;
-    return inlineShapes[cast(void*)g] = backendInlineShape(g);
+    return inlineShape(g);
+}
+
+/// For each function examined: 1 + the length of the longest chain of calls from it among
+/// the functions that can be inlined, 255 if a cycle is reached, 0 while it is being found
+private __gshared ubyte[void*] inlineChains;
+
+/// Returns: the length of the longest chain of calls from `g` among the functions that can
+/// be inlined, 254 or more if it reaches a cycle of them (or the chain is that long)
+private uint inlineAcyclic(FuncDeclaration g)
+{
+    if (auto p = cast(void*)g in inlineChains)
+        return *p ? *p - 1 : 254;       // being found: a cycle
+    inlineChains[cast(void*)g] = 0;
+    uint depth = 0;
+    foreach (h; directCallees(g))
+    {
+        if (h is g)
+        {
+            depth = 254;
+            break;
+        }
+        if (!inlineCandidate(h))
+            continue;
+        const d = inlineAcyclic(h) + 1;
+        if (d > depth)
+            depth = d;
+        if (depth >= 254)
+            break;
+    }
+    if (depth > 254)
+        depth = 254;
+    inlineChains[cast(void*)g] = cast(ubyte)(depth + 1);
+    return depth;
 }
 
 /// Returns: the functions the backend may inline into `f`, which are compiled before it
 private FuncDeclaration[] inlineCallees(FuncDeclaration f)
+{
+    FuncDeclaration[] callees;
+    foreach (g; directCallees(f))
+        if (backendInlinable(g, f))
+            callees ~= g;
+    return callees;
+}
+
+/// The functions `f` calls directly, each once
+private __gshared FuncDeclaration[][void*] directCalleeLists;
+
+/// DMD_CALLEESCHECK=1: walk and compare with the callees the semantic found; =2: walk only
+private int calleesCheck()
+{
+    import core.stdc.stdlib : getenv, atoi;
+    __gshared int c = -1;
+    if (c < 0)
+    {
+        auto e = getenv("DMD_CALLEESCHECK");
+        c = e ? (atoi(e) ? atoi(e) : 1) : 0;
+    }
+    return c;
+}
+
+/// Returns: the functions `f` calls directly, each once
+private FuncDeclaration[] directCallees(FuncDeclaration f)
 {
     import dmd.visitor : StoppableVisitor;
     import dmd.visitor.foreachvar : foreachExpAndVar;
@@ -1131,6 +1304,20 @@ private FuncDeclaration[] inlineCallees(FuncDeclaration f)
 
     if (!f.fbody)
         return null;
+    if (auto p = cast(void*)f in directCalleeLists)
+        return *p;
+    /* the semantic of its calls found them, unless calls were inlined into it since (by the
+     * front-end inliner, which also moves calls around)
+     */
+    import dmd.inline : hasInlinedCalls;
+    const check = calleesCheck();
+    // (a literal made for a lazy argument has calls that were analyzed in the function around it)
+    const semOk = !hasInlinedCalls(f) && !f.inlinedNestedCallees && !f.isFuncLiteralDeclaration();
+    if (semOk && check != 2)
+    {
+        if (!check)
+            return f.semCallees;
+    }
     FuncDeclaration[] callees;
     bool[void*] seen;
 
@@ -1182,14 +1369,135 @@ private FuncDeclaration[] inlineCallees(FuncDeclaration f)
         if (cast(void*)g in seen)
             return;
         seen[cast(void*)g] = true;
-        if (backendInlinable(g, f))
-            callees ~= g;
+        callees ~= g;
     }
     c.walk = &walkExp;
     c.var = &walkVar;
     c.call = &call;
     foreachExpAndVar(f.fbody, &walkExp, &walkVar);
+    if (check == 1 && semOk)
+    {   // (DMD_CALLEESCHECK=1: compare with what the semantic found)
+        foreach (g; callees)
+        {
+            bool found;
+            foreach (h; f.semCallees) if (h is g) found = true;
+            if (!found) printf("CALLEES %s: walk has %s\n", f.toPrettyChars(), g.toPrettyChars());
+        }
+        foreach (h; f.semCallees)
+            if (!(cast(void*)h in seen)) printf("CALLEES %s: semantic has %s\n", f.toPrettyChars(), h.toPrettyChars());
+    }
+    // (kept for the functions that can be inlined, which are asked about again)
+    if (auto p = cast(void*)f in inlineShapes)
+        if (*p && kernelInlines())
+            directCalleeLists[cast(void*)f] = callees;
     return callees;
+}
+
+/* Reachability: when one object file holding the whole program is generated to be
+ * linked into an executable, the code of a function is generated only once something
+ * generated refers to it, starting from the functions that run without being referred
+ * to (see `reachRoot`). A function is put off under the name of its symbol, and
+ * `reachHook` is called by the backend the first time a function symbol is referred to
+ * while it is not defined.
+ */
+private __gshared bool reachMode;
+private __gshared int reachStats;
+private __gshared FuncDeclaration[const(char)[]] reachPending;  // functions put off
+private __gshared bool[const(char)[]] reachSeen;    // names referred to, not put off then
+private __gshared FuncDeclaration[] reachQueue;     // put off, then referred to
+private __gshared size_t reachQueueDone;
+private __gshared FuncDeclaration reachForced;      // generated now whatever refers to it
+private __gshared uint reachDeferred, reachRevived;
+private __gshared bool[void*] reachPut;             // functions put off
+private __gshared bool[void*] reachNeeded;          // functions not to put off
+
+/**
+ * A symbol is made for `d`. What is declared in a function is generated with the
+ * function, so the functions enclosing `d` are generated.
+ */
+public void reachLocal(Dsymbol d)
+{
+    if (!reachMode)
+        return;
+    for (auto p = d.parent; p; p = p.parent)
+    {
+        auto fd = p.isFuncDeclaration();
+        if (!fd || fd.semanticRun >= PASS.obj)
+            continue;
+        if (cast(void*)fd in reachPut)
+            reachQueue ~= fd;
+        else
+            reachNeeded[cast(void*)fd] = true;
+    }
+}
+
+private void reachHook(Symbol* s) nothrow
+{
+    const name = s.Sident.ptr[0 .. strlen(s.Sident.ptr)];
+    if (auto p = name in reachPending)
+    {
+        reachQueue ~= *p;
+        reachPending.remove(name);
+    }
+    else
+        reachSeen[name] = true;
+}
+
+/// Sets up reachability for the object file about to be generated
+private void reachStart(bool oneobj, bool writeLibrary)
+{
+    import dmd.backend.cgen : hook = reachHook;
+    const e = getenv("DMD_REACH");
+    /* DMD_REACH=app (app2 with statistics): the one object file holds the program with its
+     * main function, to be linked later with libraries and other object files that refer
+     * to nothing in it but by pointers it hands out, as a build tool does that compiles
+     * with -c and then links
+     */
+    const app = e && e[0] == 'a';
+    bool whole = app ? global.hasMainFunction : driverParams.link && !driverParams.userObjects;
+    if (app && whole)
+    {   /* A module that is not compiled here and imports one that is belongs to the program
+         * as well, and can call its functions: the object file is only a part of the program,
+         * as when a build tool compiles each module on its own
+         */
+        foreach (m; Module.amodules)
+        {
+            if (m.isRoot())
+                continue;
+            foreach (mi; m.aimports)
+                if (mi.isRoot()) { whole = false; break; }
+            if (!whole)
+                break;
+        }
+    }
+    reachMode = e && e[0] && e[0] != '0' && oneobj && !writeLibrary && whole &&
+        !outputPartSuffix.length && !global.params.cov && !driverParams.dll;
+    reachStats = reachMode && (e[0] == '2' || (app && e[1] == 'p' && e[2] == 'p' && e[3] == '2'));
+    hook = reachMode ? &reachHook : null;
+}
+
+/// Returns: true if `fd` runs or is found without anything generated referring to its symbol
+private bool reachRoot(FuncDeclaration fd)
+{
+    return registersWithModule(fd) || fd.isUnitTestDeclaration() || fd.isDMain() || fd.isRtInit() || fd.isCMain() ||
+        fd.isWinMain() || fd.isDllMain() || fd.resolvedLinkage() != LINK.d || fd.mangleOverride.length ||
+        fd.visibility.kind == Visibility.Kind.export_ || fd.isNaked;
+}
+
+/// Generates the functions put off that have been referred to since
+private void reachDrain()
+{
+    for (; reachQueueDone < reachQueue.length; ++reachQueueDone)
+    {
+        auto fd = reachQueue[reachQueueDone];
+        if (fd.semanticRun >= PASS.obj)
+            continue;
+        ++reachRevived;
+        auto saved = reachForced;
+        reachForced = fd;
+        toObjFile(fd, false);
+        reachForced = saved;
+    }
 }
 
 /* In a worker of a split compilation: the function generated here whatever worker the
@@ -1208,7 +1516,10 @@ private void toObjFileFramesFirst(FuncDeclaration fp, bool multiobj, bool framed
     import dmd.mangle : mangleExact;
 
     const left = functionsLeftToOtherWorkers;
+    auto savedForced = reachForced;
+    reachForced = fp;
     toObjFile(fp, multiobj);
+    reachForced = savedForced;
     if (framed && inSplitWorker() && fp.semanticRun < PASS.obj && functionsLeftToOtherWorkers != left)
         abandonSplit("its frame is needed by a function generated by another worker", mangleExact(fp).toDString());
 }
@@ -1350,6 +1661,18 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
     func_t* f = s.Sfunc;
     if (fd.skipCodegen) // test it again, as toSymbol() might have set it
         return;
+    if (reachMode && fd !is reachForced && fd !is generatedForInlining && !(s.Sflags & SFLreached) &&
+        !(cast(void*)fd in reachNeeded) && !reachRoot(fd))
+    {
+        const name = s.Sident.ptr[0 .. strlen(s.Sident.ptr)];
+        if (!(name in reachSeen) && !(name in reachPending))
+        {
+            reachPending[name] = fd;
+            reachPut[cast(void*)fd] = true;
+            ++reachDeferred;
+            return;
+        }
+    }
     if (split && !generatesHere(fd, splitName, group, canGenerate(group.head)))
     {
         ++functionsLeftToOtherWorkers;
@@ -1786,7 +2109,22 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         s.Sfunc.Fflags |= Fjmonitor;
     }
 
-    Statement_toIR(sbody, irs);
+    /* The kernel takes the body from the tree directly, if it can, instead of from the
+     * blocks and elem trees made here
+     */
+    // (also for the kernel when it compiles the function directly)
+    foreach (g; inlined)
+        toSymbol(g).Sfunc.Fflags |= Finlinecallee;
+    { import dmd.backend.kern.inl : kernAhead; kernAhead = fd is generatedForInlining; }
+    bool direct = false;
+    if (driverParams.optimize && bx.curblock is bx.startblock && !bx.startblock.Belem &&
+        sbody is fd.fbody && !irs.sclosure)
+    {
+        import dmd.glue.kdirect : kernDirect;
+        direct = kernDirect(fd, s, irs);
+    }
+    if (!direct)
+        Statement_toIR(sbody, irs);
 
     if (global.errors)
     {
@@ -1887,8 +2225,6 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         return;
     }
 
-    foreach (g; inlined)
-        toSymbol(g).Sfunc.Fflags |= Finlinecallee;
     writefunc(s); // hand off to backend
     foreach (g; inlined)
         toSymbol(g).Sfunc.Fflags &= ~Finlinecallee;
@@ -2291,6 +2627,10 @@ private void obj_start(ref OutBuffer objbuf, const(char)* srcfile)
     rtlsym_reset();
     clearStringTab();
     objmod = Obj.initialize(&objbuf, srcfile, null);
+    {
+        import dmd.backend.kern.inl : kernObjGen;
+        kernObjGen++;       // bodies kept for inlining that refer to statics of the last object file are not for this one
+    }
 
     OutBuffer buf;
     buf.write("DMD ");
@@ -2455,6 +2795,7 @@ private void genObjFile(Module m, bool multiobj, bool doppelganger)
         //printf("toObjFile %s %s\n", member.kind(), member.toChars());
         toObjFile(member, multiobj);
     }
+    reachDrain();
 
     /* Generating code can instantiate templates, adding the instances to modules
      * other workers of a split compilation compile; this worker generates them
@@ -2907,7 +3248,7 @@ private void findUnusedNested(FuncDeclaration fd)
     import dmd.visitor.postorder : walkPostorder;
     import dmd.visitor : StoppableVisitor;
     import dmd.dsymbolsem : toAlias;
-    import dmd.inline : hasInlinedCalls;
+    import dmd.inline : hasInlinedCalls, declaresNestedFunction;
 
     // needsClosure() is not asked, as buildClosure() diagnoses what it changes
     if (!fd.fbody || fd.hasInlineAsm)
@@ -2916,6 +3257,11 @@ private void findUnusedNested(FuncDeclaration fd)
      * leaving out; without it the scan would cost more than it saves
      */
     if (!hasInlinedCalls(fd))
+        return;
+    /* Without a function nested in it there is nothing to find, and none of its
+     * variables is referred to from one
+     */
+    if (!declaresNestedFunction(fd) && fd.closureVars.length == 0)
         return;
     bool simple = true;
     FuncDeclarations declared;

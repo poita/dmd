@@ -49,6 +49,7 @@ struct DMDparams
     bool lib;               // write library file instead of object file(s)
     bool link = true;       // perform link
     bool oneobj;            // write one object file instead of multiple ones
+    bool userObjects;       // object files or libraries were given on the command line
     uint workers;           // processes to split code generation across, 0 to choose by the processors and the amount of source
 
     bool optimize;          // run optimizer

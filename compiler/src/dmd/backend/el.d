@@ -1482,7 +1482,7 @@ elem* el_convxmm(ref GlobalOptimizer go, elem* e)
  * stored in the static data segment.
  */
 
-private @trusted
+@trusted
 elem* el_convstring(elem* e)
 {
     //printf("el_convstring()\n");

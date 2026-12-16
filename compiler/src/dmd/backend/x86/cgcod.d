@@ -20,7 +20,7 @@ import core.stdc.stdlib;
 import core.stdc.string;
 
 import dmd.backend.backconfig : debugc, debugr, debugw;
-import dmd.backend.blockopt : bo;
+import dmd.backend.blockopt : bo, blockRegconReset;
 import dmd.backend.cc;
 import dmd.backend.cdef;
 import dmd.backend.code;
@@ -215,6 +215,9 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
                                             //  we use one)
         assert(!(cg.needframe && cg.mfuncreg & mask(cg.BP))); // needframe needs mBP
 
+        blockRegconReset();
+        for (block* b = bo.startblock; b; b = b.Bnext)
+            b.BregconP = null;
         for (block* b = bo.startblock; b; b = b.Bnext)
         {
             // Clear out values in registers: the values are valid only where the masks say so

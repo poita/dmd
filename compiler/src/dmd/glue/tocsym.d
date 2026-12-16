@@ -427,8 +427,11 @@ Symbol* toSymbol(Dsymbol s)
                 }
             }
 
-            s.lposscopestart = toSrcpos(vd.loc);
-            s.lnoscopeend = vd.endlinnum;
+            if (driverParams.symdebug)  // (only debug information reads these)
+            {
+                s.lposscopestart = toSrcpos(vd.loc);
+                s.lnoscopeend = vd.endlinnum;
+            }
             result = s;
         }
 
@@ -503,7 +506,9 @@ Symbol* toSymbol(Dsymbol s)
             //printf("\ttype = %s\n", fd.type.toChars());
             auto s = symbol_calloc(id[0 .. strlen(id)]);
 
-            s.prettyIdent = fd.toPrettyChars(true);
+            // (only debug information shows it; Mach-O FDE labels fall back to the mangled name)
+            if (driverParams.symdebug)
+                s.prettyIdent = fd.toPrettyChars(true);
 
             /* Make C static functions SCstatic
              */
@@ -534,18 +539,22 @@ Symbol* toSymbol(Dsymbol s)
                      fd.toParent().isFuncDeclaration().needThis()) ||
                                 (fd.isSynchronized() ||
                                  fd.isImportedSymbol() ||
-                                 fd.hasNestedFrameRefs() ||
+                                 frameRefsBlock(fd) ||
                                  (fd.isVirtual() && !fd.isFinalFunc())))
                 { }
-                else
+                else if (fd.calledDirectly || !(){ import dmd.inline : kernelInlining; return kernelInlining(); }())
                     f.Fflags |= Finline;    // inline this function if possible
+                    // (with the kernel, only one a call names: keeping a body costs time)
             }
 
             if (fd.type.toBasetype().isTypeFunction().nextOf().isTypeNoreturn() || fd.noreturn)
                 s.Sflags |= SFLexit;    // the function never returns
 
-            f.Fstartline = toSrcpos(fd.loc);
-            f.Fendline = fd.endloc.linnum ? toSrcpos(fd.endloc) : f.Fstartline;
+            if (driverParams.symdebug)  // (only line numbers in debug information read these)
+            {
+                f.Fstartline = toSrcpos(fd.loc);
+                f.Fendline = fd.endloc.linnum ? toSrcpos(fd.endloc) : f.Fstartline;
+            }
 
             auto t = Type_toCtype(fd.type);
             if (fd.isNaked)
@@ -659,6 +668,7 @@ Symbol* toSymbol(Dsymbol s)
     if (auto csym = cast(Symbol*)s.csym)
         return csym;
 
+    reachLocal(s);
     scope ToSymbol v = new ToSymbol();
     s.accept(v);
     s.csym = v.result;
@@ -758,6 +768,7 @@ Symbol* toVtblSymbol(ClassDeclaration cd, bool genCsymbol = true)
 {
     if (!cd.vtblsym || !cd.vtblsym.csym)
     {
+        reachLocal(cd);
         if (!cd.csym && genCsymbol)
             toSymbol(cd);
 
@@ -780,6 +791,7 @@ Symbol* toInitializer(EnumDeclaration ed)
 {
     if (!ed.sinit)
     {
+        reachLocal(ed);
         auto stag = fake_classsym(Id.ClassInfo);
         assert(ed.ident);
         auto s = toSymbolX(ed, "__init", SC.extern_, stag.Stype, "Z");
@@ -801,6 +813,7 @@ Symbol* toInitializer(AggregateDeclaration ad)
     //printf("toInitializer() %s\n", ad.toChars());
     if (!ad.sinit)
     {
+        reachLocal(ad);
         static structalign_t alignOf(Type t)
         {
             const explicitAlignment = t.alignment();
@@ -1033,4 +1046,19 @@ bool referencedFromNested(VarDeclaration v)
         if (cast(void*)p in nestedAnalyzed)
             return (cast(void*)v in nestedReadVars) !is null;
     return v.nestedrefs.length != 0;
+}
+
+/* Whether references to the frame of `fd` from functions nested in it keep it from being
+ * inlined in the backend. With the kernel, not when only function literals whose calls the
+ * front end inlined referred to it.
+ */
+private bool frameRefsBlock(FuncDeclaration fd)
+{
+    import dmd.inline : frameRefsBlockBackend;
+    if (!fd.hasNestedFrameRefs())
+        return false;
+    import dmd.inline : kernelInlining;
+    if (!kernelInlining())
+        return true;
+    return frameRefsBlockBackend(fd);
 }

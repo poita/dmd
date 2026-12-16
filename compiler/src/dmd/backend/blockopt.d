@@ -327,6 +327,33 @@ void block_optimizer_free(block* b)
 }
 
 /****************************
+ * The register states of the blocks of the function being compiled (block.Bregcon)
+ */
+private __gshared Barray!(con_t*) regconChunks;
+private __gshared size_t regconUsed;
+private enum regconChunk = 32;
+
+/// Forget the register states: the blocks must not refer to them any more
+@trusted
+void blockRegconReset()
+{
+    regconUsed = 0;
+}
+
+/// Returns: a new, zeroed register state
+@trusted
+con_t* blockRegconAlloc()
+{
+    const c = regconUsed / regconChunk;
+    if (c == regconChunks.length)
+        regconChunks.push(cast(con_t*) mem_malloc(regconChunk * con_t.sizeof));
+    con_t* p = regconChunks[c] + regconUsed % regconChunk;
+    ++regconUsed;
+    memset(p, 0, con_t.sizeof);
+    return p;
+}
+
+/****************************
  * Free a block.
  */
 

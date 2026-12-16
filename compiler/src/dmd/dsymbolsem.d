@@ -2336,7 +2336,9 @@ private extern(C++) final class DsymbolSemanticVisitor : Visitor
             }
 
             auto tid = t ? t.isTypeIdentifier() : null;
-            auto autoIdent = Identifier.idPool(Token.toString(TOK.auto_));
+            __gshared Identifier autoIdent;
+            if (tid && !autoIdent)
+                autoIdent = Identifier.idPool(Token.toString(TOK.auto_));
             if (!tid || tid.ident != autoIdent)
                 autoDollarDims = null;
         }
@@ -7757,6 +7759,21 @@ private void writeMixin(const(char)[] s, Loc loc, ref int lines, ref OutBuffer b
  */
 Dsymbol search(Dsymbol d, Loc loc, Identifier ident, SearchOptFlags flags = SearchOpt.all)
 {
+    // fast path: a plain ScopeDsymbol (block scopes) without imports, as SearchVisitor.visit(ScopeDsymbol).
+    // The exact class is told by its vtable: some subclasses keep DSYM.scopeDsymbol.
+    __gshared void* plainScopeVtbl;
+    if (!plainScopeVtbl)
+        plainScopeVtbl = *cast(void**) cast(void*) new ScopeDsymbol();
+    if (*cast(void**) cast(void*) d == plainScopeVtbl)
+    {
+        auto sds = cast(ScopeDsymbol) cast(void*) d;
+        if (!sds.importedScopes)
+        {
+            if (sds.symtab && !(flags & SearchOpt.importsOnly))
+                return sds.symtab.lookup(ident);
+            return null;
+        }
+    }
     scope v = new SearchVisitor(loc, ident, flags);
     d.accept(v);
     return v.result;

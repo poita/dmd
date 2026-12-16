@@ -13,6 +13,7 @@
 module dmd.clone;
 
 import core.stdc.stdio;
+import core.stdc.stdlib : getenv;
 import dmd.aggregate;
 import dmd.arraytypes;
 import dmd.astenums;
@@ -610,7 +611,9 @@ FuncDeclaration buildXopEquals(StructDeclaration sd, Scope* sc)
     fop.parent = sd;
     Expression e1 = new IdentifierExp(loc, Id.This);
     Expression e2 = new IdentifierExp(loc, Id.p);
-    Expression e = new EqualExp(EXP.equal, loc, e1, e2);
+    Expression e = fieldwiseEquals(sd, loc);
+    if (!e)
+        e = new EqualExp(EXP.equal, loc, e1, e2);
     fop.fbody = new ReturnStatement(loc, e);
     const errors = global.startGagging(); // Do not report errors
     Scope* sc2 = sc.push();
@@ -622,6 +625,41 @@ FuncDeclaration buildXopEquals(StructDeclaration sd, Scope* sc)
     if (global.endGagging(errors)) // if errors happened
         fop = sd.xerreq;
     return fop;
+}
+
+/* The expression `this == p` comes to for a struct without opEquals
+ * (`this.tupleof == p.tupleof`, see opOverloadEqual), built directly:
+ * `(this.f0 == p.f0) && (this.f1 == p.f1) && ...`. Null when the
+ * struct needs the general path.
+ */
+private Expression fieldwiseEquals(StructDeclaration sd, Loc loc)
+{
+    __gshared int off = -1;
+    if (off < 0)
+        off = getenv("DMD_NOFIELDWISEEQ") !is null;
+    if (off || !sd.fields.length || sd.vthis || sd.isNested() || sd.toParent2().isFuncDeclaration() || sd.aliasthis)
+        return null;
+    foreach (v; sd.fields)
+    {
+        if (v.isThisDeclaration() || v.isBitFieldDeclaration() || (v.storage_class & (STC.ref_ | STC.manifest | STC.deprecated_)) || !v.type || !v.ident)
+            return null;
+        switch (v.type.toBasetype().ty)
+        {
+            case Tbool, Tchar, Twchar, Tdchar, Tint8, Tuns8, Tint16, Tuns16, Tint32, Tuns32, Tint64, Tuns64,
+                 Tfloat32, Tfloat64, Tfloat80, Tpointer:
+                break;
+            default:
+                return null;
+        }
+    }
+    Expression result;
+    foreach (v; sd.fields)
+    {
+        auto eeq = new EqualExp(EXP.equal, loc, new DotVarExp(loc, new IdentifierExp(loc, Id.This), v, false),
+                                                new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false));
+        result = result ? new LogicalExp(loc, EXP.andAnd, result, eeq) : eeq;
+    }
+    return result;
 }
 
 /******************************************
@@ -876,7 +914,9 @@ FuncDeclaration buildXtoHash(StructDeclaration sd, Scope* sc)
         "    else " ~
         "        h = h * 33 + typeid(T).getHash(cast(const void*)&p.tupleof[i]);" ~
         "return h;";
-    fop.fbody = new MixinStatement(loc, new StringExp(loc, code));
+    fop.fbody = hashStatements(sd, loc);
+    if (!fop.fbody)
+        fop.fbody = new MixinStatement(loc, new StringExp(loc, code));
     Scope* sc2 = sc.push();
     sc2.stc = STC.none;
     sc2.linkage = LINK.d;
@@ -886,6 +926,99 @@ FuncDeclaration buildXtoHash(StructDeclaration sd, Scope* sc)
 
     //printf("%s fop = %s %s\n", sd.toChars(), fop.toChars(), fop.type.toChars());
     return fop;
+}
+
+/* The statements the code mixed in by `buildXtoHash` comes to for a struct whose
+ * fields all take its last branch (no class references, no bit fields, no context
+ * pointer), built
+ * directly: that code costs a parse, a loop over a tuple and two `static if`s for each
+ * field of each struct.
+ * Returns: null if a field of `sd` may take another branch
+ */
+private Statement hashStatements(StructDeclaration sd, Loc loc)
+{
+    if (sd.vthis || sd.isNested() || sd.toParent2().isFuncDeclaration())
+        return null;
+    foreach (v; sd.fields)
+    {
+        if (v.isThisDeclaration() || v.isBitFieldDeclaration() || (v.storage_class & (STC.ref_ | STC.manifest)) || !v.type || !v.ident)
+            return null;
+        switch (v.type.toBasetype().ty)
+        {
+            case Tclass, Terror, Tvoid, Tident, Tinstance, Ttypeof, Ttuple, Tnoreturn, Tnull:
+                return null;
+            default:
+                break;
+        }
+    }
+    __gshared FuncDeclaration getHashFd;
+    __gshared bool getHashLooked;
+    if (!getHashLooked && Type.dtypeinfo && Type.dtypeinfo.semanticRun >= PASS.semanticdone && !getenv("DMD_NOGETHASHFD"))
+    {
+        getHashLooked = true;
+        if (auto s = Type.dtypeinfo.search(loc, Identifier.idPool("getHash")))
+        {
+            auto fd = s.isFuncDeclaration();
+            if (fd && !fd.overnext && fd.type && fd.type.deco && fd.isVirtual())
+                getHashFd = fd;
+        }
+    }
+    /* An integral field hashes as its unsigned value (druntime's TypeInfoGeneric!(T, uintN).getHash
+     * is hashOf(uintN), the value itself when it fits in size_t), so it is added directly instead of
+     * through a virtual call. Only while some other field keeps the call, so the inferred attributes
+     * of the function are unchanged.
+     */
+    __gshared int noHashInline = -1;
+    if (noHashInline < 0)
+        noHashInline = getenv("DMD_NOHASHINLINE") !is null;
+    static Type hashUnsigned(Type t)
+    {
+        switch (t.toBasetype().ty)
+        {
+            case Tbool, Tint8, Tuns8, Tchar:    return Type.tuns8;
+            case Tint16, Tuns16, Twchar:        return Type.tuns16;
+            case Tint32, Tuns32, Tdchar:        return Type.tuns32;
+            case Tint64, Tuns64:                return Type.tsize_t.size() == 8 ? Type.tuns64 : null;
+            default:                            return null;
+        }
+    }
+    bool inlineInts = false;
+    if (!noHashInline && getHashFd)
+    {
+        foreach (v; sd.fields)
+            if (!hashUnsigned(v.type))
+                inlineInts = true;
+    }
+    auto idh = Identifier.idPool("h");
+    Statements stmts;
+    // .object.size_t h = 0;
+    auto h = new VarDeclaration(loc, Type.tsize_t, idh, new ExpInitializer(loc, new IntegerExp(loc, 0, Type.tsize_t)));
+    stmts.push(new ExpStatement(loc, h));
+    foreach (v; sd.fields)
+    {
+        // h = h * 33 + typeid(T).getHash(cast(const void*)&p.field);
+        Expression ef = new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false);
+        if (inlineInts)
+        {
+            if (auto tu = hashUnsigned(v.type))
+            {
+                // h = h * 33 + cast(size_t) cast(uintN) p.field;
+                Expression ev = new CastExp(loc, new CastExp(loc, ef, tu), Type.tsize_t);
+                Expression sum = new AddExp(loc, new MulExp(loc, new IdentifierExp(loc, idh), new IntegerExp(loc, 33, Type.tint32)), ev);
+                stmts.push(new ExpStatement(loc, new AssignExp(loc, new IdentifierExp(loc, idh), sum)));
+                continue;
+            }
+        }
+        Expression ea = new CastExp(loc, new AddrExp(loc, ef), Type.tvoid.constOf().pointerTo());
+        Expression eti = new TypeidExp(loc, v.type.addMod(MODFlags.const_));
+        // TypeInfo.getHash resolved once instead of a member lookup for each field
+        Expression call = getHashFd ? new CallExp(loc, new DotVarExp(loc, eti, getHashFd, false), ea)
+                                    : new CallExp(loc, new DotIdExp(loc, eti, Identifier.idPool("getHash")), ea);
+        Expression sum = new AddExp(loc, new MulExp(loc, new IdentifierExp(loc, idh), new IntegerExp(loc, 33, Type.tint32)), call);
+        stmts.push(new ExpStatement(loc, new AssignExp(loc, new IdentifierExp(loc, idh), sum)));
+    }
+    stmts.push(new ReturnStatement(loc, new IdentifierExp(loc, idh)));
+    return new CompoundStatement(loc, stmts.move());
 }
 
 /*****************************************

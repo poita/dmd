@@ -2,7 +2,7 @@
 /*
 TEST_OUTPUT:
 ---
-fail_compilation/fail308.d(18): Error: template instance `object.RTInfo!(TestType)` recursive expansion
+fail_compilation/fail308.d(19): Error: template instance `fail308.MinHeap!(TestType)` recursive expansion
 ---
 */
 

@@ -293,9 +293,21 @@ nothrow:
 
             targ_size_t Boffset;        // code offset of start of this block
             targ_size_t Bsize;          // code size of this block
-            con_t       Bregcon;        // register state at block exit
+            con_t*      BregconP;       // register state at block exit, see Bregcon()
             targ_size_t Btryoff;        // BC.cpptry: offset of try block data
         }
+    }
+
+    /* The register state at the exit of the block, which the code generator makes on
+     * first use: it is large, and most blocks never get one
+     */
+    @trusted
+    ref con_t Bregcon() return
+    {
+        import dmd.backend.blockopt : blockRegconAlloc;
+        if (!BregconP)
+            BregconP = blockRegconAlloc();
+        return *BregconP;
     }
 }
 
@@ -400,6 +412,7 @@ enum
 struct func_t
 {
     block* Fstartblock;         // list of blocks comprising function
+    void* Fkernbody;            // backend kernel: its optimized SSA form, kept for inlining
     symtab_t Flocsym;           // local Symbol table
     Srcpos Fstartline;          // starting line # of function
     Srcpos Fendline;            // line # of closing brace of function
@@ -509,6 +522,7 @@ enum
     SFLhidden       = 0x2000000,   // SC.static_/SC.global: not visible outside of DSOs (-fvisibility=hidden)
                                    // SC.parameter: hidden return value parameter
     SFLartifical    = 0x4000000,   // compiler generated symbol
+    SFLreached      = 0x4000_0000, // tyfunc: referenced before it was defined (see reachHook in cgen.d)
     SFLreadonly     = 0x1000_0000, // data never written once initialized, as an aggregate's .init
     SFLnounderscore = 0x8000_0000, // don't prepend an _ to identifiers in object file
 

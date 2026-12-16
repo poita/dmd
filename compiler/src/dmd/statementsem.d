@@ -195,6 +195,24 @@ Statement statementSemantic(Statement s, Scope* sc)
     version (CallbackAPI)
         Compiler.onStatementSemanticStart(s, sc);
 
+    version (LDC)
+    {
+        import dmd.expressionsem : semProfOn, semProfStmtCycles, semProfStmtCount, semProfChildAcc;
+        if (semProfOn)
+        {
+            import ldc.intrinsics : llvm_readcyclecounter;
+            const st = cast(ubyte) s.stmt;
+            const savedChild = semProfChildAcc;
+            semProfChildAcc = 0;
+            const t0 = llvm_readcyclecounter();
+            Statement r = statementSemanticVisit(s, sc);
+            const dt = llvm_readcyclecounter() - t0;
+            semProfStmtCycles[st] += dt - semProfChildAcc;
+            semProfStmtCount[st]++;
+            semProfChildAcc = savedChild + dt;
+            return r;
+        }
+    }
     Statement result = statementSemanticVisit(s, sc);
 
     version (CallbackAPI)
@@ -248,6 +266,15 @@ Statement statementSemanticVisit(Statement s, Scope* sc)
         CommaExp.allow(s.exp);
 
         s.exp = s.exp.expressionSemantic(sc);
+        if (s.exp.fastSimple)
+        {
+            // typed by dmd.fsem: a scalar expression with nothing to fold
+            // or check for the GC
+            if (!sc.inCfile && discardValue(s.exp))
+                return setError();
+            result = s;
+            return;
+        }
         s.exp = resolveProperties(sc, s.exp);
         s.exp = s.exp.addDtorHook(sc);
         if (checkNonAssignmentArrayOp(s.exp))
@@ -2628,7 +2655,7 @@ Statement statementSemanticVisit(Statement s, Scope* sc)
 
         void addToFunctionReturns()
         {
-            sc.setNoFree();
+            sc.setNoFreeForReturn(fd);
             rs.scope_ = sc;
             if (!fd.returns)
                 fd.returns = new ReturnStatements();

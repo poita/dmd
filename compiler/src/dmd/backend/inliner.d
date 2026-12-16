@@ -61,6 +61,29 @@ private enum log2 = false;
  *      true if sfunc can be inline'd.
  */
 
+/***************************
+ * Which functions this inliner takes.
+ * Returns: 0: all candidates; 1: only nested functions, as the kernel's SSA inliner takes the
+ * rest (it cannot take functions that reach the frame of an outer function); 2: none.
+ * DMD_KERN_OLDINLINE=1 gives 0 with the kernel too, DMD_KERN_NOTREEINLINE=1 gives 2.
+ */
+@trusted
+int treeInlineMode()
+{
+    __gshared int mode = -1;
+    if (mode < 0)
+    {
+        import dmd.backend.kern.lower : kernEnabled;
+        if (!kernEnabled(true) || getenv("DMD_KERN_OLDINLINE") || config.flags & CFGtrace)
+            mode = 0;
+        else if (getenv("DMD_KERN_NOTREEINLINE"))
+            mode = 2;
+        else
+            mode = 1;
+    }
+    return mode;
+}
+
 @trusted
 bool canInlineFunction(Symbol* sfunc)
 {
@@ -81,6 +104,9 @@ bool canInlineFunction(Symbol* sfunc)
         if (log) debug printf("returns: no %d\n", __LINE__);
         return false;
     }
+
+    if (treeInlineMode() == 2 || treeInlineMode() == 1 && !(f.Fflags & Fnested))
+        return no(__LINE__);
 
     auto t = sfunc.Stype;
     assert(f && tyfunc(t.Tty));
@@ -153,6 +179,9 @@ bool canInlineFunction(Symbol* sfunc)
  * Params:
  *      sfunc = function to scan
  */
+
+/// Number of calls expanded inline so far
+__gshared uint inlineCount;
 
 @trusted
 void scanForInlines(Symbol* sfunc)
@@ -338,6 +367,7 @@ private elem* tryInliningCall(elem* e)
 @trusted
 private elem* inlineCall(elem* e,Symbol* sfunc)
 {
+    ++inlineCount;
     if (debugc)
         printf("inline %s\n", prettyident(sfunc));
     if (log) printf("inlineCall(e = %p, func %p = '%s')\n", e, sfunc, prettyident(sfunc));

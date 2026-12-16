@@ -868,6 +868,8 @@ void templateDeclarationSemantic(Scope* sc, TemplateDeclaration tempdecl)
 
 void templateInstanceSemantic(TemplateInstance tempinst, Scope* sc, ArgumentList argumentList)
 {
+    if (feStatOn) feEnter(tempinst, 0);
+    scope (exit) if (feStatOn) feLeave();
     auto eSink = global.errorSink;
 
     void Lerror()
@@ -1473,6 +1475,8 @@ Laftersemantic:
 
 void templateInstanceSemantic3(TemplateInstance tempinst, Scope* sc, Scope* sc2)
 {
+    if (feStatOn) feEnter(tempinst, 1);
+    scope (exit) if (feStatOn) feLeave();
     if ((sc.func || sc.fullinst) && !tempinst.tinst)
     {
         /* If a template is instantiated inside function, the whole instantiation
@@ -6109,7 +6113,9 @@ void functionResolve(ref MatchAccumulator m, Dsymbol dstart, Loc loc, Scope* sc,
             ti.parent = td.parent;  // Maybe calculating valid 'enclosing' is unnecessary.
 
             auto fd = f;
-            MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
+            const feT0 = feStatOn ? feStatBegin() : 0;
+            MATCHpair x = deduceCached(td, ti, sc, fd, tthis, argumentList, errorHelper);
+            if (feStatOn) feStatEnd(feT0, td, f, tiargs, tthis, argumentList, x);
             MATCH mta = x.mta;
             MATCH mfa = x.mfa;
             //printf("match:t/f = %d/%d\n", mta, mfa);
@@ -8301,4 +8307,418 @@ private Expression getExpression(RootObject o)
 {
     auto s = isDsymbol(o);
     return s ? .getValue(s) : .getValue(isExpression(o));
+}
+
+
+/* ---- DMD_FESTAT=1: how often function template matching repeats the same question (measurement only) */
+__gshared bool feStatOn;
+private __gshared bool feStatInit;
+private __gshared int[string] feSeen;
+private __gshared ulong feCalls, feRepeats, feTime, feRepTime;
+private __gshared int feDepth;
+
+private ulong feNow() nothrow @nogc @trusted
+{
+    import core.time : MonoTime;
+    return cast(ulong)(MonoTime.currTime.ticks * (1e9 / MonoTime.ticksPerSecond));
+}
+
+ulong feStatBegin()
+{
+    feDepth++;
+    return feNow();
+}
+
+extern (C) private void feStatPrint()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    fprintf(stderr, "FESTAT deduce calls %llu, repeats %llu (%.1f%%), time %.3f s (exclusive of nesting: no), repeat time %.3f s, distinct %llu\n",
+        feCalls, feRepeats, feCalls ? 100.0 * feRepeats / feCalls : 0.0, feTime / 1e9, feRepTime / 1e9, cast(ulong)feSeen.length);
+    fprintf(stderr, "FESTAT deduce cache hits %llu, misses %llu, uncacheable %llu\n", deduceHits, deduceMisses, deduceUncacheable);
+    foreach (w, c; deduceWhyCount)
+        fprintf(stderr, "FESTAT uncacheable %-28s %8u\n", w, c);
+}
+
+void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, ArgumentList argumentList, MATCHpair x)
+{
+    import dmd.common.outbuffer : OutBuffer;
+    const dt = feNow() - t0;
+    feDepth--;
+    
+    OutBuffer b;
+    b.printf("%p %p|", cast(void*)td, cast(void*)f);
+    if (tiargs) foreach (o; *tiargs)
+    {
+        if (auto t = isType(o)) { b.writestring(t.deco ? t.deco : "?"); }
+        else if (auto e = isExpression(o)) { b.writestring(e.toChars()); if (e.type && e.type.deco) b.writestring(e.type.deco); }
+        else if (auto sym = isDsymbol(o)) b.printf("%p", cast(void*)sym);
+        else b.writestring("?");
+        b.writeByte(',');
+    }
+    b.writeByte('|');
+    if (tthis && tthis.deco) b.writestring(tthis.deco);
+    b.writeByte('|');
+    foreach (i, e; argumentList.arguments ? (*argumentList.arguments)[] : null)
+    {
+        if (!e) { b.writestring("null,"); continue; }
+        if (e.type && e.type.deco) b.writestring(e.type.deco);
+        b.printf(":%d", e.isLvalue());
+        if (e.isConst()) b.writestring(e.toChars());   // (literals convert implicitly by value)
+        b.writeByte(',');
+    }
+    if (argumentList.names) foreach (n; *argumentList.names) b.writestring(n.name ? n.name.toChars() : "-");
+    b.printf("|%d %d", x.mta, x.mfa);
+    const k = b.extractSlice().idup;
+    feCalls++;
+    if (feDepth == 0) feTime += dt;
+    if (auto p = k in feSeen) { feRepeats++; if (feDepth == 0) feRepTime += dt; (*p)++; }
+    else feSeen[k] = 1;
+}
+
+/* exclusive time per template: semantic of its instances (0) and semantic3 of their members (1) */
+private struct FeProf { ulong n0, n1, t0, t1; }
+private __gshared FeProf[void*] feProf;
+private __gshared void*[256] feStack;
+private __gshared ubyte[256] feKind;
+private __gshared uint feSp;
+private __gshared ulong feLast;
+
+private void feCharge(ulong now)
+{
+    if (feSp && feSp <= feStack.length)
+    {
+        auto p = feStack[feSp - 1] in feProf;
+        if (feKind[feSp - 1]) p.t1 += now - feLast; else p.t0 += now - feLast;
+    }
+    feLast = now;
+}
+
+void feEnter(TemplateInstance ti, ubyte kind)
+{
+    
+    const now = feNow();
+    feCharge(now);
+    void* key = ti.tempdecl ? cast(void*)ti.tempdecl : cast(void*)ti;
+    auto p = key in feProf;
+    if (!p) { feProf[key] = FeProf.init; p = key in feProf; }
+    if (kind) p.n1++; else p.n0++;
+    if (feSp < feStack.length) { feStack[feSp] = key; feKind[feSp] = kind; }
+    feSp++;
+}
+
+void feLeave()
+{
+    feCharge(feNow());
+    feSp--;
+}
+
+void feStatReport() { feStatPrint(); feProfPrint(); }
+
+extern (C) private void feProfPrint()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import core.stdc.stdlib : qsort;
+    static struct E { void* k; ulong t; }
+    E[] es;
+    ulong total = 0;
+    foreach (k, v; feProf) { es ~= E(cast(void*)k, v.t0 + v.t1); total += v.t0 + v.t1; }
+    static extern (C) int cmp(const void* a, const void* b) { const x = (cast(const(E)*)a).t, y = (cast(const(E)*)b).t; return x < y ? 1 : x > y ? -1 : 0; }
+    qsort(es.ptr, es.length, E.sizeof, &cmp);
+    fprintf(stderr, "FEPROF total in instances %.3f s, %d templates\n", total / 1e9, cast(int)es.length);
+    foreach (e; es[0 .. es.length < 60 ? es.length : 60])
+    {
+        auto v = feProf[e.k];
+        auto td = (cast(Dsymbol)e.k);
+        fprintf(stderr, "FEPROF %8.1f ms  sem %7.1f ms n=%6llu  sem3 %7.1f ms n=%6llu  %s  %s\n", e.t / 1e6, v.t0 / 1e6, v.n0, v.t1 / 1e6, v.n1,
+            td.toPrettyChars(), td.loc.toChars());
+    }
+}
+
+
+/* ---- Cache of function template deduction within one compile.
+ * The same template is often matched against the same argument types many times (std.format, std.conv,
+ * druntime hooks). Deduction depends on the template, the explicit template arguments, the types of the
+ * arguments and `this`, whether arguments are lvalues, the values of literals (implicit conversion) and
+ * the value range of integral arguments, and some scope flags. A question is only cached when all of
+ * these are known from the key, and the first answer reported no error, warning or deprecation (gagged
+ * or not); messages sent to errorHelper are recorded and replayed. DMD_NODEDUCECACHE=1 disables it.
+ */
+__gshared bool deduceCacheOff;
+private struct DeduceEntry
+{
+    MATCHpair x;
+    FuncDeclaration fd;
+    Objects* tiargs;
+    const(char)*[] msgs;
+    Loc[] locs;
+}
+private __gshared DeduceEntry*[const(char)[]] deduceCache;
+private __gshared ubyte[void*] deduceTdOk;      // 1: cacheable template, 2: not
+__gshared ulong deduceHits, deduceMisses, deduceUncacheable;
+
+private bool deduceTdCacheable(TemplateDeclaration td)
+{
+    if (auto p = cast(void*)td in deduceTdOk)
+        return *p == 1;
+    bool ok = true;
+    foreach (tp; *td.parameters)
+    {
+        if (auto tvp = tp.isTemplateValueParameter())
+        {
+            if (tvp.defaultValue && tvp.defaultValue.isDefaultInitExp())
+                ok = false;
+        }
+    }
+    deduceTdOk[cast(void*)td] = ok ? 1 : 2;
+    return ok;
+}
+
+/* Append a key for argument `e`; false if its matching may depend on more than the key holds. */
+__gshared const(char)* deduceWhy;
+__gshared uint[const(char)*] deduceWhyCount;
+
+private bool deduceArgKey(ref OutBuffer b, Expression e)
+{
+    bool no(const(char)* w) { deduceWhy = w; return false; }
+    if (!e)
+    {
+        b.writestring("~,");
+        return true;
+    }
+    if (!e.type || !e.type.deco || e.type.ty == Terror)
+        return no("arg type");
+    Type tb = e.type.toBasetype();
+    const integral = tb.isIntegral();
+    switch (e.op)
+    {
+        case EXP.int64:
+        case EXP.float64:
+        case EXP.complex80:
+            b.writestring(e.type.deco);
+            b.writeByte('=');
+            b.writestring(e.toChars());
+            b.writeByte(',');
+            return true;
+        case EXP.null_:
+            break;
+        case EXP.string_:
+        {
+            auto se = e.isStringExp();
+            b.writestring(e.type.deco);
+            b.writeByte('"');
+            b.writeByte(se.committed ? '1' : '0');
+            b.writeByte(se.postfix ? se.postfix : '_');
+            b.writeByte(cast(ubyte)('0' + se.sz));
+            b.writeByte(':');
+            b.writestring(e.toChars());
+            b.writeByte(',');
+            return true;
+        }
+        case EXP.variable:
+        {
+            auto v = e.isVarExp().var.isVarDeclaration();
+            if (!v)
+                return no("arg function var");   // functions: `&f` and overloads resolve by target type
+            if (integral && (v.isConst() || v.isImmutable() || (v.storage_class & STC.manifest) || v.type.isConst() || v.type.isImmutable()))
+            {
+                // value range of an initialised constant: a parameter or a variable without
+                // an initializer has none; a literal initializer goes into the key
+                if (v.isParameter() && !(v.storage_class & STC.manifest) || !v._init)
+                    break;
+                auto ei = v._init.isExpInitializer();
+                auto ie = ei && v.semanticRun >= PASS.semanticdone ? ei.exp.isIntegerExp() : null;
+                if (!ie)
+                    return no("arg const integral var");
+                b.writestring(e.type.deco);
+                b.writeByte('#');
+                b.print(ie.getInteger());
+                b.writeByte(e.isLvalue() ? 'L' : 'R');
+                b.writeByte(',');
+                return true;
+            }
+            break;
+        }
+        case EXP.dotVariable:
+        {
+            auto dve = e.isDotVarExp();
+            auto v = dve.var.isVarDeclaration();
+            if (!v)
+                return no("arg dotvar function");
+            if (integral && (v.storage_class & STC.manifest))
+                return no("arg dotvar manifest");
+            break;
+        }
+        case EXP.this_:
+        case EXP.super_:
+        case EXP.index:
+        case EXP.star:
+            break;
+        case EXP.call:
+            // a pure call may be unique and convert to immutable
+            if (!tb.isTypeBasic())
+                return no("arg call non-basic");
+            break;
+        case EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod, EXP.and, EXP.or, EXP.xor,
+             EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
+             EXP.equal, EXP.notEqual, EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual,
+             EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde, EXP.arrayLength, EXP.cast_:
+        {
+            /* an integral rvalue converts by its type and value range (ImplicitConvTo of
+             * these is the type's, then getIntRange()); others are not keyed
+             */
+            if (!integral || !tb.isTypeBasic())
+            {
+                deduceWhy = EXPtoString(e.op).ptr;
+                return false;
+            }
+            import dmd.dcast : getIntRange;
+            const r = getIntRange(e);
+            b.writestring(e.type.deco);
+            b.writeByte('<');
+            b.write(&r.imin, r.imin.sizeof);
+            b.write(&r.imax, r.imax.sizeof);
+            b.writeByte(e.isLvalue() ? 'L' : 'R');
+            b.writeByte(',');
+            return true;
+        }
+        default:
+            deduceWhy = EXPtoString(e.op).ptr;
+            return false;
+    }
+    if (tb.ty == Tfunction || tb.ty == Tdelegate && e.op != EXP.variable && e.op != EXP.dotVariable)
+        return no("arg function/delegate");
+    b.writestring(e.type.deco);
+    b.writeByte(e.isLvalue() ? 'L' : 'R');
+    b.writeByte(',');
+    return true;
+}
+
+private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, Scope* sc, ArgumentList argumentList)
+{
+    bool no(const(char)* w) { deduceWhy = w; return false; }
+    if (!sc || !deduceTdCacheable(td))
+        return no("template");
+    /* pointers and numbers are written as raw bytes (fixed width, so the key stays unambiguous) */
+    void wp(const void* p) { b.write(&p, p.sizeof); }
+    wp(cast(void*)td);
+    wp(cast(void*)f);
+    b.writeByte('|');
+    if (tiargs) foreach (o; *tiargs)
+    {
+        if (auto t = isType(o))
+        {
+            if (!t.deco)
+                return no("tiarg type no deco");
+            b.writestring(t.deco);
+        }
+        else if (auto e = isExpression(o))
+        {
+            if (!e.type || !e.type.deco)
+                return no("tiarg exp untyped");
+            switch (e.op)
+            {
+                case EXP.int64: case EXP.float64: case EXP.complex80: case EXP.null_: case EXP.string_:
+                    break;
+                default:
+                    return no("tiarg exp kind");
+            }
+            b.writestring(e.type.deco);
+            b.writeByte('=');
+            b.writestring(e.toChars());
+        }
+        else if (auto sym = isDsymbol(o))
+        {
+            b.writeByte('@');
+            wp(cast(void*)sym);
+        }
+        else
+            return no("tiarg other");
+        b.writeByte(',');
+    }
+    b.writeByte('|');
+    if (tthis)
+    {
+        if (!tthis.deco)
+            return no("tthis");
+        b.writestring(tthis.deco);
+    }
+    b.writeByte('|');
+    if (argumentList.arguments) foreach (e; *argumentList.arguments)
+    {
+        if (!deduceArgKey(b, e))
+            return false;
+    }
+    if (argumentList.names) foreach (n; *argumentList.names)
+    {
+        wp(n.name ? cast(void*)n.name : null);
+    }
+    /* scope state that matching can see */
+    uint fl = sc.ctor | sc.noAccessCheck << 1 | sc.condition << 2 | sc.debug_ << 3 | sc.inTemplateConstraint << 4
+        | sc.ctfe << 5 | sc.traitsCompiles << 6 | sc.ignoresymbolvisibility << 7 | sc.inCfile << 8 | sc.fullinst << 9
+        | sc.ctfeBlock << 10 | sc.knownACompileTimeOnlyContext << 11 | sc.inIsDisabledTrait << 12
+        | sc.deferSemantic3InCompilerHook << 13 | sc.inDefaultArg << 14 | (sc.intypeof != 0) << 15
+        | (sc.minst && sc.minst.isRoot()) << 16 | (cast(uint)sc.contract) << 17;
+    uint pv = sc.previews.dip1000 | sc.previews.in_ << 1 | sc.previews.rvalueRefParam << 2 | sc.previews.fixImmutableConv << 3
+        | sc.previews.safer << 4 | sc.previews.fixAliasThis << 5 | sc.previews.noSharedAccess << 6 | sc.previews.dip25 << 7
+        | sc.previews.dip1021 << 8 | sc.previews.dip1008 << 9 | sc.previews.bitfields << 10 | (cast(uint)sc.previews.systemVariables) << 11;
+    b.writeByte('|');
+    b.write4(fl);
+    b.write4(pv);
+    b.write4(sc._module ? cast(uint)sc._module.edition : uint.max);
+    return true;
+}
+
+private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scope* sc, ref FuncDeclaration fd, Type tthis,
+    ArgumentList argumentList, scope void delegate(const(char)*, Loc argloc = Loc.initial) scope errorHelper)
+{
+    // the key is built in one buffer reused by all calls: deduceKey does no semantic, so
+    // it is not reentered before the key is copied
+    __gshared OutBuffer keyBuf;
+    keyBuf.setsize(0);
+    alias b = keyBuf;
+    if (deduceCacheOff || !deduceKey(b, td, fd, ti.tiargs, tthis, sc, argumentList))
+    {
+        deduceUncacheable++;
+        if (feStatOn)
+        {
+            const w = deduceCacheOff ? "off" : deduceWhy ? deduceWhy : "?";
+            if (auto pc = w in deduceWhyCount) (*pc)++; else deduceWhyCount[w] = 1;
+            deduceWhy = null;
+        }
+        return td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
+    }
+    if (auto pe = b[] in deduceCache)
+    {
+        auto de = *pe;
+        deduceHits++;
+        if (errorHelper)
+            foreach (i, m; de.msgs)
+                errorHelper(m, de.locs[i]);
+        fd = de.fd;
+        if (de.tiargs)
+            ti.tiargs = de.tiargs.copy();
+        return de.x;
+    }
+    deduceMisses++;
+    const key = b[].idup;
+    auto de = new DeduceEntry;
+    void record(const(char)* m, Loc l)
+    {
+        de.msgs ~= m;
+        de.locs ~= l;
+        if (errorHelper)
+            errorHelper(m, l);
+    }
+    const e0 = global.errors, g0 = global.gaggedErrors, d0 = global.deprecations, w0 = global.warnings,
+        gd0 = global.gaggedDeprecations;
+    const f0 = fd;
+    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper ? &record : null);
+    if (global.errors != e0 || global.gaggedErrors != g0 || global.deprecations != d0 || global.warnings != w0 ||
+        global.gaggedDeprecations != gd0 || (fd && fd.errors) || f0.errors)
+        return x;
+    de.x = x;
+    de.fd = fd;
+    de.tiargs = ti.tiargs ? ti.tiargs.copy() : null;
+    deduceCache[key] = de;
+    return x;
 }

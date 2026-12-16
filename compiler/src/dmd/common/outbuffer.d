@@ -188,7 +188,7 @@ struct OutBuffer
             {
                 auto p = cast(ubyte*) pureRealloc(data.ptr, size);
                 p || assert(0, "OutBuffer: out of memory.");
-                memset(p + offset + nbytes, 0xff, size - offset - nbytes);
+                // no fill of the unused tail: it would touch (and fault in) every page of it
             }
             data = p[0 .. size];
         }
