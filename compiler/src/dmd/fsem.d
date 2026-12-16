@@ -49,6 +49,7 @@ bool fsemOn()
         if (auto st = getenv("DMD_FSEMSTATS"))
             stats = st[0] == '2' ? 2 : 1;
         check = getenv("DMD_FSEMCHECK") !is null;
+        skipInstances = getenv("DMD_FSEMINST") is null;
         if (stats)
         {
             import core.stdc.stdlib : atexit;
@@ -73,7 +74,7 @@ private __gshared bool nestedSeen;     // the generic path came back to the fast
 Expression fastSemantic(Expression e, Scope* sc)
 {
     if (!sc || !sc.func || sc.intypeof || sc.condition || sc.inCfile || sc.parent !is sc.func ||
-        sc.contract != Contract.none)
+        sc.contract != Contract.none || skipInstances && sc.func.isInstantiated())
     {
         if (stats)
             note(e.op, 1);
@@ -130,6 +131,7 @@ Expression fastSemantic(Expression e, Scope* sc)
  * generic path too and report any difference (the generic result is used then)
  */
 private __gshared bool check, quiet;
+private __gshared bool skipInstances;
 
 private Expression checkResult(Expression r, Expression copy, Scope* sc)
 {
