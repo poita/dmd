@@ -147,7 +147,10 @@ bool fsemWorth(Expression e)
         return !ce.f && (ce.e1.op == EXP.identifier || ce.e1.op == EXP.dotIdentifier);
     }
     case EXP.dotVariable:
-        return e.isDotVarExp().var.isVarDeclaration() !is null;
+    {
+        auto v = e.isDotVarExp().var.isVarDeclaration();
+        return v && v.type && valueType(v.type);
+    }
     default:
         return true;
     }
@@ -392,7 +395,13 @@ const(char)* typeKind(Type t)
     case Tclass: return "class";
     case Tpointer: return "pointer";
     case Tstruct:
-        return t.ty == Tenum ? "enum struct" : plainStruct(t) ? (t.mod ? "struct (qualified)" : "struct") : "struct (not plain)";
+        if (t.ty == Tenum) return "enum struct";
+        if (plainStruct(t)) return t.mod ? "struct (qualified)" : "struct";
+        {
+            auto sd = t.toBasetype().isTypeStruct().sym;
+            return sd.aliasthis ? "struct (alias this)" : sd.errors ? "struct (errors)" :
+                sd.semanticRun < PASS.semanticdone ? "struct (semantic not done)" : "struct (size not done)";
+        }
     case Tarray: return scalarSlice(t) ? "slice of scalars" : "slice";
     case Tsarray: return "static array";
     case Taarray: return "assoc array";
@@ -445,30 +454,38 @@ extern (C) private void dumpStats()
 
 private:
 
+/* Kinds of the basic types, by `ty`: a type has the kind only if it is the
+ * one mutable basic type object of its `ty` (`Type.basic[ty]`)
+ */
+enum : ubyte { kArith = 1, kIntegral = 2, kSmall = 4, kBool = 8 }
+immutable ubyte[TMAX] kindTab = () {
+    ubyte[TMAX] a;
+    foreach (ty; [Tint32, Tuns32, Tint64, Tuns64])
+        a[ty] = kArith | kIntegral;
+    a[Tfloat32] = a[Tfloat64] = kArith;
+    foreach (ty; [Tint8, Tuns8, Tint16, Tuns16, Tchar, Twchar, Tdchar])
+        a[ty] = kSmall;
+    a[Tbool] = kBool;
+    return a;
+}();
+
+pragma(inline, true) bool isKind(Type t, ubyte k)
+{
+    const ty = t.ty;
+    return (kindTab[ty] & k) && t is Type.basic[ty];
+}
+
 /// Whether `t` is a scalar type the fast path does arithmetic on: no
 /// integral promotion is needed.
-bool arithType(Type t)
-{
-    return t is Type.tint32 || t is Type.tuns32 || t is Type.tint64 || t is Type.tuns64 ||
-           t is Type.tfloat32 || t is Type.tfloat64;
-}
+bool arithType(Type t) { return isKind(t, kArith); }
 
-bool integralType(Type t)
-{
-    return t is Type.tint32 || t is Type.tuns32 || t is Type.tint64 || t is Type.tuns64;
-}
+bool integralType(Type t) { return isKind(t, kIntegral); }
 
 /// Mutable scalar types a local may have for the fast path.
-bool localType(Type t)
-{
-    return arithType(t) || t is Type.tbool;
-}
+bool localType(Type t) { return isKind(t, kArith | kBool); }
 
 /// A scalar type: `localType` or a small integral (which arithmetic promotes)
-bool scalarType2(Type t)
-{
-    return localType(t) || smallIntegral(t);
-}
+bool scalarType2(Type t) { return isKind(t, kArith | kBool | kSmall); }
 
 /// `t` without const/immutable, for the scalar types of `localType`.
 Type unqual(Type t)
@@ -477,6 +494,8 @@ Type unqual(Type t)
         return t;
     if (t.mod != MODFlags.const_ && t.mod != MODFlags.immutable_)
         return null;
+    if (kindTab[t.ty] && t.deco)
+        return Type.basic[t.ty];    // (what mutableOf() returns for a merged basic type)
     return t.mutableOf();
 }
 
@@ -498,17 +517,22 @@ bool scalarSlice(Type t)
     auto ta = t.isTypeDArray();
     if (!ta)
         return false;
-    auto n = unqual(ta.next);
-    return n && scalarType2(n);
+    auto n = ta.next;
+    if (!kindTab[n.ty])
+        return false;
+    auto u = unqual(n);
+    return u && scalarType2(u);
 }
 
 /// Types of variables the fast path reads: scalars (possibly const),
 /// plain structs and slices of scalars.
 bool valueType(Type t)
 {
-    if (auto u = unqual(t))
-        if (scalarType2(u))
-            return true;
+    if (kindTab[t.ty])
+    {
+        auto u = unqual(t);
+        return u && scalarType2(u);
+    }
     return plainStruct(t) || scalarSlice(t);
 }
 
@@ -524,7 +548,8 @@ bool okVar(VarDeclaration v, Scope* sc)
                            STC.deprecated_ | STC.disable | STC.system | STC.field | STC.shared_ | STC.gshared |
                            STC.static_ | STC.tls | STC.extern_))
         return false;
-    if (v.isDataseg() || v.isThis() || v.inuse || v.aliasTuple)
+    // (v.parent is a function, so v is no field: isThis() is null)
+    if (v.inuse || v.aliasTuple || v.isDataseg())
         return false;
     if (v.userAttribDecl)   // could hold `deprecated`
         return false;
@@ -624,7 +649,7 @@ bool okField(VarDeclaration v, StructDeclaration sd, Scope* sc)
         return false;
     if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
         return false;
-    if (v.userAttribDecl || v.aliasTuple || !fieldVisible(v, sc))
+    if (v.userAttribDecl || v.aliasTuple || sc && !fieldVisible(v, sc))
         return false;
     return valueType(v.type);
 }
@@ -633,10 +658,23 @@ bool okField(VarDeclaration v, StructDeclaration sd, Scope* sc)
 /// are per module; protected does not apply to struct fields)
 bool fieldVisible(VarDeclaration v, Scope* sc)
 {
+    return symVisible(v, sc);
+}
+
+/// Whether `d` is public, or private or package in the module of `sc`
+bool symVisible(Declaration v, Scope* sc)
+{
     const k = v.visibility.kind;
     if (k == Visibility.Kind.public_)
         return true;
-    return (k == Visibility.Kind.private_ || k == Visibility.Kind.package_) && v.getAccessModule() is sc._module;
+    if (k == Visibility.Kind.private_)
+        return v.getAccessModule() is sc._module;
+    if (k == Visibility.Kind.package_)
+    {
+        import dmd.access : checkSymbolAccess;
+        return checkSymbolAccess(sc, v);
+    }
+    return false;
 }
 
 /// Why okField turns `v` down (stats only)
@@ -648,7 +686,7 @@ const(char)* fieldWhy(VarDeclaration v, StructDeclaration sd, Scope* sc)
     if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
         return "field storage class";
     if (v.userAttribDecl) return "field attributes";
-    if (!fieldVisible(v, sc)) return "private field, other module";
+    if (sc && !fieldVisible(v, sc)) return v.visibility.kind == Visibility.Kind.private_ ? (sc._module ? "private field, other module" : "private field, no module") : v.visibility.kind == Visibility.Kind.package_ ? "package field" : "protected/export field";
     return "field type";
 }
 
@@ -885,11 +923,7 @@ Expression index(Loc loc, Expression e1, Expression e2, bool modifiable, IndexEx
     return ie;
 }
 
-bool smallIntegral(Type t)
-{
-    return t is Type.tint8 || t is Type.tuns8 || t is Type.tint16 || t is Type.tuns16 ||
-           t is Type.tchar || t is Type.twchar || t is Type.tdchar;
-}
+bool smallIntegral(Type t) { return isKind(t, kSmall); }
 
 /// `f(args)` of a free function, or `e.f(args)` of a member function of a
 /// plain struct, with scalar (or `ref` struct) parameters and a scalar result.
@@ -916,6 +950,16 @@ Expression call(CallExp ce, Scope* sc)
         cache = SearchCache(ie, sc, s, scopesym, symtabEpoch);
         if (!s || s.errors || scopesym.isWithScopeSymbol())
             return fail(ce, "callee not found/with");
+        if (auto ad = s.isAliasDeclaration())
+        {
+            // `alias g = f;` or a selective import of f: symbolToExp checks the alias then
+            // takes f
+            if (!ad.aliassym || ad.semanticRun < PASS.semanticdone || ad.errors || ad.isDeprecated() ||
+                (ad.storage_class & (STC.disable | STC.templateparameter)) || ad.userAttribDecl ||
+                !ad.aliassym.isFuncDeclaration() || ad.aliassym.isFuncAliasDeclaration())
+                return fail(ce, "alias");
+            s = ad.aliassym;
+        }
         f = s.isFuncDeclaration();
         if (!f || f.needThis() || f.isNested())
             return fail(ce, stats ? calleeWhy(s) : null);
@@ -957,8 +1001,8 @@ Expression call(CallExp ce, Scope* sc)
         f._scope && f._scope.deferSemantic3InCompilerHook)
         return fail(ce, "callee not analysed/inferred");
     if (f.isInstantiated() || f.hasDualContext || f.userAttribDecl ||
-        f.visibility.kind != Visibility.Kind.public_ || f.isCtorDeclaration() || f.tintro || f.isVirtual())
-        return fail(ce, f.isInstantiated() ? "template function" : f.isVirtual() ? "virtual" : f.visibility.kind != Visibility.Kind.public_ ? "non-public callee" : f.userAttribDecl ? "callee UDA" : "callee other");
+        !symVisible(f, sc) || f.isCtorDeclaration() || f.tintro || f.isVirtual())
+        return fail(ce, f.isInstantiated() ? "template function" : f.isVirtual() ? "virtual" : !symVisible(f, sc) ? "non-public callee" : f.userAttribDecl ? "callee UDA" : "callee other");
     auto tf = f.type.isTypeFunction();
     if (!tf || !tf.deco || !tf.next || tf.isRef || tf.isRvalue || tf.parameterList.varargs != VarArg.none ||
         tf.isWild() || tf.isScopeQual || tf.isReturn || tf.isReturnScope)
@@ -1423,8 +1467,10 @@ private Expression fexpImpl(Expression e, Scope* sc)
         auto sd = plainStruct(e1.type);
         if (!sd)
             return fail(e, "receiver", stats ? typeKind(e1.type) : null);
-        if (!okField(v, sd, sc))
-            return fail(e, stats ? fieldWhy(v, sd, sc) : null, stats ? typeKind(v.type) : null);
+        // (a resolved DotVarExp gets no access check: the generic path or the
+        // compiler built it)
+        if (!okField(v, sd, null))
+            return fail(e, stats ? fieldWhy(v, sd, null) : null, stats ? typeKind(v.type) : null);
         dve.e1 = e1;
         dve.type = v.type.addMod(e1.type.mod);
         return dve;
