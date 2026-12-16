@@ -411,6 +411,10 @@ private void noteCopy(elem* e)
     if (ca != cb) copyClass[ca] = cb;
 }
 
+// qsort is only nothrow in newer versions of druntime (since 2.081.0; the bootstrap compiler is older)
+private alias QsortCmp = extern(C) int function(scope const void*, scope const void*) nothrow;
+private extern(C) void qsort(scope void* base, size_t nmemb, size_t size, QsortCmp compar) nothrow @nogc;
+
 private extern (C) int accCmp(scope const void* pa, scope const void* pb)
 {
     auto a = cast(const(Acc)*)pa, b = cast(const(Acc)*)pb;
@@ -480,7 +484,6 @@ private void buildFields()
         if (frameObjs[i].state == 3) { clsWant[classOf(i)] = 1; any = true; }
     if (!any) return;
     foreach (k; 0 .. accs.n) accs[k].si = classOf(accs[k].si);
-    import core.stdc.stdlib : qsort;
     qsort(accs.p, accs.n, Acc.sizeof, &accCmp);
     for (uint i = 0; i < accs.n; )
     {
@@ -3229,7 +3232,7 @@ private bool kernFinish(Symbol* sfunc)
             if (vectorizeLoops())
             {
                 analyzeCfg();
-                foreach (v; 0 .. ins.n) ins[v].fl &= ~Flive;
+                foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
                 dce();
                 if (kernDump) ssaDump("vectorised");
                 if (getenv("DMD_KERN_VECLOG")) fprintf(stderr, "KERN vectorised %s\n", sfunc.Sident.ptr);
@@ -3356,7 +3359,7 @@ private void forwardHfaReturns()
     }
     if (any)
     {   // count uses again: the new constants, the stores' address gone
-        foreach (v; 0 .. ins.n) ins[v].fl &= ~Flive;
+        foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
         dce();
     }
 }
