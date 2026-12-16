@@ -3773,7 +3773,7 @@ Type typeSemantic(Type type, Loc loc, Scope* sc)
             tf.parameterList.parameters = mtype.parameterList.parameters.copy();
             for (size_t i = 0; i < mtype.parameterList.parameters.length; i++)
             {
-                Parameter p = cast(Parameter)mem.xmalloc(__traits(classInstanceSize, Parameter));
+                Parameter p = cast(Parameter)allocmemoryNoFree(__traits(classInstanceSize, Parameter), (void*).alignof);
                 memcpy(cast(void*)p, cast(void*)(*mtype.parameterList.parameters)[i], __traits(classInstanceSize, Parameter));
                 (*tf.parameterList.parameters)[i] = p;
             }
@@ -4887,12 +4887,23 @@ Type merge(Type type)
     }
 
     //printf("merge(%s)\n", toChars());
-    OutBuffer buf;
-    buf.reserve(32);
+    // one buffer kept between calls (merge can nest: a nested call uses a buffer of its own)
+    __gshared OutBuffer keptBuf;
+    __gshared bool keptBusy;
+    OutBuffer localBuf;
+    const useKept = !keptBusy;
+    OutBuffer* pbuf = useKept ? &keptBuf : &localBuf;
+    if (useKept)
+    {
+        keptBusy = true;
+        keptBuf.setsize(0);
+    }
+    scope (exit) if (useKept) keptBusy = false;
+    pbuf.reserve(32);
 
-    mangleToBuffer(type, buf);
+    mangleToBuffer(type, *pbuf);
 
-    auto sv = type.stringtable.update(buf[]);
+    auto sv = type.stringtable.update((*pbuf)[]);
     if (sv.value)
     {
         Type t = sv.value;
