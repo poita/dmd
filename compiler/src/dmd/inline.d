@@ -3587,14 +3587,18 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
         parent.inlinedNestedCallees.push(fd);
     }
     /* What was inlined into `fd` comes along with its body, and with it the offsets
-     * into the frames of the functions enclosing those callees
+     * into the frames of the functions enclosing those callees. Not for the functions
+     * nested in `fd` itself: their code reaches fd's variables, which inlining fd
+     * makes variables of `parent`, not fd's frame.
      */
     if (fd.inlinedNestedCallees && fd !is parent)
     {
-        if (!parent.inlinedNestedCallees)
-            parent.inlinedNestedCallees = new FuncDeclarations();
         foreach (g; *fd.inlinedNestedCallees)
         {
+            if (g.toParent2() is fd)
+                continue;
+            if (!parent.inlinedNestedCallees)
+                parent.inlinedNestedCallees = new FuncDeclarations();
             bool have = false;
             foreach (h; *parent.inlinedNestedCallees)
                 if (h is g)
