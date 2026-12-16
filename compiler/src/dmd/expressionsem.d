@@ -92,7 +92,7 @@ import dmd.tokens;
 import dmd.traits;
 import dmd.typesem;
 import dmd.typinf;
-import dmd.fsem : fsemOn, fsemState;
+import dmd.fsem : fsemOn, fsemState, fsemWorth;
 import dmd.utils;
 import dmd.utils : arrayCastBigEndian;
 import dmd.visitor;
@@ -16124,7 +16124,7 @@ Expression expressionSemantic(Expression e, Scope* sc)
     if (e.expressionSemanticDone)
         return e;
 
-    if (fsemOps[e.op] && !e.fastFailed && (fsemState == 1 || fsemState == 0 && fsemOn()))
+    if (fsemOps[e.op] && !e.fastFailed && (fsemState == 1 || fsemState == 0 && fsemOn()) && fsemWorth(e))
     {
         import dmd.fsem : fastSemantic;
         if (auto r = fastSemantic(e, sc))

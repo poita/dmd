@@ -31,7 +31,7 @@ import dmd.func;
 import dmd.funcsem : isVirtual;
 import dmd.expression;
 import dmd.mtype;
-import dmd.typesem : mutableOf, constOf, addMod;
+import dmd.typesem : mutableOf, constOf, addMod, toBasetype;
 import dmd.tokens;
 import dmd.hdrgen : EXPtoString;
 import dmd.location;
@@ -84,11 +84,14 @@ Expression fastSemantic(Expression e, Scope* sc)
     // outer tree is not simple
     const nested = depth > 0;
     const savedFailOp = failOp;
+    const savedWhy = failWhy, savedKind = failKind;
     depth++;
     scope (exit)
     {
         depth--;
         failOp = savedFailOp;
+        failWhy = savedWhy;
+        failKind = savedKind;
         if (nested)
         {
             needOptimize = true;
@@ -99,6 +102,8 @@ Expression fastSemantic(Expression e, Scope* sc)
     if (!nested)
         nestedSeen = false;
     failOp = EXP.reserved;
+    failWhy = null;
+    failKind = null;
     Expression copy = check && e.op != EXP.declaration && copyable(e) ? e.syntaxCopy() : null;
     if (copy)
     {
@@ -122,9 +127,30 @@ Expression fastSemantic(Expression e, Scope* sc)
         if (r)
             note(e.op, 0);
         else
+        {
             note(failOp == EXP.reserved ? e.op : failOp, 2);
+            noteWhy(failOp == EXP.reserved ? e.op : failOp);
+        }
     }
     return r;
+}
+
+/// Whether the fast path could type `e` at all: calls and member
+/// accesses the generic path built already resolved are left to it
+bool fsemWorth(Expression e)
+{
+    switch (e.op)
+    {
+    case EXP.call:
+    {
+        auto ce = e.isCallExp();
+        return !ce.f && (ce.e1.op == EXP.identifier || ce.e1.op == EXP.dotIdentifier);
+    }
+    case EXP.dotVariable:
+        return e.isDotVarExp().var.isVarDeclaration() !is null;
+    default:
+        return true;
+    }
 }
 
 /// Whether fd is in a template instance (cached for the last function asked)
@@ -332,12 +358,67 @@ private Expression why(int n)
     return null;
 }
 
+/// Why the fast path gave up on the node `failOp` (stats only)
+private __gshared const(char)* failWhy, failKind;
+
+private struct WhyCount { EXP op; const(char)* why, kind; uint n; }
+private __gshared WhyCount[256] whyCount;
+private __gshared uint nWhy;
+
+private void noteWhy(EXP op)
+{
+    if (!failWhy)
+        return;
+    foreach (ref w; whyCount[0 .. nWhy])
+        if (w.op == op && w.why is failWhy && w.kind is failKind)
+        {
+            w.n++;
+            return;
+        }
+    if (nWhy < whyCount.length)
+        whyCount[nWhy++] = WhyCount(op, failWhy, failKind, 1);
+}
+
+/// A word for the kind of type `t` (stats only)
+const(char)* typeKind(Type t)
+{
+    if (!t)
+        return "no type";
+    auto u = unqual(t);
+    if (u && scalarType2(u))
+        return "scalar";
+    switch (t.toBasetype().ty)
+    {
+    case Tclass: return "class";
+    case Tpointer: return "pointer";
+    case Tstruct:
+        return t.ty == Tenum ? "enum struct" : plainStruct(t) ? (t.mod ? "struct (qualified)" : "struct") : "struct (not plain)";
+    case Tarray: return scalarSlice(t) ? "slice of scalars" : "slice";
+    case Tsarray: return "static array";
+    case Taarray: return "assoc array";
+    case Tdelegate: return "delegate";
+    case Tfunction: return "function";
+    case Tenum: return "enum";
+    case Tvoid: return "void";
+    case Tbool, Tint8, Tuns8, Tint16, Tuns16, Tint32, Tuns32, Tint64, Tuns64,
+         Tchar, Twchar, Tdchar, Tfloat32, Tfloat64, Tfloat80:
+        return t.ty == Tenum ? "enum" : t.mod & MODFlags.shared_ ? "shared scalar" :
+            t.mod & MODFlags.wild ? "inout scalar" : "other scalar";
+    default: return "other";
+    }
+}
+
 /// Records the first node kind the fast path does not handle.
-private Expression fail(Expression e)
+private Expression fail(Expression e, const(char)* why = null, const(char)* kind = null)
 {
     if (failOp == EXP.reserved)
     {
         failOp = e.op;
+        if (stats)
+        {
+            failWhy = why;
+            failKind = kind;
+        }
         if (stats > 1)
         {
             import core.stdc.stdio : printf;
@@ -354,6 +435,9 @@ extern (C) private void dumpStats()
         if (c[0] || c[1] || c[2])
             fprintf(stderr, "FSEM %-24s typed %8u  untried %8u  gave up %8u\n",
                 EXPtoString(cast(EXP)i).ptr, c[0], c[1], c[2]);
+    foreach (ref w; whyCount[0 .. nWhy])
+        fprintf(stderr, "FSEM why %-12s %-34s %-20s %8u\n", EXPtoString(w.op).ptr, w.why,
+            w.kind ? w.kind : "", w.n);
     foreach (i, c; declWhy)
         if (c)
             fprintf(stderr, "FSEM declaration: %-20s %8u\n", declWhyText[i].ptr, c);
@@ -447,6 +531,53 @@ bool okVar(VarDeclaration v, Scope* sc)
     return true;
 }
 
+/// Why okVar turns `v` down (stats only)
+const(char)* varWhy(VarDeclaration v, Scope* sc)
+{
+    if (!v) return "not a variable";
+    if (v.storage_class & STC.manifest) return "manifest constant";
+    if (v.isDataseg() || v.storage_class & (STC.static_ | STC.tls | STC.gshared | STC.extern_ | STC.shared_))
+        return "global/static";
+    if (v.isThis()) return "field";
+    if (v.parent !is sc.parent) return "outer function's local";
+    if (!v.type || v.semanticRun < PASS.semanticdone || v.errors) return "not analysed";
+    if (!valueType(v.type)) return "type";
+    if (v.storage_class & (STC.templateparameter | STC.out_ | STC.lazy_)) return "out/lazy/template parameter";
+    return "attributes";
+}
+
+/// Why an identifier is not a local or a field (stats only)
+const(char)* identWhy(IdentifierExp ie, Scope* sc, ref const(char)* kind)
+{
+    if (ie.ident == Id.dollar) return "$";
+    Dsymbol scopesym;
+    Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
+    if (!s) return "not found";
+    if (scopesym.isWithScopeSymbol()) return "with";
+    if (auto v = s.isVarDeclaration())
+    {
+        if (v.isField() && !(v.storage_class & STC.static_))
+        {
+            kind = typeKind(v.type);
+            auto fd = sc.func;
+            if (fd.isMemberLocal() && fd.isMemberLocal().isClassDeclaration()) return "field of class this";
+            if (fd.isNested()) return "field, nested function";
+            return "field of struct this";
+        }
+        auto w = varWhy(v, sc);
+        if (w[0] == 't' && w[1] == 'y') kind = typeKind(v.type);
+        return w;
+    }
+    if (s.isFuncDeclaration() || s.isOverloadSet() || s.isFuncAliasDeclaration()) return "function";
+    if (s.isTemplateDeclaration()) return "template";
+    if (s.isEnumMember()) return "enum member";
+    if (s.isAggregateDeclaration() || s.isEnumDeclaration()) return "type";
+    if (s.isAliasDeclaration()) return "alias";
+    if (s.isImport() || s.isModule() || s.isPackage()) return "module";
+    if (s.isTupleDeclaration()) return "tuple";
+    return "other symbol";
+}
+
 /// The local variable an identifier names, or null.
 VarDeclaration localVar(IdentifierExp ie, Scope* sc)
 {
@@ -486,17 +617,39 @@ Expression thisExp(Loc loc, Scope* sc)
 }
 
 /// A field of a struct the fast path reads: a scalar of a plain struct.
-bool okField(VarDeclaration v, StructDeclaration sd)
+bool okField(VarDeclaration v, StructDeclaration sd, Scope* sc)
 {
     if (!v.isField() || v.toParent() !is sd || v.isBitFieldDeclaration() || !v.type || v.errors ||
         v.semanticRun < PASS.semanticdone)
         return false;
     if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
         return false;
-    if (v.userAttribDecl || v.visibility.kind != Visibility.Kind.public_ || v.aliasTuple)
+    if (v.userAttribDecl || v.aliasTuple || !fieldVisible(v, sc))
         return false;
-    auto t = unqual(v.type);
-    return t && scalarType2(t);
+    return valueType(v.type);
+}
+
+/// Whether field `v` may be accessed from `sc` (D's private and package
+/// are per module; protected does not apply to struct fields)
+bool fieldVisible(VarDeclaration v, Scope* sc)
+{
+    const k = v.visibility.kind;
+    if (k == Visibility.Kind.public_)
+        return true;
+    return (k == Visibility.Kind.private_ || k == Visibility.Kind.package_) && v.getAccessModule() is sc._module;
+}
+
+/// Why okField turns `v` down (stats only)
+const(char)* fieldWhy(VarDeclaration v, StructDeclaration sd, Scope* sc)
+{
+    if (!v.isField() || v.toParent() !is sd) return "not a field of it";
+    if (v.isBitFieldDeclaration()) return "bit field";
+    if (!v.type || v.errors || v.semanticRun < PASS.semanticdone) return "not analysed";
+    if (v.storage_class & (STC.deprecated_ | STC.disable | STC.system | STC.static_ | STC.manifest | STC.ref_))
+        return "field storage class";
+    if (v.userAttribDecl) return "field attributes";
+    if (!fieldVisible(v, sc)) return "private field, other module";
+    return "field type";
 }
 
 /// `e1.v` for a field `v`.
@@ -511,7 +664,7 @@ Expression dotVar(Loc loc, Expression e1, VarDeclaration v)
 Expression fieldExp(IdentifierExp ie, VarDeclaration v, Scope* sc)
 {
     auto te = thisExp(ie.loc, sc);
-    if (!te || !okField(v, plainStruct(te.type)))
+    if (!te || !okField(v, plainStruct(te.type), sc))
         return null;
     return dotVar(ie.loc, te, v);
 }
@@ -526,7 +679,10 @@ Expression varExp(IdentifierExp ie, Scope* sc)
             return r;
     }
     if (!v)
-        return fail(ie);
+    {
+        const(char)* kind;
+        return fail(ie, stats ? identWhy(ie, sc, kind) : null, kind);
+    }
     if (v.type.mod && expandable(v))
         needOptimize = true;    // `optimize` may replace it by its value
     auto ve = new VarExp(ie.loc, v);
@@ -741,12 +897,12 @@ Expression call(CallExp ce, Scope* sc)
 {
     import dmd.expressionsem : fastCallCommit;
     if (ce.rvalue || ce.isUfcsRewrite || ce.directcall || ce.f)
-        return fail(ce);
+        return fail(ce, "pre-resolved");
     if (ce.names)
     {
         foreach (ref nm; *ce.names)
             if (nm.name)
-                return fail(ce);
+                return fail(ce, "named arguments");
     }
     FuncDeclaration f;
     Expression ethis;
@@ -754,76 +910,76 @@ Expression call(CallExp ce, Scope* sc)
     if (auto ie = ce.e1.isIdentifierExp())
     {
         if (ie.rvalue)
-            return fail(ce);
+            return fail(ce, "rvalue");
         Dsymbol scopesym;
         Dsymbol s = sc.search(ie.loc, ie.ident, scopesym);
         cache = SearchCache(ie, sc, s, scopesym, symtabEpoch);
         if (!s || s.errors || scopesym.isWithScopeSymbol())
-            return fail(ce);
+            return fail(ce, "callee not found/with");
         f = s.isFuncDeclaration();
         if (!f || f.needThis() || f.isNested())
-            return fail(ce);
+            return fail(ce, stats ? calleeWhy(s) : null);
     }
     else if (auto die = ce.e1.isDotIdExp())
     {
         if (die.arrow || die.wantsym || die.noderef || die.rvalue)
-            return fail(ce);
+            return fail(ce, "dotid flags");
         auto e1 = fexp(die.e1, sc);
         if (!e1)
             return null;
         if (e1.op != EXP.variable && e1.op != EXP.this_ && e1.op != EXP.dotVariable)
-            return fail(ce);
+            return fail(ce, "receiver shape", EXPtoString(e1.op).ptr);
         auto sd = plainStruct(e1.type);
         if (!sd || sd.isNested())
-            return fail(ce);
+            return fail(ce, "receiver", stats ? typeKind(e1.type) : null);
         auto s = sd.search(die.loc, die.ident);
         f = s ? s.isFuncDeclaration() : null;
         if (!f || f.toParent() !is sd || !f.needThis() || f.isNested())
-            return fail(ce);
+            return fail(ce, !s ? "method not found (ufcs/alias this)" : !s.isFuncDeclaration() ? "member not function" : s.isFuncDeclaration().toParent() !is sd ? "inherited/mixin method" : "static/nested method");
         // the method's `this` qualifier must take e1's
         const fmod = f.type.mod;
         const emod = e1.type.mod;
         if (!(fmod == emod || fmod == MODFlags.const_ && (emod == 0 || emod == MODFlags.immutable_)))
-            return fail(ce);
+            return fail(ce, "this qualifier");
         if (f.isCtorDeclaration() || f.isDtorDeclaration() || f.isPostBlitDeclaration() ||
             f.isInvariantDeclaration() || f.isStatic() || !f.vthis && f.semanticRun < PASS.semantic3done && false)
-            return fail(ce);
+            return fail(ce, "special member");
         if (sc.func.isInvariantDeclaration())
-            return fail(ce);
+            return fail(ce, "in invariant");
         ethis = e1;
     }
     else
-        return fail(ce);
+        return fail(ce, "callee shape", EXPtoString(ce.e1.op).ptr);
     if (f.overnext || f.isFuncAliasDeclaration() || f.isFuncLiteralDeclaration() || f.errors || f.interfaceVirtual)
-        return fail(ce);
+        return fail(ce, f.overnext ? "overloaded" : f.isFuncLiteralDeclaration() ? "function literal" : "callee alias/errors");
     if (f.semanticRun < PASS.semanticdone || !f.originalType || f.inferRetType || f.deferred3 ||
         (f.storage_class & (STC.inference | STC.deprecated_ | STC.disable | STC.templateparameter)) ||
         f._scope && f._scope.deferSemantic3InCompilerHook)
-        return fail(ce);
+        return fail(ce, "callee not analysed/inferred");
     if (f.isInstantiated() || f.hasDualContext || f.userAttribDecl ||
         f.visibility.kind != Visibility.Kind.public_ || f.isCtorDeclaration() || f.tintro || f.isVirtual())
-        return fail(ce);
+        return fail(ce, f.isInstantiated() ? "template function" : f.isVirtual() ? "virtual" : f.visibility.kind != Visibility.Kind.public_ ? "non-public callee" : f.userAttribDecl ? "callee UDA" : "callee other");
     auto tf = f.type.isTypeFunction();
     if (!tf || !tf.deco || !tf.next || tf.isRef || tf.isRvalue || tf.parameterList.varargs != VarArg.none ||
         tf.isWild() || tf.isScopeQual || tf.isReturn || tf.isReturnScope)
-        return fail(ce);
+        return fail(ce, "signature (ref/varargs/scope)");
     auto tret = unqual(tf.next);
     if (tf.next.ty != Tvoid && !(tret && localType(tret)))
-        return fail(ce);
+        return fail(ce, "return type", stats ? typeKind(tf.next) : null);
     const n = ce.arguments ? ce.arguments.length : 0;
     auto params = tf.parameterList.parameters;
     if ((params ? params.length : 0) != n)
-        return fail(ce);
+        return fail(ce, "argument count (defaults)");
     // the caller's attributes must hold for the callee (else errors or inference)
     auto caller = sc.func;
     if (caller.purityInprocess || caller.safetyInprocess || caller.nothrowInprocess || caller.nogcInprocess)
-        return fail(ce);
+        return fail(ce, "caller inferring attributes");
     auto ctf = caller.type.isTypeFunction();
     if (!ctf || ctf.purity && !tf.purity || ctf.isNothrow && !tf.isNothrow ||
         ctf.isNogc && !tf.isNogc || ctf.trust >= TRUST.safe && tf.trust < TRUST.trusted)
-        return fail(ce);
+        return fail(ce, "attribute mismatch");
     if (sc.debug_ || sc.ctfe || sc.ctfeBlock || sc.traitsCompiles || sc.deferSemantic3InCompilerHook)
-        return fail(ce);
+        return fail(ce, "debug/ctfe scope");
 
     foreach (i; 0 .. n)
     {
@@ -831,23 +987,23 @@ Expression call(CallExp ce, Scope* sc)
         if (p.storageClass & (STC.out_ | STC.lazy_ | STC.return_ | STC.scope_ | STC.auto_ |
                               STC.autoref | STC.variadic | STC.alias_ | STC.manifest | STC.constscoperef) ||
             p.userAttribDecl)
-            return fail(ce);
+            return fail(ce, "parameter storage class");
         if (p.storageClass & STC.ref_)
         {
             if (!plainStruct(p.type))
-                return fail(ce);
+                return fail(ce, "ref parameter type");
         }
         else
         {
             auto pt = unqual(p.type);
             if (!pt || !localType(pt))
-                return fail(ce);
+                return fail(ce, "parameter type", stats ? typeKind(p.type) : null);
         }
     }
     // type the arguments; they are stored only once all are typed
     Expression[8] buf;
     if (n > buf.length)
-        return fail(ce);
+        return fail(ce, "many arguments");
     foreach (i; 0 .. n)
     {
         auto arg = fexp((*ce.arguments)[i], sc);
@@ -859,22 +1015,22 @@ Expression call(CallExp ce, Scope* sc)
         {
             // an lvalue struct of the parameter's type (const may be added)
             if (arg.op != EXP.variable && arg.op != EXP.dotVariable && arg.op != EXP.this_)
-                return fail(ce);
+                return fail(ce, "ref argument shape");
             if (!arg.type.equals(pt) &&
                 !(pt.mod == MODFlags.const_ && arg.type.mod != MODFlags.shared_ && plainStruct(arg.type) is plainStruct(pt)))
-                return fail(ce);
+                return fail(ce, "ref argument type");
             if (auto ve = arg.isVarExp())
                 if (ve.var.storage_class & STC.temp)
-                    return fail(ce);
+                    return fail(ce, "temporary ref argument");
         }
         else if (arg.type !is pt)
         {
             auto u = unqual(pt);
             if (arithMerge(u, arg.type) !is u || unqual(arg.type) is Type.tfloat64 && u !is Type.tfloat64)
-                return fail(ce);
+                return fail(ce, "argument conversion");
             if (auto lit = arg.isIntegerExp())
                 if (cast(long)lit.getInteger() < 0)
-                    return fail(ce);
+                    return fail(ce, "negative literal");
             noteConv(arg);     // functionParameters converts it
         }
         buf[i] = arg;
@@ -888,6 +1044,20 @@ Expression call(CallExp ce, Scope* sc)
     if (r !is ce)
         needOptimize = true;
     return r;
+}
+
+/// Why the callee symbol is not a plain function (stats only)
+const(char)* calleeWhy(Dsymbol s)
+{
+    if (auto f = s.isFuncDeclaration())
+        return f.isNested() ? "nested function" : "method with implicit this";
+    if (s.isTemplateDeclaration()) return "template";
+    if (s.isOverloadSet()) return "overload set";
+    if (s.isAggregateDeclaration()) return "type (constructor/literal)";
+    if (s.isVarDeclaration()) return "variable (delegate/function pointer)";
+    if (s.isAliasDeclaration()) return "alias";
+    if (s.isImport() || s.isModule()) return "module";
+    return "other symbol";
 }
 
 /// Whether `e` is a local the fast path may assign to.
@@ -992,7 +1162,8 @@ private Expression fexpImpl(Expression e, Scope* sc)
         auto ve = e.isVarExp();
         auto v = ve.var.isVarDeclaration();
         if (!okVar(v, sc) || ve.type && ve.type !is v.type)
-            return fail(e);
+            return fail(e, stats ? (okVar(v, sc) ? "type changed" : varWhy(v, sc)) : null,
+                stats && v ? typeKind(v.type) : null);
         if (v.type.mod && expandable(v))
             needOptimize = true;
         ve.type = v.type;
@@ -1245,13 +1416,15 @@ private Expression fexpImpl(Expression e, Scope* sc)
         auto dve = e.isDotVarExp();
         auto v = dve.var.isVarDeclaration();
         if (!v)
-            return fail(e);
+            return fail(e, "not a variable");
         auto e1 = fexp(dve.e1, sc);
         if (!e1)
             return null;
         auto sd = plainStruct(e1.type);
-        if (!sd || !okField(v, sd))
-            return fail(e);
+        if (!sd)
+            return fail(e, "receiver", stats ? typeKind(e1.type) : null);
+        if (!okField(v, sd, sc))
+            return fail(e, stats ? fieldWhy(v, sd, sc) : null, stats ? typeKind(v.type) : null);
         dve.e1 = e1;
         dve.type = v.type.addMod(e1.type.mod);
         return dve;
@@ -1280,7 +1453,17 @@ private Expression fexpImpl(Expression e, Scope* sc)
     {
         auto te = thisExp(e.loc, sc);
         if (!te)
-            return fail(e);
+        {
+            const(char)* w;
+            if (stats)
+            {
+                auto fd = sc.func;
+                auto ad = fd.isMemberLocal();
+                w = !fd.vthis ? "no this" : fd.isNested() ? "nested" :
+                    ad && ad.isClassDeclaration() ? "class" : ad && ad.isStructDeclaration() ? "struct not plain" : "other";
+            }
+            return fail(e, w);
+        }
         return te;
     }
 
@@ -1302,11 +1485,14 @@ private Expression fexpImpl(Expression e, Scope* sc)
         }
         auto sd = plainStruct(e1.type);
         if (!sd)
-            return fail(e);
+            return fail(e, "receiver", stats ? typeKind(e1.type) : null);
         auto s = sd.search(die.loc, die.ident);
         auto v = s ? s.isVarDeclaration() : null;
-        if (!v || !okField(v, sd))
-            return fail(e);
+        if (!v)
+            return fail(e, !s ? "not found (ufcs/alias this)" : s.isFuncDeclaration() || s.isOverloadSet() ?
+                "member function (property)" : "member not variable");
+        if (!okField(v, sd, sc))
+            return fail(e, stats ? fieldWhy(v, sd, sc) : null, stats ? typeKind(v.type) : null);
         return dotVar(die.loc, e1, v);
     }
 
