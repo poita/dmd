@@ -427,8 +427,11 @@ Symbol* toSymbol(Dsymbol s)
                 }
             }
 
-            s.lposscopestart = toSrcpos(vd.loc);
-            s.lnoscopeend = vd.endlinnum;
+            if (driverParams.symdebug)  // (only debug information reads these)
+            {
+                s.lposscopestart = toSrcpos(vd.loc);
+                s.lnoscopeend = vd.endlinnum;
+            }
             result = s;
         }
 
@@ -547,8 +550,11 @@ Symbol* toSymbol(Dsymbol s)
             if (fd.type.toBasetype().isTypeFunction().nextOf().isTypeNoreturn() || fd.noreturn)
                 s.Sflags |= SFLexit;    // the function never returns
 
-            f.Fstartline = toSrcpos(fd.loc);
-            f.Fendline = fd.endloc.linnum ? toSrcpos(fd.endloc) : f.Fstartline;
+            if (driverParams.symdebug)  // (only line numbers in debug information read these)
+            {
+                f.Fstartline = toSrcpos(fd.loc);
+                f.Fendline = fd.endloc.linnum ? toSrcpos(fd.endloc) : f.Fstartline;
+            }
 
             auto t = Type_toCtype(fd.type);
             if (fd.isNaked)
