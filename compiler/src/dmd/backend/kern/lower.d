@@ -3125,7 +3125,9 @@ private void kernSetup(Symbol* sfunc)
     a64 = config.target_cpu == TARGET_AArch64;
     fpBase = a64 ? 32 : 16;
     regLim = a64 ? 64 : 32;
-    haveSel = a64; haveSelF = a64; haveFloorConv = a64 && !getenv("DMD_KERN_NOFLOOR");
+    __gshared int noFloor = -1;
+    if (noFloor < 0) noFloor = getenv("DMD_KERN_NOFLOOR") !is null;
+    haveSel = a64; haveSelF = a64; haveFloorConv = a64 && !noFloor;
     cgstate.AArch64 = a64;      // the functions shared with the code generator that deal with calling conventions look at it
     if (a64 ? config.objfmt != OBJ_ELF && config.objfmt != OBJ_MACH : !I64 || config.objfmt != OBJ_ELF) bail("target");
     else if (sfunc.ty() & mTYnaked) bail("naked");
@@ -3279,7 +3281,9 @@ private void forwardHfaReturns()
 {
     hfaRetVal.setLen(B.n * 4);
     foreach (k; 0 .. B.n * 4) hfaRetVal[k] = none;
-    if (getenv("DMD_KERN_NOHFARET")) return;
+    __gshared int noHfaRet = -1;
+    if (noHfaRet < 0) noHfaRet = getenv("DMD_KERN_NOHFARET") !is null;
+    if (noHfaRet) return;
     bool any;
     foreach (ri; 0 .. rpoList.n)
     {
@@ -3473,6 +3477,7 @@ private bool pSlotsIn(uint obj, uint off, uint size, uint max, ref uint n, uint[
 private __gshared int pMax = -2, pSeq;
 
 private __gshared bool promoteWhy;     // DMD_KERN_PROMOTEWHY=1: why objects are not promoted
+private __gshared bool promoteLog;     // DMD_KERN_PROMOTELOG=1: the functions promoted
 
 private void pKill(uint o, int line)
 {
@@ -3489,6 +3494,7 @@ bool promoteFrameObjects()
         const m = getenv("DMD_KERN_PROMOTEMAX");
         pMax = m ? atoi(m) : -1;
         promoteWhy = getenv("DMD_KERN_PROMOTEWHY") !is null;
+        promoteLog = getenv("DMD_KERN_PROMOTELOG") !is null;
     }
     foreach (ri; 0 .. rpoList.n)
     {
@@ -3788,7 +3794,7 @@ bool promoteFrameObjects()
         varTy[nv++] = pSlots[s].ty;
     }
     if (pMax >= 0 && pSeq >= pMax) return false;
-    if (getenv("DMD_KERN_PROMOTELOG")) printf("PROMOTE %d %s\n", pSeq, funcsym_p.Sident.ptr);
+    if (promoteLog) printf("PROMOTE %d %s\n", pSeq, funcsym_p.Sident.ptr);
     pSeq++;
     nvar = nv;
     const nb = B.n;
