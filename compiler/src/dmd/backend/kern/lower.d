@@ -210,6 +210,25 @@ struct TI { K kind; ubyte ty; uint size; }
 TI tinfo(tym_t ety, type* et)
 {
     const tyb = tybasic(ety);
+    // the answers for the types that are not aggregates, made once
+    __gshared TI[TYMAX] table;
+    __gshared bool tableMade;
+    if (tyb != TYstruct && tyb != TYarray && tyb < TYMAX)
+    {
+        if (!tableMade)
+        {
+            foreach (t; 0 .. TYMAX)
+                if (t != TYstruct && t != TYarray) table[t] = tinfoScalar(cast(tym_t) t);
+            tableMade = true;
+        }
+        return table[tyb];
+    }
+    return tinfoScalar(ety, et);
+}
+
+private TI tinfoScalar(tym_t ety, type* et = null)
+{
+    const tyb = tybasic(ety);
     if (tyb == TYvoid || tyb == TYnoreturn) return TI(K.void_, Ty.none, 0);
     if (tyb == TYstruct || tyb == TYarray)
     {

@@ -294,7 +294,8 @@ VarDeclaration localVar(Expression e, FuncDeclaration fd)
     auto ve = e.isVarExp();
     if (!ve) return null;
     auto v = ve.var.isVarDeclaration();
-    if (!v || v.ident == Id.ctfe || v.isDataseg() || (v.storage_class & (STC.manifest | STC.lazy_)) || v.toParent2() !is fd)
+    if (!v || v.ident == Id.ctfe || v.isDataseg() || (v.storage_class & (STC.manifest | STC.lazy_)) ||
+        (v.parent !is fd && v.toParent2() !is fd))      // (the parent is usually fd itself)
         return null;
     return v;
 }
@@ -488,7 +489,7 @@ struct Direct
             if (v.storage_class & STC.manifest) return no("manifest");
             return valueTypeOk(v.type, false) || no("global type");
         }
-        if (v.toParent2() !is fd) return no("variable of another function");
+        if (v.parent !is fd && v.toParent2() !is fd) return no("variable of another function");
         if (v.inClosure || v.inAlignSection) return no("closure variable");
         if (v.isReference() && !v.isParameter() && !refInit(v)) return no("ref local");
         if (!v.isReference() && !valueTypeOk(v.type, false)) return no("variable type");
@@ -574,7 +575,7 @@ struct Direct
                 }
                 if (v.needsScopeDtor() || v.edtor) return no("destructor");
                 if (!valueTypeOk(v.type, false)) return no("local type");
-                if (v.toParent2() !is fd) return no("local of another function");
+                if (v.parent !is fd && v.toParent2() !is fd) return no("local of another function");
                 if (v.toAlias() !is v) return no("alias local");
                 locals ~= v;
                 if (v._init)
