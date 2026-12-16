@@ -10,6 +10,7 @@
 module dmd.backend.kern.x64;
 
 import core.stdc.string : memmove;
+import core.bitop : bsf, bsr;
 
 import dmd.backend.cc;
 import dmd.backend.cdef;
@@ -510,7 +511,11 @@ void addSp(uint n, bool sub)
 void epilogue()
 {
     addSp(frameSize, false);
-    foreach_reverse (r; 0 .. 16) if ((usedCallee >> r) & 1) { if (r & 8) b8(0x41); b8(0x58 | (r & 7)); }
+    for (uint m = usedCallee & 0xFFFF; m; m &= ~(1u << bsr(m)))
+    {
+        const r = bsr(m);
+        if (r & 8) b8(0x41); b8(0x58 | (r & 7));
+    }
     b8(0xC3);
 }
 
@@ -873,7 +878,11 @@ void emit()
     lineRecs.n = 0; lastLine = 0; endLine = 0;
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; ehSites.n = 0;
     if (code.cap < 4096) code.grow(4096);
-    foreach (r; 0 .. 16) if ((usedCallee >> r) & 1) { if (r & 8) b8(0x41); b8(0x50 | (r & 7)); cfas.push(Cfa(code.n, cast(ubyte)r)); }
+    for (uint m = usedCallee & 0xFFFF; m; m &= m - 1)
+    {
+        const r = bsf(m);
+        if (r & 8) b8(0x41); b8(0x50 | (r & 7)); cfas.push(Cfa(code.n, cast(ubyte)r));
+    }
     if (frameSize) { addSp(frameSize, true); cfas.push(Cfa(code.n, NOREG)); }
     // incoming parameters
     {

@@ -9,6 +9,7 @@
 module dmd.backend.kern.a64;
 
 import dmd.backend.cc;
+import core.bitop : bsf;
 import dmd.backend.cdef;
 import dmd.backend.code;
 import dmd.backend.global;
@@ -584,8 +585,8 @@ void resolveJumps()
 uint savedRegs(ref ubyte[20] sv)
 {
     uint n = 0;
-    foreach (r; 0 .. 32) if ((usedCallee >> r) & 1) sv[n++] = cast(ubyte)r;
-    foreach (r; 0 .. 32) if ((usedCalleeF >> r) & 1) sv[n++] = cast(ubyte)(V0 + r);
+    for (uint m = usedCallee; m; m &= m - 1) sv[n++] = cast(ubyte) bsf(m);
+    for (uint m = usedCalleeF; m; m &= m - 1) sv[n++] = cast(ubyte)(V0 + bsf(m));
     return n;
 }
 

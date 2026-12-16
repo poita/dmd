@@ -122,7 +122,7 @@ struct Vec(T)
         p = cast(T*)realloc(p, cap * T.sizeof);
         if (!p) assert(0);
     }
-    void setLen(uint len) { if (len > cap) grow(len); n = len; }
+    void setLen(uint len) { pragma(inline, true); if (len > cap) grow(len); n = len; }
     T[] opSlice() { return p[0 .. n]; }
 }
 
