@@ -8335,6 +8335,8 @@ extern (C) private void feStatPrint()
     fprintf(stderr, "FESTAT deduce calls %llu, repeats %llu (%.1f%%), time %.3f s (exclusive of nesting: no), repeat time %.3f s, distinct %llu\n",
         feCalls, feRepeats, feCalls ? 100.0 * feRepeats / feCalls : 0.0, feTime / 1e9, feRepTime / 1e9, cast(ulong)feSeen.length);
     fprintf(stderr, "FESTAT deduce cache hits %llu, misses %llu, uncacheable %llu\n", deduceHits, deduceMisses, deduceUncacheable);
+    foreach (w, c; deduceWhyCount)
+        fprintf(stderr, "FESTAT uncacheable %-28s %8u\n", w, c);
 }
 
 void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, ArgumentList argumentList, MATCHpair x)
@@ -8472,15 +8474,19 @@ private bool deduceTdCacheable(TemplateDeclaration td)
 }
 
 /* Append a key for argument `e`; false if its matching may depend on more than the key holds. */
+__gshared const(char)* deduceWhy;
+__gshared uint[const(char)*] deduceWhyCount;
+
 private bool deduceArgKey(ref OutBuffer b, Expression e)
 {
+    bool no(const(char)* w) { deduceWhy = w; return false; }
     if (!e)
     {
         b.writestring("~,");
         return true;
     }
     if (!e.type || !e.type.deco || e.type.ty == Terror)
-        return false;
+        return no("arg type");
     Type tb = e.type.toBasetype();
     const integral = tb.isIntegral();
     switch (e.op)
@@ -8512,9 +8518,24 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
         {
             auto v = e.isVarExp().var.isVarDeclaration();
             if (!v)
-                return false;   // functions: `&f` and overloads resolve by target type
+                return no("arg function var");   // functions: `&f` and overloads resolve by target type
             if (integral && (v.isConst() || v.isImmutable() || (v.storage_class & STC.manifest) || v.type.isConst() || v.type.isImmutable()))
-                return false;   // value range of an initialised constant
+            {
+                // value range of an initialised constant: a parameter or a variable without
+                // an initializer has none; a literal initializer goes into the key
+                if (v.isParameter() && !(v.storage_class & STC.manifest) || !v._init)
+                    break;
+                auto ei = v._init.isExpInitializer();
+                auto ie = ei && v.semanticRun >= PASS.semanticdone ? ei.exp.isIntegerExp() : null;
+                if (!ie)
+                    return no("arg const integral var");
+                b.writestring(e.type.deco);
+                b.writeByte('#');
+                b.print(ie.getInteger());
+                b.writeByte(e.isLvalue() ? 'L' : 'R');
+                b.writeByte(',');
+                return true;
+            }
             break;
         }
         case EXP.dotVariable:
@@ -8522,9 +8543,9 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
             auto dve = e.isDotVarExp();
             auto v = dve.var.isVarDeclaration();
             if (!v)
-                return false;
+                return no("arg dotvar function");
             if (integral && (v.storage_class & STC.manifest))
-                return false;
+                return no("arg dotvar manifest");
             break;
         }
         case EXP.this_:
@@ -8535,13 +8556,37 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
         case EXP.call:
             // a pure call may be unique and convert to immutable
             if (!tb.isTypeBasic())
-                return false;
+                return no("arg call non-basic");
             break;
+        case EXP.add, EXP.min, EXP.mul, EXP.div, EXP.mod, EXP.and, EXP.or, EXP.xor,
+             EXP.leftShift, EXP.rightShift, EXP.unsignedRightShift,
+             EXP.equal, EXP.notEqual, EXP.lessThan, EXP.lessOrEqual, EXP.greaterThan, EXP.greaterOrEqual,
+             EXP.andAnd, EXP.orOr, EXP.not, EXP.negate, EXP.tilde, EXP.arrayLength, EXP.cast_:
+        {
+            /* an integral rvalue converts by its type and value range (ImplicitConvTo of
+             * these is the type's, then getIntRange()); others are not keyed
+             */
+            if (!integral || !tb.isTypeBasic())
+            {
+                deduceWhy = EXPtoString(e.op).ptr;
+                return false;
+            }
+            import dmd.dcast : getIntRange;
+            const r = getIntRange(e);
+            b.writestring(e.type.deco);
+            b.writeByte('<');
+            b.write(&r.imin, r.imin.sizeof);
+            b.write(&r.imax, r.imax.sizeof);
+            b.writeByte(e.isLvalue() ? 'L' : 'R');
+            b.writeByte(',');
+            return true;
+        }
         default:
+            deduceWhy = EXPtoString(e.op).ptr;
             return false;
     }
     if (tb.ty == Tfunction || tb.ty == Tdelegate && e.op != EXP.variable && e.op != EXP.dotVariable)
-        return false;
+        return no("arg function/delegate");
     b.writestring(e.type.deco);
     b.writeByte(e.isLvalue() ? 'L' : 'R');
     b.writeByte(',');
@@ -8550,8 +8595,9 @@ private bool deduceArgKey(ref OutBuffer b, Expression e)
 
 private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration f, Objects* tiargs, Type tthis, Scope* sc, ArgumentList argumentList)
 {
+    bool no(const(char)* w) { deduceWhy = w; return false; }
     if (!sc || !deduceTdCacheable(td))
-        return false;
+        return no("template");
     /* pointers and numbers are written as raw bytes (fixed width, so the key stays unambiguous) */
     void wp(const void* p) { b.write(&p, p.sizeof); }
     wp(cast(void*)td);
@@ -8562,19 +8608,19 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
         if (auto t = isType(o))
         {
             if (!t.deco)
-                return false;
+                return no("tiarg type no deco");
             b.writestring(t.deco);
         }
         else if (auto e = isExpression(o))
         {
             if (!e.type || !e.type.deco)
-                return false;
+                return no("tiarg exp untyped");
             switch (e.op)
             {
                 case EXP.int64: case EXP.float64: case EXP.complex80: case EXP.null_: case EXP.string_:
                     break;
                 default:
-                    return false;
+                    return no("tiarg exp kind");
             }
             b.writestring(e.type.deco);
             b.writeByte('=');
@@ -8586,14 +8632,14 @@ private bool deduceKey(ref OutBuffer b, TemplateDeclaration td, FuncDeclaration 
             wp(cast(void*)sym);
         }
         else
-            return false;
+            return no("tiarg other");
         b.writeByte(',');
     }
     b.writeByte('|');
     if (tthis)
     {
         if (!tthis.deco)
-            return false;
+            return no("tthis");
         b.writestring(tthis.deco);
     }
     b.writeByte('|');
@@ -8633,6 +8679,12 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     if (deduceCacheOff || !deduceKey(b, td, fd, ti.tiargs, tthis, sc, argumentList))
     {
         deduceUncacheable++;
+        if (feStatOn)
+        {
+            const w = deduceCacheOff ? "off" : deduceWhy ? deduceWhy : "?";
+            if (auto pc = w in deduceWhyCount) (*pc)++; else deduceWhyCount[w] = 1;
+            deduceWhy = null;
+        }
         return td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper);
     }
     if (auto pe = b[] in deduceCache)
