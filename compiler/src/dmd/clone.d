@@ -926,6 +926,32 @@ private Statement hashStatements(StructDeclaration sd, Loc loc)
                 getHashFd = fd;
         }
     }
+    /* An integral field hashes as its unsigned value (druntime's TypeInfoGeneric!(T, uintN).getHash
+     * is hashOf(uintN), the value itself when it fits in size_t), so it is added directly instead of
+     * through a virtual call. Only while some other field keeps the call, so the inferred attributes
+     * of the function are unchanged.
+     */
+    __gshared int noHashInline = -1;
+    if (noHashInline < 0)
+        noHashInline = getenv("DMD_NOHASHINLINE") !is null;
+    static Type hashUnsigned(Type t)
+    {
+        switch (t.toBasetype().ty)
+        {
+            case Tbool, Tint8, Tuns8, Tchar:    return Type.tuns8;
+            case Tint16, Tuns16, Twchar:        return Type.tuns16;
+            case Tint32, Tuns32, Tdchar:        return Type.tuns32;
+            case Tint64, Tuns64:                return Type.tsize_t.size() == 8 ? Type.tuns64 : null;
+            default:                            return null;
+        }
+    }
+    bool inlineInts = false;
+    if (!noHashInline && getHashFd)
+    {
+        foreach (v; sd.fields)
+            if (!hashUnsigned(v.type))
+                inlineInts = true;
+    }
     auto idh = Identifier.idPool("h");
     Statements stmts;
     // .object.size_t h = 0;
@@ -935,6 +961,17 @@ private Statement hashStatements(StructDeclaration sd, Loc loc)
     {
         // h = h * 33 + typeid(T).getHash(cast(const void*)&p.field);
         Expression ef = new DotVarExp(loc, new IdentifierExp(loc, Id.p), v, false);
+        if (inlineInts)
+        {
+            if (auto tu = hashUnsigned(v.type))
+            {
+                // h = h * 33 + cast(size_t) cast(uintN) p.field;
+                Expression ev = new CastExp(loc, new CastExp(loc, ef, tu), Type.tsize_t);
+                Expression sum = new AddExp(loc, new MulExp(loc, new IdentifierExp(loc, idh), new IntegerExp(loc, 33, Type.tint32)), ev);
+                stmts.push(new ExpStatement(loc, new AssignExp(loc, new IdentifierExp(loc, idh), sum)));
+                continue;
+            }
+        }
         Expression ea = new CastExp(loc, new AddrExp(loc, ef), Type.tvoid.constOf().pointerTo());
         Expression eti = new TypeidExp(loc, v.type.addMod(MODFlags.const_));
         // TypeInfo.getHash resolved once instead of a member lookup for each field
