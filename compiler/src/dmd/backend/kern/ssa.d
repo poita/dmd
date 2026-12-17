@@ -922,6 +922,7 @@ void analyzeCfg()
     // iterative depth-first search, postorder
     rpoList.setLen(nb);
     uint npost = 0;
+    bool cyclic = false;
     dfsStack.n = 0; dfsStack.push(entry); dfsState[entry] = 1; dfsIter[entry] = 0;
     while (dfsStack.n)
     {
@@ -942,14 +943,42 @@ void analyzeCfg()
             dfsIter[b]++;
             const s = succ(B[b], k);
             if (!dfsState[s]) { dfsState[s] = 1; dfsIter[s] = 0; dfsStack.push(s); }
+            else if (dfsState[s] == 1) cyclic = true;      // to a block still on the stack
         }
-        else { dfsStack.n--; rpoList[npost++] = b; }
+        else { dfsStack.n--; dfsState[b] = 2; rpoList[npost++] = b; }
     }
     foreach (i; 0 .. npost / 2) { const t = rpoList[i]; rpoList[i] = rpoList[npost - 1 - i]; rpoList[npost - 1 - i] = t; }
     rpoList.n = npost;
     foreach (i; 0 .. npost) { auto b = &B[rpoList[i]]; b.rpo = i; b.reach = true; b.idom = none; b.loop = none; }
     // dominators (Cooper, Harvey, Kennedy)
     B[entry].idom = entry;
+    if (!cyclic)
+    {   /* without a cycle every predecessor comes earlier in reverse postorder: one pass finds
+         * the dominators, and there are no loops
+         */
+        irreducibleCfg = false;
+        foreach (i; 1 .. npost)
+        {
+            const b = rpoList[i];
+            uint nid = none;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+            {
+                uint p = edges[e].from;
+                if (!B[p].reach) continue;
+                if (nid == none) { nid = p; continue; }
+                uint q = nid;
+                while (p != q)
+                {
+                    while (B[p].rpo > B[q].rpo) p = B[p].idom;
+                    while (B[q].rpo > B[p].rpo) q = B[q].idom;
+                }
+                nid = p;
+            }
+            B[b].idom = nid;
+        }
+        foreach (i; 0 .. npost) { const h = rpoList[i]; loopEnd[h] = none; preheader[h] = none; loopParent[h] = none; }
+        return;
+    }
     bool changed = true;
     while (changed)
     {

@@ -900,6 +900,7 @@ void emit()
             if (ins[v].op == Op.param && (ins[v].fl & Flive) && homeOf[v] >= 0 && regOf[v] != NOREG) storeHome(v);
     }
     blockLabel.setLen(B.n);
+    findTrampolines();
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];

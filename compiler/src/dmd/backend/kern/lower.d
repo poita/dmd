@@ -2858,7 +2858,7 @@ private __gshared
     long kernMax = long.max, kernCount;
     ulong statDone, statBailed, statDirect, statDirectBailed;
     bool kernPassTime;              // DMD_KERN_PASSTIME=1: time spent in each pass, printed at exit
-    ulong[24] passTicks; uint[24] passCalls; ulong passLast, passIns, passBlocks, passReach, passEmpty, passMerge, passMerge0, passBlocks0;
+    ulong[24] passTicks; uint[24] passCalls; ulong passLast, passIns, passLive, passPlaced, passBlocks, passReach, passEmpty, passMerge, passMerge0, passBlocks0;
     struct Why { const(char)* why; uint n; }
     Why[64] whys;
 }
@@ -2892,7 +2892,7 @@ private extern (C) void kernStats()
                     ticksToNSecs(cast(long)t) / 1e6, total ? 100.0 * t / total : 0.0, subCalls[k]);
         }
         fprintf(stderr, "  after build: blocks %llu, jmp to single-pred %llu\n", passBlocks0, passMerge0);
-        fprintf(stderr, "  pass %-14s %7.1f ms; instructions %llu, blocks %llu (reached %llu, empty %llu, jmp to single-pred %llu)\n", "total".ptr, ticksToNSecs(cast(long)total) / 1e6, passIns, passBlocks, passReach, passEmpty, passMerge);
+        fprintf(stderr, "  pass %-14s %7.1f ms; instructions %llu, blocks %llu (reached %llu, empty %llu, jmp to single-pred %llu) live %llu in-reached-ranges %llu\n", "total".ptr, ticksToNSecs(cast(long)total) / 1e6, passIns, passBlocks, passReach, passEmpty, passMerge, passLive, passPlaced);
     }
 }
 
@@ -3243,6 +3243,8 @@ private bool kernFinish(Symbol* sfunc)
         if (kernPassTime)
         {
             passIns += ins.n; passBlocks += B.n; passReach += rpoList.n;
+            foreach (v; 0 .. ins.n) if (ins[v].fl & Flive) passLive++;
+            foreach (ri; 0 .. rpoList.n) passPlaced += B[rpoList[ri]].last - B[rpoList[ri]].first;
             foreach (ri; 0 .. rpoList.n)
             {
                 auto b = &B[rpoList[ri]];
