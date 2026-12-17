@@ -238,6 +238,29 @@ private extern(C++) final class Semantic3Visitor : Visitor
 
     override void visit(FuncDeclaration funcdecl)
     {
+        version (LDC)
+        {
+            if (sem3CostOn())
+            {
+                import ldc.intrinsics : llvm_readcyclecounter;
+                const savedChild = sem3ChildAcc;
+                sem3ChildAcc = 0;
+                const t0 = llvm_readcyclecounter();
+                visitFunc(funcdecl);
+                const dt = llvm_readcyclecounter() - t0;
+                if (auto p = cast(void*) funcdecl in sem3Cost)
+                    *p += dt - sem3ChildAcc;
+                else
+                    sem3Cost[cast(void*) funcdecl] = dt - sem3ChildAcc;
+                sem3ChildAcc = savedChild + dt;
+                return;
+            }
+        }
+        visitFunc(funcdecl);
+    }
+
+    private void visitFunc(FuncDeclaration funcdecl)
+    {
         //printf("FuncDeclaration::semantic3(%s '%s', sc = %p)\n", funcdecl.kind(), funcdecl.toChars(), sc);
         import dmd.timetrace;
         import dmd.root.string : toDString;
@@ -2128,5 +2151,59 @@ private void findClosureVars(FuncDeclaration fd, scope void delegate(FuncDeclara
                 }
             }
         }
+    }
+}
+
+// DMD_SEM3COST=1 (LDC builds): exclusive cycles of each function's semantic3, summed at the
+// end by whether the function's code was generated (for sizing lazy semantic3)
+private __gshared ulong[void*] sem3Cost;
+private __gshared ulong sem3ChildAcc;
+private __gshared int sem3CostFlag = -1;
+
+private bool sem3CostOn()
+{
+    if (sem3CostFlag < 0)
+    {
+        import core.stdc.stdlib : getenv;
+        sem3CostFlag = getenv("DMD_SEM3COST") !is null;
+    }
+    return sem3CostFlag != 0;
+}
+
+/// Prints the DMD_SEM3COST summary
+public void sem3CostDump()
+{
+    version (LDC)
+    {
+        if (!sem3CostOn())
+            return;
+        import dmd.dtemplate : TemplateInstance;
+        ulong[2][2] cyc, n;     // [instance][generated]
+        foreach (k, c; sem3Cost)
+        {
+            auto fd = cast(FuncDeclaration) cast(Dsymbol) k;
+            const gen = fd.semanticRun >= PASS.obj;
+            const inst = fd.isInstantiated() !is null;
+            cyc[inst][gen] += c;
+            n[inst][gen]++;
+        }
+        ulong total = cyc[0][0] + cyc[0][1] + cyc[1][0] + cyc[1][1];
+        static immutable string[2] instName = ["non-template", "in instance"];
+        static immutable string[2] genName = ["not generated", "generated"];
+        ulong[2] calledCyc, calledN;    // instance functions not generated: [calledDirectly]
+        foreach (k, c; sem3Cost)
+        {
+            auto fd = cast(FuncDeclaration) cast(Dsymbol) k;
+            if (fd.semanticRun >= PASS.obj || !fd.isInstantiated())
+                continue;
+            calledCyc[fd.calledDirectly] += c;
+            calledN[fd.calledDirectly]++;
+        }
+        fprintf(stderr, "SEM3COST instance not generated: called %llu (%.1f Mcycles), never called %llu (%.1f Mcycles)\n",
+            calledN[1], calledCyc[1] / 1e6, calledN[0], calledCyc[0] / 1e6);
+        foreach (i; 0 .. 2)
+            foreach (g; 0 .. 2)
+                fprintf(stderr, "SEM3COST %-13s %-14s %7llu functions %8.1f Mcycles %5.1f%%\n", instName[i].ptr,
+                    genName[g].ptr, n[i][g], cyc[i][g] / 1e6, total ? 100.0 * cyc[i][g] / total : 0.0);
     }
 }
