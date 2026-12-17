@@ -1731,15 +1731,16 @@ void insertFinallyBlockGotos(block* startblock)
 
 private:
 
-/* Does the kernel backend compile this function, with -O? Then loops are lowered with their
- * test at the bottom (DMD_KERN_NOELEMROT=1: as before, for the kernel to rotate)
+/* DMD_KERN_ELEMROT=1: with -O and the kernel backend, loops are lowered with their test at
+ * the bottom instead of being left for the kernel to rotate. Off: the kernel's loop unrolling
+ * looks for loops before they are rotated, and fewer were unrolled (whiteout ran 13% slower).
  */
 private bool rotateLoops()
 {
     import dmd.backend.kern.lower : kernEnabled;
-    __gshared int off = -1;
-    if (off < 0) off = getenv("DMD_KERN_NOELEMROT") !is null;
-    return driverParams.optimize && !off && kernEnabled(true);
+    __gshared int on = -1;
+    if (on < 0) on = getenv("DMD_KERN_ELEMROT") !is null;
+    return driverParams.optimize && on && kernEnabled(true);
 }
 
 /* Is the loop condition e small and without side effects, so that it can be evaluated in two places? */
