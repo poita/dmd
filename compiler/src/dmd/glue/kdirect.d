@@ -1310,17 +1310,6 @@ struct Direct
     }
 
     /// A loop condition cheap enough to test twice: no calls, assignments or declarations
-    /* Is e a comparison with a constant? The kernel unrolls loops that run a constant number of
-     * times before it rotates loops, and takes only those it has not rotated yet
-     */
-    static bool constantBound(Expression e)
-    {
-        if (e.op != EXP.lessThan && e.op != EXP.lessOrEqual && e.op != EXP.greaterThan && e.op != EXP.greaterOrEqual &&
-            e.op != EXP.equal && e.op != EXP.notEqual) return false;
-        auto be = e.isBinExp();
-        return be.e1.isConst() || be.e2.isConst();
-    }
-
     static bool smallCond(Expression e)
     {
         int budget = 12;
@@ -2511,4 +2500,34 @@ struct Direct
         }
         return callCore(cd, pbase);
     }
+}
+
+/* Is loop condition e a comparison with a constant, or with a variable initialized with one (the
+ * limit of foreach over a range)? The kernel unrolls loops that run a constant number of times
+ * before it rotates loops, and takes only those it has not rotated yet, so these are left to it.
+ */
+public bool constantBound(Expression e)
+{
+    import dmd.init : ExpInitializer;
+    if (e.op != EXP.lessThan && e.op != EXP.lessOrEqual && e.op != EXP.greaterThan && e.op != EXP.greaterOrEqual &&
+        e.op != EXP.equal && e.op != EXP.notEqual) return false;
+    static bool constant(Expression x)
+    {
+        while (x.op == EXP.cast_) x = x.isCastExp().e1;
+        if (x.isConst()) return true;
+        if (auto ve = x.isVarExp())
+            if (auto v = ve.var.isVarDeclaration())
+                if (v._init)
+                    if (auto ei = v._init.isExpInitializer())
+                    {
+                        auto ie = ei.exp;
+                        if (ie.op == EXP.construct || ie.op == EXP.blit || ie.op == EXP.assign)
+                            ie = ie.isBinExp().e2;      // (a construction `limit = 4`)
+                        while (ie.op == EXP.cast_) ie = ie.isCastExp().e1;
+                        return ie.isConst() != 0;
+                    }
+        return false;
+    }
+    auto be = e.isBinExp();
+    return constant(be.e1) || constant(be.e2);
 }

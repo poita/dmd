@@ -245,8 +245,8 @@ void Statement_toIR(Statement s, ref IRState irs, StmtState* stmtstate)
         {
             incUsage(irs, s.condition.loc);
             elem* ec = toElemDtor(s.condition, irs);
-            // (not a comparison with a constant: the kernel unrolls loops it has not rotated yet)
-            if (smallCondition(ec) && !(OTrel(ec.Eoper) && (ec.E1.Eoper == OPconst || ec.E2.Eoper == OPconst)))
+            import dmd.glue.kdirect : constantBound;
+            if (smallCondition(ec) && !constantBound(s.condition))
             {
                 /* For the kernel backend, which would otherwise rotate the loop itself: the
                  * condition is tested before the loop and again at the end of each iteration
@@ -255,9 +255,13 @@ void Statement_toIR(Statement s, ref IRState irs, StmtState* stmtstate)
                 elem* ec2 = el_copytree(ec);
                 block_appendexp(bpre, ec);
                 block_next(blx, BC.iftrue, null);
-                block* bbody = blx.curblock;
-                bpre.Bsucc.push(bbody);
+                // (an empty block that only enters the loop: what the loop optimizations hoist goes there)
+                block* bph = blx.curblock;
+                bpre.Bsucc.push(bph);
                 bpre.Bsucc.push(mystate.breakBlock);
+                block_next(blx, BC.goto_, null);
+                block* bbody = blx.curblock;
+                bph.Bsucc.push(bbody);
                 if (s._body)
                     Statement_toIR(s._body, irs, &mystate);
                 blx.curblock.Bsucc.push(mystate.contBlock);
