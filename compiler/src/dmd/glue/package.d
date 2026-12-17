@@ -1154,8 +1154,12 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
     const shape = inlineShape(g);
     if (!shape)
         return "shape (too many statements, try/scope, or declares data/aggregates)";
-    if (shape == 2 && (g.isInstantiated() || g.getModule() !is f.getModule() || !g.getModule().isRoot() || inlineNoNested()))
-        return "declares functions (inlined only within its own module)";
+    /* (on Mach-O every function is a weak definition, so a nested function compiled again in
+     * another object of the same build is merged with the first)
+     */
+    if (shape == 2 && (g.isInstantiated() || !g.getModule().isRoot() || inlineNoNested() ||
+        (g.getModule() !is f.getModule() && (target.os != Target.OS.OSX || getenv("DMD_INLNESTEDLOCAL")))))
+        return "declares functions (inlined only within its own module, or its build on Mach-O)";
     /* With the backend kernel, which keeps the code of more than single blocks: a function
      * that reaches no cycle of calls among the functions that can be inlined is compiled
      * ahead whatever its rank, as that ends and gives the same code wherever it starts
