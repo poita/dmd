@@ -1139,6 +1139,31 @@ private bool definedOutside(uint v, uint header)
     return B[blockOf[v]].rpo < B[header].rpo;
 }
 
+/// The constant that load v reads from an immutable variable whose bytes the glue kept (Symbol.Sconstdata); none if not one
+uint tableLoad(uint v)
+{
+    import core.atomic : atomicLoad;
+    import dmd.backend.symbol : Symbol;
+    auto i = &ins[v];
+    const g = &ins[i.a];
+    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
+    auto s = cast(Symbol*)cast(size_t)(g.b | (cast(ulong)g.c << 32));
+    const p = cast(const(ubyte)*)atomicLoad(*cast(shared(size_t)*)&s.Sconstdata);
+    if (!p) return none;
+    {   // with PIC on ELF a load from a global symbol's address reads its GOT entry (see elpicpie.el_picvar)
+        import dmd.backend.cc : config; import dmd.backend.cdef : OBJ_ELF, CFG3pic, CFG3pie, SC;
+        if (config.objfmt == OBJ_ELF && (config.flags3 & CFG3pic) &&
+            (s.Sclass == SC.comdat || s.Sclass == SC.comdef || s.Sclass == SC.extern_ || (s.Sclass == SC.global && !(config.flags3 & CFG3pie))))
+            return none;
+    }
+    const long off = cast(long)cast(int)g.a + cast(long)cast(int)i.c;
+    const n = tyBytes(i.ty);
+    if (off < 0 || off + n > *cast(const(uint)*)p) return none;
+    ulong bits = 0;
+    foreach (k; 0 .. n) bits |= cast(ulong)p[uint.sizeof + off + k] << (8 * k);
+    return konst(i.ty, bits);
+}
+
 uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i32 || ty == Ty.f32) ? 4 : 8; }
 
 /// May the store k write what a load of `size` bytes at base + off reads?
@@ -2269,6 +2294,17 @@ void gvnLicm()
             // a scaled index is the second operand of an address
             if (op == Op.add && ins[i.a].op == Op.shl && ins[i.b].op != Op.shl) { const t = i.a; i.a = i.b; i.b = t; }
             if (hcount > (1 << (HBITS - 1))) hashReset();
+            if ((op == Op.load || op == Op.store) && ins[i.a].op == Op.add && isConst(ins[i.a].b) && ins[i.a].ty == Ty.i64)
+            {   // a constant added to the address goes into the offset
+                const long k = cast(long)constVal(ins[i.a].b) + cast(int)i.c;
+                if (k == cast(int)k) { i.a = resolve(ins[i.a].a); i.c = cast(uint)cast(int)k; }
+            }
+            if (op == Op.load && ins[i.a].op == Op.globaddr)
+            {   // a load from an immutable table whose bytes are known
+                const c = tableLoad(v);
+                if (c != none) { i = &ins[v]; i.op = Op.copy; i.a = c; continue; }
+                i = &ins[v];
+            }
             if (op == Op.load && !kernNoLoadCse)
             {   // a load of what an earlier load read
                 uint h = hashKey(Op.load, i.ty, i.a, 0x10AD, i.c);

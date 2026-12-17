@@ -915,6 +915,14 @@ bool hasPhiMoves(uint from, uint to)
 }
 
 /// The block emits no code but its (fused) compare and branch
+/// Whether calls are still left once the passes ran (folding can remove all of them, such as bounds checks)
+void callsLeft()
+{
+    if (!hasCalls) return;
+    foreach (v; order[]) if (v != none && (ins[v].op == Op.call || ins[v].op == Op.tlsaddr)) return;
+    hasCalls = false;
+}
+
 bool testOnly(uint b)
 {
     foreach (p; bStart[b] .. bEnd[b])
