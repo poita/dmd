@@ -689,13 +689,38 @@ uint readVar(uint var, uint blk)
     return readVarRec(var, blk);
 }
 
+private __gshared uint rvDepth;         // readVarRec calls under way through one predecessor
+
+private bool singlePredCycle(uint var, uint blk)
+{
+    uint x = edges[B[blk].predHead].from;
+    foreach (_; 0 .. B.n)
+    {
+        if (x == blk) return true;
+        if (curdef[x * nvar + var] != none || !B[x].sealed || B[x].npred != 1) return false;
+        x = edges[B[x].predHead].from;
+    }
+    return false;
+}
+
 private uint readVarRec(uint var, uint blk)
 {
     uint val;
     if (!B[blk].sealed)
         val = newPhi(blk, var);                         // incomplete: operands are added when the block is sealed
     else if (B[blk].npred == 1)
-        val = readVar(var, edges[B[blk].predHead].from);
+    {
+        /* a cycle of blocks with one predecessor each, none defining var, is not reached (a constant
+         * condition took away the way in): any value does there. Looked for only in long chains.
+         */
+        if (rvDepth >= 64 && singlePredCycle(var, blk)) val = konst(varTy[var], 0);
+        else
+        {
+            rvDepth++;
+            val = readVar(var, edges[B[blk].predHead].from);
+            rvDepth--;
+        }
+    }
     else if (B[blk].npred == 0)
         val = B[blk].ghost != none ? readVar(var, B[blk].ghost)     // not reached: as where it would have come from
                                    : konst(varTy[var], 0);          // read of an uninitialised variable
