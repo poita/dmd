@@ -28,7 +28,7 @@ private __gshared
 }
 
 __gshared uint unrollMaxTrips = 16;    // DMD_KERN_UNROLLTRIPS
-__gshared uint unrollMaxIns = 384;      // DMD_KERN_UNROLLINS
+__gshared uint unrollMaxIns = 512;      // DMD_KERN_UNROLLINS
 __gshared bool unrollNoDiscount;        // DMD_KERN_UNROLLNODISC: count what folds once the counter is constant
 shared static this()
 {

@@ -203,6 +203,14 @@ void layout()
         {   // a compare whose only use is the branch of its block is emitted with the branch
             const c = blk.cond;
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi) ins[c].fl |= Ffused;
+            // a branch on one bit (x & 2^k) tests the bit
+            auto a = &ins[c];
+            if (fuseTests && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
+                !(a.fl & (Fhoisted | Ffused)) && !isVirtual(ins[a.a].op))
+            {
+                const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+                if (m && !(m & (m - 1))) a.fl |= Ffused;
+            }
         }
         // (x & constant) compared with zero: the compare tests the bits
         if (fuseTests) foreach (v; blk.first .. blk.last)

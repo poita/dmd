@@ -1460,7 +1460,17 @@ void emit()
             {
                 const c = blk.cond;
                 JC jc;
-                if (ins[c].fl & Ffused) jc = emitCmp(c, true);
+                if (ins[c].op == Op.and && (ins[c].fl & Ffused))
+                {   // one bit: tbnz, or tst and b.ne
+                    const w = ins[c].ty == Ty.i64;
+                    const x = gp(ins[c].a, TA);
+                    const ulong m = w ? constVal(ins[c].b) : cast(uint)constVal(ins[c].b);
+                    ubyte bit = 0;
+                    while (!((m >> bit) & 1)) bit++;
+                    if (useTbz) jc = JC(4, 0, cast(ubyte)x, w, bit);
+                    else { logImm(3, w, ZR, x, m); jc = JC(0, 1); }
+                }
+                else if (ins[c].fl & Ffused) jc = emitCmp(c, true);
                 else jc = JC(2, 0, cast(ubyte)gp(c, TA), false);
                 const tMoves = hasPhiMoves(bi, blk.s0);
                 if (!tMoves)
