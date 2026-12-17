@@ -310,6 +310,12 @@ uint konst(ubyte ty, ulong val)
     if (ty == Ty.i32 || ty == Ty.f32) val &= 0xFFFF_FFFF; else if (ty == Ty.i16) val &= 0xFFFF; else if (ty == Ty.i8) val &= 0xFF;
     return pure_(Op.konst, ty, cast(uint)val, cast(uint)(val >> 32), 0);
 }
+/// Whether x and y are the same value: the same instruction or equal constants
+bool sameValue(uint x, uint y)
+{
+    x = resolve(x); y = resolve(y);
+    return x == y || (isConst(x) && isConst(y) && ins[x].ty == ins[y].ty && constVal(x) == constVal(y));
+}
 bool isConst(uint v) { pragma(inline, true); return ins[v].op == Op.konst; }
 ulong constVal(uint v) { pragma(inline, true); return ins[v].a | (cast(ulong)ins[v].b << 32); }
 long sconstVal(uint v)
@@ -1977,6 +1983,7 @@ bool ifConvert()
             auto i = &ins[p];
             if (i.op != Op.phi) continue;
             const vt = phiops[i.a + kt], vf = phiops[i.a + kf];
+            if (sameValue(vt, vf)) { i.op = Op.copy; i.a = resolve(vt); continue; }   // (the same either way)
             i.op = Op.sel; i.a = vt; i.b = vf; i.c = c;
             if (haveFloorConv) fuseFloor(p);
             i.fl |= Fhoisted; blockOf[p] = x; hoistNext[p] = none;
@@ -2220,6 +2227,7 @@ private uint foldedValue(uint v)
         if (x == mask && op == Op.and) return b;
         return none;
     }
+    if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
     if (op == Op.sext || op == Op.zext)
         return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))

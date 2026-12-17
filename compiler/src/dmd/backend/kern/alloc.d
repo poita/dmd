@@ -142,6 +142,21 @@ bool producesValue(ref Ins i)
     }
 }
 
+/// (x >> k) & 2^b tested for a branch: the shift goes into the bit number (AArch64 tbz)
+void fuseBitShift(uint and_, uint bi)
+{
+    auto a = &ins[and_];
+    const sh = a.a;
+    auto s = &ins[sh];
+    if ((s.op != Op.shr && s.op != Op.sar) || s.ty != a.ty || !isConst(s.b) || uses[sh] != 1 || blockOf[sh] != bi ||
+        (s.fl & (Fhoisted | Ffused)) || isVirtual(ins[s.a].op)) return;
+    const width = a.ty == Ty.i64 ? 64 : 32;
+    const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+    uint bit = 0;
+    while (!((m >> bit) & 1)) bit++;
+    if (bit + constVal(s.b) < width) s.fl |= Ffused;
+}
+
 private __gshared Vec!uint extUses;     // per instruction: uses as an extended index
 
 /// Decide what is folded into its user, lay the blocks out in reverse postorder and number the instructions
@@ -211,10 +226,12 @@ void layout()
             foreach (v; blk.first .. blk.last)
             {
                 auto i = &ins[v];
-                if (!(i.fl & Flive) || !addrOnly(v)) continue;
-                uint x = i.b;
-                if (ins[x].op == Op.shl && (ins[x].fl & Ffused)) x = ins[x].a;
-                if ((ins[x].op == Op.sext || ins[x].op == Op.zext) && ins[x].c == 32) extUses[x]++;
+                if (!(i.fl & Flive)) continue;
+                // (each user once: a scaling shift is one use of the extension however many addresses share it)
+                uint x = none;
+                if (i.op == Op.shl && (i.fl & Ffused)) x = i.a;
+                else if (addrOnly(v) && ins[i.b].op != Op.shl) x = i.b;
+                if (x != none && (ins[x].op == Op.sext || ins[x].op == Op.zext) && ins[x].c == 32) extUses[x]++;
             }
         }
         foreach (ri; 0 .. rpoList.n)
@@ -244,7 +261,7 @@ void layout()
                 !(a.fl & (Fhoisted | Ffused)) && !isVirtual(ins[a.a].op))
             {
                 const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
-                if (m && !(m & (m - 1))) a.fl |= Ffused;
+                if (m && !(m & (m - 1))) { a.fl |= Ffused; fuseBitShift(c, bi); }
             }
         }
         // (x & constant) compared with zero: the compare tests the bits
@@ -254,7 +271,12 @@ void layout()
             if (c.op != Op.cmp || !(c.fl & Flive) || (c.fl & Fhoisted) || (c.c != Cond.eq && c.c != Cond.ne) || (c.ty != Ty.i32 && c.ty != Ty.i64)) continue;
             if (!isConst(c.b) || constVal(c.b) != 0) continue;
             auto a = &ins[c.a];
-            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi) a.fl |= Ffused;
+            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
+            {
+                a.fl |= Ffused;
+                const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+                if (m && !(m & (m - 1))) fuseBitShift(c.a, bi);
+            }
         }
         // a compare whose only use is a select is emitted with it
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h])

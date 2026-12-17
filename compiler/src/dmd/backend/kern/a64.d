@@ -179,6 +179,17 @@ void symAddr(uint d, void* sym, long off, bool descriptor = false)
 }
 
 /// Load or store register rt (a floating point register if fp) of 1 << szlog bytes
+/// The register and bit number tested by (x & 2^b), or ((x >> k) & 2^b) with the shift folded in
+uint bitOf(uint and_, out ubyte bit)
+{
+    auto a = &ins[and_];
+    const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+    while (!((m >> bit) & 1)) bit++;
+    auto sh = &ins[a.a];
+    if ((sh.op == Op.shr || sh.op == Op.sar) && (sh.fl & Ffused)) { bit += cast(ubyte)constVal(sh.b); return gp(sh.a, TA); }
+    return gp(a.a, TA);
+}
+
 /// The option field of a register offset for index extension ext: lsl, uxtw, sxtw
 uint extOpt(ubyte ext) { return ext == 0 ? 0x6000 : ext == 1 ? 0x4000 : 0xC000; }
 
@@ -256,6 +267,14 @@ uint gp(uint v, uint scratch)
     }
     if (i.fl & Ffused)
     {
+        if (i.op == Op.shr || i.op == Op.sar)
+        {   // a shift folded into a bit test, used on its own
+            const a = gp(i.a, scratch);
+            const w = i.ty == Ty.i64;
+            const n = cast(uint)constVal(i.b);
+            w32((i.op == Op.shr ? (w ? 0xD340FC00 : 0x53007C00) : (w ? 0x9340FC00 : 0x13007C00)) | (n << 16) | (a << 5) | scratch);
+            return scratch;
+        }
         if (i.op == Op.sext || i.op == Op.zext)
         {   // an extended index used on its own
             const a = gp(i.a, scratch);
@@ -404,14 +423,13 @@ JC emitCmp(uint v, bool forBranch)
     const signed = cond >= Cond.lt && cond <= Cond.ge;
     if (ins[i.a].op == Op.and && (ins[i.a].fl & Ffused))
     {   // test bits
-        const x = gp(ins[i.a].a, TA);
         const ulong mask = w ? constVal(ins[i.a].b) : cast(uint)constVal(ins[i.a].b);
         if (forBranch && useTbz && mask && !(mask & (mask - 1)))
         {
-            ubyte bit = 0;
-            while (!((mask >> bit) & 1)) bit++;
+            ubyte bit; const x = bitOf(i.a, bit);
             return JC(cond == Cond.eq ? 3 : 4, 0, cast(ubyte)x, w, bit);
         }
+        const x = gp(ins[i.a].a, TA);
         if (!logImm(3, w, ZR, x, mask))
         {
             movImm(TB, mask);
@@ -1482,12 +1500,9 @@ void emit()
                 if (ins[c].op == Op.and && (ins[c].fl & Ffused))
                 {   // one bit: tbnz, or tst and b.ne
                     const w = ins[c].ty == Ty.i64;
-                    const x = gp(ins[c].a, TA);
                     const ulong m = w ? constVal(ins[c].b) : cast(uint)constVal(ins[c].b);
-                    ubyte bit = 0;
-                    while (!((m >> bit) & 1)) bit++;
-                    if (useTbz) jc = JC(4, 0, cast(ubyte)x, w, bit);
-                    else { logImm(3, w, ZR, x, m); jc = JC(0, 1); }
+                    if (useTbz) { ubyte bit; const x = bitOf(c, bit); jc = JC(4, 0, cast(ubyte)x, w, bit); }
+                    else { logImm(3, w, ZR, gp(ins[c].a, TA), m); jc = JC(0, 1); }
                 }
                 else if (ins[c].fl & Ffused) jc = emitCmp(c, true);
                 else jc = JC(2, 0, cast(ubyte)gp(c, TA), false);
