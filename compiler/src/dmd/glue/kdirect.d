@@ -31,7 +31,7 @@ import dmd.tokens;
 import dmd.typesem : size, toBasetype, nextOf, isZeroInit, equivalent, alignsize, isUnsigned, isIntegral;
 import dmd.funcsem : needsClosure, isVirtual;
 import dmd.expressionsem : toInteger;
-import dmd.dsymbolsem : toAlias;
+import dmd.dsymbolsem : toAlias, isPOD;
 import dmd.glue : totym;
 import dmd.glue.toir : IRState, intrinsic_op, retStyle;
 import dmd.glue.tocsym : toSymbol, toSrcpos;
@@ -43,6 +43,7 @@ import dmd.backend.cc;
 import dmd.backend.cdef;
 import dmd.backend.symbol : Symbol, symbol_add;
 import dmd.backend.ty;
+import dmd.backend.rtlsym : getRtlsym, RTLSYM;
 import dmd.backend.type : type, type_alignsize;
 import dmd.backend.kern.ssa;
 import dmd.backend.kern.lower : kernEnabled, kernDirectBegin, kernAccess, kernAddressTaken, kernCopied,
@@ -224,7 +225,7 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
         foreach (v; *fd.parameters)
         {
             if (v.storage_class & STC.lazy_) return "lazy parameter";
-            if (!v.isReference() && !valueTypeOk(v.type, false)) return "parameter type";
+            if (!v.isReference() && !valueTypeOk(v.type, false)) { if (whyOn()) fprintf(stderr, "KPTYPE %s\n", v.type.toChars()); return "parameter type"; }
             if (v.inClosure || v.inAlignSection) return "parameter in closure";
         }
     return null;
@@ -259,7 +260,8 @@ bool structOk(Type t)
     auto ts = t.toBasetype().isTypeStruct();
     if (!ts) return false;
     auto sd = ts.sym;
-    if (sd.sizeok != Sizeok.done || sd.isNested() || sd.postblit || sd.dtor || sd.hasCopyCtor || sd.hasMoveCtor ||
+    // (a nested struct's context pointer is a field: copying it is a copy of its bytes)
+    if (sd.sizeok != Sizeok.done || sd.postblit || sd.dtor || sd.hasCopyCtor || sd.hasMoveCtor ||
         sd.alignment.isPack() || sd.structsize == 0 || sd.structsize > 64)
         return false;
     // the fields: plain values, at their natural places
@@ -267,6 +269,13 @@ bool structOk(Type t)
         if (!(scalarOk(v.type) || v.type.toBasetype().ty == Tarray || structOk(v.type)))
             return false;
     return true;
+}
+
+/// A struct that is not POD (a nested one): passed by the address of a copy
+bool nonPod(Type t)
+{
+    auto ts = t.toBasetype().isTypeStruct();
+    return ts && !ts.sym.isPOD();
 }
 
 bool valueTypeOk(Type t, bool voidOk)
@@ -404,6 +413,15 @@ struct Direct
                 return true;
             case STMT.Scope:
                 return check(s.isScopeStatement().statement);
+            case STMT.UnrolledLoop:
+            {   // static foreach and foreach over a sequence: each copy of the body continues to the next
+                brkOpen++; contOpen++;
+                bool ok = true;
+                foreach (s2; s.isUnrolledLoopStatement().statements[])
+                    if (!check(s2)) { ok = false; break; }
+                brkOpen--; contOpen--;
+                return ok;
+            }
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -462,8 +480,10 @@ struct Direct
                 return contOpen > 0 || no("continue outside loop");
             case STMT.Import:
                 return true;
+            case STMT.Throw:
+                return check(s.isThrowStatement().exp, false);
             default:
-                return no("statement");
+                { if (whyOn()) fprintf(stderr, "KSTMT %d\n", cast(int)s.stmt); return no("statement"); }
         }
     }
     uint brkOpen, contOpen, switchesOpen;   // (check: enclosing break and continue targets, switches)
@@ -773,6 +793,7 @@ struct Direct
     bool checkStructLit(StructLiteralExp sle)
     {
         if (!structOk(sle.type)) return no("struct literal type");
+        if (sle.sd.isNested()) return no("nested struct literal");
         if (sle.useStaticInit || sle.origin !is sle) return no("struct literal init");
         auto sd = sle.sd;
         if (!sle.elements || sle.elements.length != sd.fields.length) return no("struct literal elements");
@@ -900,6 +921,10 @@ struct Direct
                 foreach (s2; s.isCompoundStatement().statements[]) scanS(s2);
                 break;
             case STMT.Scope: scanS(s.isScopeStatement().statement); break;
+            case STMT.Throw: scanE(s.isThrowStatement().exp); break;
+            case STMT.UnrolledLoop:
+                foreach (s2; s.isUnrolledLoopStatement().statements[]) scanS(s2);
+                break;
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -1197,6 +1222,23 @@ struct Direct
             case STMT.Scope:
                 lowerS(s.isScopeStatement().statement);
                 break;
+            case STMT.UnrolledLoop:
+            {
+                const x = newBlock();
+                foreach (s2; s.isUnrolledLoopStatement().statements[])
+                {
+                    if (!s2) continue;
+                    const c = newBlock();
+                    loops ~= Loop(x, c);
+                    lowerS(s2);
+                    loops.pop();
+                    jumpTo(c);
+                    sealBlock(c); startBlock(c);
+                }
+                jumpTo(x);
+                sealBlock(x); startBlock(x);
+                break;
+            }
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -1358,6 +1400,25 @@ struct Direct
                 break;
             case STMT.Import:
                 break;
+            case STMT.Throw:
+            {   // a call of the runtime's throw, which does not return (as s2ir)
+                V x = value(s.isThrowStatement().exp);
+                if (bailed) return;
+                auto sf = getRtlsym(config.ehmethod == EHmethod.EH_DWARF ? RTLSYM.THROWDWARF : RTLSYM.THROWC);
+                const pbase = paramTmp.n;
+                CallArg a;
+                a.pre.lo = val(x.lo); a.ety = TYnptr; a.psize = 8; a.alsize = 8;
+                paramTmp.push(a);
+                CallDesc cd;
+                cd.sf = sf; cd.tyf = sf.Stype.Tty;
+                cd.rty = TYvoid; cd.rti = ti(Type.tvoid);
+                callCore(cd, pbase);
+                if (bailed) return;
+                endBlock();
+                B[cur].term = Term.exit;
+                deadBlock();
+                break;
+            }
             default:
                 bail("direct: statement");
                 break;
@@ -2214,6 +2275,17 @@ struct Direct
             {
                 const lv = lvalue(arg);
                 a.pre.lo = lv.si != none ? joinAddr(Addr(frameAddr(lv.si, 0), lv.off)) : joinAddr(lv.a);
+                a.ety = TYnptr;
+                a.psize = 8; a.alsize = 8;
+            }
+            else if (nonPod(arg.type))
+            {   // a struct that is not POD (a nested one) is passed as the address of a copy (ISX64REF in e2ir)
+                const x = value(arg);
+                if (bailed) { paramTmp.n = pbase; return r; }
+                LV lv;
+                lv.si = newTemp((ti(arg.type).size + 7) & ~7);
+                write(lv, x, arg.type);
+                a.pre.lo = frameAddr(lv.si, 0);
                 a.ety = TYnptr;
                 a.psize = 8; a.alsize = 8;
             }
