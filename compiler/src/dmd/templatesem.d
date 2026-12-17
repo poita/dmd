@@ -8344,7 +8344,7 @@ void feStatEnd(ulong t0, TemplateDeclaration td, FuncDeclaration f, Objects* tia
     import dmd.common.outbuffer : OutBuffer;
     const dt = feNow() - t0;
     feDepth--;
-    
+
     OutBuffer b;
     b.printf("%p %p|", cast(void*)td, cast(void*)f);
     if (tiargs) foreach (o; *tiargs)
@@ -8395,7 +8395,7 @@ private void feCharge(ulong now)
 
 void feEnter(TemplateInstance ti, ubyte kind)
 {
-    
+
     const now = feNow();
     feCharge(now);
     void* key = ti.tempdecl ? cast(void*)ti.tempdecl : cast(void*)ti;
@@ -8454,6 +8454,16 @@ private struct DeduceEntry
 }
 private __gshared DeduceEntry*[const(char)[]] deduceCache;
 private __gshared ubyte[void*] deduceTdOk;      // 1: cacheable template, 2: not
+
+/// Forget the deduction cache and the FESTAT tables (for deinitializeDMD):
+/// they hold declarations of the current session
+public void deinitializeDeduceCache()
+{
+    deduceCache = null;
+    deduceTdOk = null;
+    feSeen = null;
+    feProf = null;
+}
 __gshared ulong deduceHits, deduceMisses, deduceUncacheable;
 
 private bool deduceTdCacheable(TemplateDeclaration td)
@@ -8702,7 +8712,7 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     deduceMisses++;
     const key = b[].idup;
     auto de = new DeduceEntry;
-    void record(const(char)* m, Loc l)
+    void record(const(char)* m, Loc l = Loc.initial)
     {
         de.msgs ~= m;
         de.locs ~= l;
@@ -8712,7 +8722,10 @@ private MATCHpair deduceCached(TemplateDeclaration td, TemplateInstance ti, Scop
     const e0 = global.errors, g0 = global.gaggedErrors, d0 = global.deprecations, w0 = global.warnings,
         gd0 = global.gaggedDeprecations;
     const f0 = fd;
-    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, errorHelper ? &record : null);
+    scope void delegate(const(char)*, Loc argloc = Loc.initial) scope rec = null;
+    if (errorHelper)
+        rec = cast(typeof(rec)) &record;
+    MATCHpair x = td.deduceFunctionTemplateMatch(ti, sc, fd, tthis, argumentList, rec);
     if (global.errors != e0 || global.gaggedErrors != g0 || global.deprecations != d0 || global.warnings != w0 ||
         global.gaggedDeprecations != gd0 || (fd && fd.errors) || f0.errors)
         return x;

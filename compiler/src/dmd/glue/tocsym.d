@@ -542,7 +542,7 @@ Symbol* toSymbol(Dsymbol s)
                                  frameRefsBlock(fd) ||
                                  (fd.isVirtual() && !fd.isFinalFunc())))
                 { }
-                else if (fd.calledDirectly || !(){ import dmd.inline : kernelInlining; return kernelInlining(); }())
+                else if (fd.calledDirectly || !kernelInlining())
                     f.Fflags |= Finline;    // inline this function if possible
                     // (with the kernel, only one a call names: keeping a body costs time)
             }
@@ -1057,8 +1057,23 @@ private bool frameRefsBlock(FuncDeclaration fd)
     import dmd.inline : frameRefsBlockBackend;
     if (!fd.hasNestedFrameRefs())
         return false;
-    import dmd.inline : kernelInlining;
     if (!kernelInlining())
         return true;
     return frameRefsBlockBackend(fd);
+}
+
+/// Returns: true if the backend kernel does most of the inlining, the front end only what the
+/// kernel cannot (not with -profile, whose output depends on which calls are inlined;
+/// DMD_KERN_OLDINLINE=1 keeps the old division of the work)
+public bool kernelInlining()
+{
+    import core.stdc.stdlib : getenv;
+    import dmd.backend.kern.lower : kernEnabled;
+    import dmd.dmdparams : driverParams;
+    import dmd.globals : global;
+    __gshared int on = -1;
+    if (on < 0)
+        on = driverParams.optimize && kernEnabled(true) && !global.params.trace &&
+            getenv("DMD_KERN_OLDINLINE") is null;
+    return on != 0;
 }

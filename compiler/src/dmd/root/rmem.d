@@ -388,7 +388,13 @@ private void profDump() nothrow
             auto ti = cast(TypeInfo) profTi[i];
             const(char)[] n = "?";
             if (auto tc = cast(TypeInfo_Class) ti) n = tc.name;
-            else if (auto ts = cast(TypeInfo_Struct) ti) n = ts.mangledName;
+            else if (auto ts = cast(TypeInfo_Struct) ti)
+            {
+                static if (__traits(hasMember, TypeInfo_Struct, "mangledName"))
+                    n = ts.mangledName;  // newer druntime
+                else
+                    n = ts.name;
+            }
             else n = typeid(ti).name;
             printf("ALLOC %10llu %8llu %.*s\n", profBytes[i], profCount[i], cast(int) n.length, n.ptr);
         }

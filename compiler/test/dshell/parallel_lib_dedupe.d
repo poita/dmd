@@ -35,9 +35,10 @@ int main()
 
     const nm = execute(["nm", Vars.LIB]);
     assert(nm.status == 0, nm.output);
-    // `twice!int` mangles to _D4tmpl__T5twiceTiZQjFNaNbNiNfiZi
+    // `twice!int` mangles to _D4tmpl__T5twiceTiZQjFNaNbNiNfiZi (Mach-O also has its
+    // `.eh` unwind label, named after the function, in a section of its own)
     const definitions = nm.output.splitter('\n')
-        .count!(line => line.canFind("tmpl__T5twiceTiZQj") &&
+        .count!(line => line.canFind("tmpl__T5twiceTiZQj") && !line.canFind(".eh") &&
                         (line.canFind(" T ") || line.canFind(" W ") || isMachOCoalesced(line)));
     if (definitions != 1)
     {

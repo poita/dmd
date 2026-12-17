@@ -78,21 +78,6 @@ public void inlineScanPragmaInline(Module m, ErrorSink eSink)
 /// `pragma(inline, true)` ones), leaving the rest to the backend kernel's inliner
 public __gshared bool feInlineNestedOnly;
 
-/// Returns: true if the backend kernel does most of the inlining, the front end only what the
-/// kernel cannot (not with -profile, whose output depends on which calls are inlined;
-/// DMD_KERN_OLDINLINE=1 keeps the old division of the work)
-public bool kernelInlining()
-{
-    import core.stdc.stdlib : getenv;
-    import dmd.backend.kern.lower : kernEnabled;
-    import dmd.dmdparams : driverParams;
-    __gshared int on = -1;
-    if (on < 0)
-        on = driverParams.optimize && kernEnabled(true) && !global.params.trace &&
-            getenv("DMD_KERN_OLDINLINE") is null;
-    return on != 0;
-}
-
 /// Returns: true if `fd` reaches the frame of a function it is nested in, directly or
 /// through the aggregates it is a member of
 public bool reachesOuterFrame(FuncDeclaration fd)
@@ -3386,26 +3371,8 @@ Lno:
 /// The functions a call was inlined into, and the functions enclosing them
 private __gshared bool[void*] inlinedInto;
 
-/// The functions that have a function nested in them, directly or deeper, or in code inlined into them
-private __gshared bool[void*] declaresNested;
-
-/// Records that `nested` is declared inside the functions around it
-public void noteNestedFunction(FuncDeclaration nested)
-{
-    for (Dsymbol p = nested.toParent2(); p; p = p.toParent2())
-        if (auto f = p.isFuncDeclaration())
-        {
-            if (cast(void*)f in declaresNested)
-                break;              // the ones around it are recorded already
-            declaresNested[cast(void*)f] = true;
-        }
-}
-
-/// Returns: whether a function may be nested in `fd` or in code inlined into it
-public bool declaresNestedFunction(FuncDeclaration fd)
-{
-    return (cast(void*)fd in declaresNested) !is null;
-}
+public import dmd.nestedfunc : noteNestedFunction, declaresNestedFunction;
+import dmd.nestedfunc : noteDeclaresNested;
 
 /***********************************************************
  * Find, without analyzing it, whether the body of a function may have a
@@ -3567,7 +3534,7 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
         {
             inlinedInto[cast(void*)f] = true;
             if (nestedToo)
-                declaresNested[cast(void*)f] = true;    // (its body comes with what it declares)
+                noteDeclaresNested(f);    // (its body comes with what it declares)
         }
 
     /* A function literal outside any function can still be called from other
@@ -3581,14 +3548,18 @@ private void expandInline(CallExp ecall, FuncDeclaration fd, FuncDeclaration par
         parent.inlinedNestedCallees.push(fd);
     }
     /* What was inlined into `fd` comes along with its body, and with it the offsets
-     * into the frames of the functions enclosing those callees
+     * into the frames of the functions enclosing those callees. Not for the functions
+     * nested in `fd` itself: their code reaches fd's variables, which inlining fd
+     * makes variables of `parent`, not fd's frame.
      */
     if (fd.inlinedNestedCallees && fd !is parent)
     {
-        if (!parent.inlinedNestedCallees)
-            parent.inlinedNestedCallees = new FuncDeclarations();
         foreach (g; *fd.inlinedNestedCallees)
         {
+            if (g.toParent2() is fd)
+                continue;
+            if (!parent.inlinedNestedCallees)
+                parent.inlinedNestedCallees = new FuncDeclarations();
             bool have = false;
             foreach (h; *parent.inlinedNestedCallees)
                 if (h is g)
@@ -3895,10 +3866,13 @@ private bool onlyOneAssign(VarDeclaration v, FuncDeclaration fd) @trusted
 /// inlined into a caller of any size, and for more of them into loops
 private bool registersToSpare()
 {
-    import dmd.backend.arm.lir : newCodegenEnabled;
     import dmd.target : target;
-    return target.isAArch64 && newCodegenEnabled();
+    return target.isAArch64 && newCodegenOn;
 }
+
+/// Whether the AArch64 LIR code generator is on, set by the compiler driver before
+/// inlining (kept out of this module so that the front end library needs no backend)
+public __gshared bool newCodegenOn;
 
 /// Whether call `e` is given a function literal as an argument
 private bool givenLiteral(CallExp e)

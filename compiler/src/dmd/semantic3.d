@@ -1949,23 +1949,31 @@ private Expression rtInfoInstance(AggregateDeclaration ad)
  * Returns: a copy of the value of object.rtinfoNoPointers, or null to instantiate
  * RTInfo.
  */
+private __gshared int rtiKnown = -1;    // RTInfo checked to be the template above
+private __gshared Expression rtiValue;  // object.rtinfoNoPointers
+
+/// Forget the RTInfo shortcut state of the current session (for deinitializeDMD)
+public void deinitializeRTInfoShortcut()
+{
+    rtiKnown = -1;
+    rtiValue = null;
+}
+
 private Expression rtInfoNoPointers(AggregateDeclaration ad)
 {
-    __gshared int known = -1;       // RTInfo checked to be the template above
-    __gshared Expression value;     // object.rtinfoNoPointers
-    if (known < 0)
+    if (rtiKnown < 0)
     {
         import core.stdc.stdlib : getenv;
         checkRTInfoShortcut = getenv("DMD_RTINFOCHECK") !is null;
-        known = 0;
+        rtiKnown = 0;
         if (getenv("DMD_NORTINFOSHORTCUT"))
             return null;
-        value = druntimeNoPointers(Type.rtinfo);
-        known = value !is null;
+        rtiValue = druntimeNoPointers(Type.rtinfo);
+        rtiKnown = rtiValue !is null;
         if (checkRTInfoShortcut)
-            fprintf(stderr, "RTINFO shortcut %d\n", known);
+            fprintf(stderr, "RTINFO shortcut %d\n", rtiKnown);
     }
-    if (!known)
+    if (!rtiKnown)
         return null;
     auto sd = ad.isStructDeclaration();
     if (!sd || sd.isUnionDeclaration() || sd.type.ty != Tstruct)
@@ -1977,7 +1985,7 @@ private Expression rtInfoNoPointers(AggregateDeclaration ad)
     foreach (w; data[])
         if (w)
             return null;
-    return value.copy();
+    return rtiValue.copy();
 }
 
 /* Returns: the value of object.rtinfoNoPointers if `td` is druntime's RTInfo

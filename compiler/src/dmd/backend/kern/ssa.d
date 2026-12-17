@@ -108,13 +108,17 @@ struct Edge { uint from, next; }
 
 enum uint none = uint.max;
 
+/// pragma(inline, true) on functions with loops or a lone `if` is an error
+/// (not a warning) in old host compilers such as the dmd 2.079 bootstrap.
+enum kernForceInline = __VERSION__ >= 2100;
+
 /// Growable array, never shrunk, so that there is no allocation in the steady state
 struct Vec(T)
 {
   nothrow: @nogc:
     T* p; uint n, cap;
     ref T opIndex(size_t i) { pragma(inline, true); return p[i]; }
-    uint push(T v) { pragma(inline, true); if (n == cap) grow(n + 1); p[n] = v; return n++; }
+    uint push(T v) { static if (kernForceInline) pragma(inline, true); if (n == cap) grow(n + 1); p[n] = v; return n++; }
     void grow(uint need)
     {
         cap = cap ? cap * 2 : 1024;
@@ -234,11 +238,11 @@ bool isVirtual(Op op) { pragma(inline, true); return op == Op.konst || op == Op.
 
 // ---------------------------------------------------------------- instruction creation
 
-uint resolve(uint v) { pragma(inline, true); while (v != none && ins[v].op == Op.copy) v = ins[v].a; return v; }
+uint resolve(uint v) { static if (kernForceInline) pragma(inline, true); while (v != none && ins[v].op == Op.copy) v = ins[v].a; return v; }
 
 uint emitRaw(Op op, ubyte ty, uint a, uint b, uint c, ushort fl = 0)
 {
-    pragma(inline, true);
+    static if (kernForceInline) pragma(inline, true);
     const v = ins.push(Ins(op, ty, fl, a, b, c));
     blockOf.push(cur);
     if (dbgLines) lineOf.push(curLine);

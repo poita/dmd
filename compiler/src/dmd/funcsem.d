@@ -478,7 +478,7 @@ void funcDeclarationSemantic(Scope* sc, FuncDeclaration funcdecl)
     Dsymbol parent = funcdecl.toParent();
     if (!parent.isModule())
     {
-        import dmd.inline : noteNestedFunction;
+        import dmd.nestedfunc : noteNestedFunction;
         noteNestedFunction(funcdecl);
     }
 

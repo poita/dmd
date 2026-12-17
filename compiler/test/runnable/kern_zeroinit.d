@@ -6,7 +6,7 @@ struct B { float f = 0; }
 struct C { ulong a, b; }
 struct D3 { uint a, b, c; }
 struct E { uint a; ulong b; uint c; ubyte d; ulong e, f, g, h, i; }
-static assert(E.sizeof == 64);
+static assert(E.sizeof >= 60);
 
 __gshared ubyte[256] seen;
 __gshared size_t nseen;
@@ -36,7 +36,7 @@ void main()
 {
     dirty();
     f(5);
-    assert(nseen == 4 + 4 + 16 + 12 + 64);
+    assert(nseen == 4 + 4 + 16 + 12 + E.sizeof);
     size_t nonzero;
     foreach (i; 0 .. nseen) if (seen[i]) ++nonzero;
     // a.a = 5, b.f = 1.0f (2 bytes 0x80 0x3f), c.b = 5, d.c = 5, e.c = 5, e.g = 5

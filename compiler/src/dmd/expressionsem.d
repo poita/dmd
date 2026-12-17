@@ -7777,18 +7777,21 @@ private extern (C++) final class ExpressionSemanticVisitor : Visitor
                     noteCallee(sc, exp.f);
                 if (sc.func && !sc.func.callsFeInlinable)
                 {
-                    import dmd.inline : noteCall;
-                    noteCall(sc.func, exp.f);
+                    import dmd.nestedfunc : noteCallHook;
+                    if (noteCallHook)
+                        noteCallHook(sc.func, exp.f);
                 }
             }
             else if (sc.func && !sc.func.callsFeInlinable)
             {
                 // a function the inliner finds once the call is optimized: `(cast(T) &f)(...)`, a literal
-                import dmd.inline : noteCall;
+                import dmd.nestedfunc : noteCallHook;
+                static void noCall(FuncDeclaration, FuncDeclaration) {}
+                auto noteCall = noteCallHook ? noteCallHook : &noCall;
                 Expression e1 = exp.e1;
                 if (auto pe = e1.isPtrExp())
                     e1 = pe.e1;
-                while (auto ce = e1.isCastExp())
+                for (auto ce = e1.isCastExp(); ce; ce = e1.isCastExp())
                     e1 = ce.e1;
                 if (auto ae = e1.isAddrExp())
                     if (auto ve = ae.e1.isVarExp())
@@ -20524,8 +20527,9 @@ package(dmd) Expression fastCallCommit(CallExp exp, Loc e1loc, FuncDeclaration f
             noteCallee(sc, exp.f);
         if (!sc.func.callsFeInlinable)
         {
-            import dmd.inline : noteCall;
-            noteCall(sc.func, exp.f);
+            import dmd.nestedfunc : noteCallHook;
+            if (noteCallHook)
+                noteCallHook(sc.func, exp.f);
         }
     }
     if (ethis)

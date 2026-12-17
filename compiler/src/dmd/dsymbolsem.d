@@ -2336,10 +2336,7 @@ private extern(C++) final class DsymbolSemanticVisitor : Visitor
             }
 
             auto tid = t ? t.isTypeIdentifier() : null;
-            __gshared Identifier autoIdent;
-            if (tid && !autoIdent)
-                autoIdent = Identifier.idPool(Token.toString(TOK.auto_));
-            if (!tid || tid.ident != autoIdent)
+            if (!tid || tid.ident != Identifier.idPool(Token.toString(TOK.auto_)))
                 autoDollarDims = null;
         }
         static bool hasDollarDimension(TypeSArray tsa)

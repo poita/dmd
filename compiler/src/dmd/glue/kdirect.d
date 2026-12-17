@@ -1984,8 +1984,8 @@ struct Direct
             case EXP.string_:
             {   // as StringExp.toElem() has it: the literal's symbol
                 auto se = e.isStringExp();
-                import dmd.glue.e2ir : toStringSymbol;
-                Symbol* si = toStringSymbol(se);
+                import dmd.glue.e2ir : stringExpSymbol;
+                Symbol* si = stringExpSymbol(se);
                 const p = globalAddress(si);
                 if (tb.ty == Tarray)
                 {

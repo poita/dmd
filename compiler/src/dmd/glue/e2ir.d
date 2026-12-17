@@ -670,6 +670,13 @@ bool type_zeroCopy(type* t)
          (t.Ttag.Stype.Ttag.Sstruct.Sflags & STR0size));
 }
 
+/// Same as toStringSymbol(StringExp), under a name that is not overloaded
+/// (the StringExp overload is private; old host compilers reject the call).
+package(dmd.glue) Symbol* stringExpSymbol(StringExp se)
+{
+    return toStringSymbol(se);
+}
+
 /*******************************************************
  * Turn StringExp into Symbol.
  */
