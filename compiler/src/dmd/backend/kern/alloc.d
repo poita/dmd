@@ -273,8 +273,16 @@ void layout()
                 return k.op == Op.mul && k.ty == j.ty && (k.fl & Flive) && !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 &&
                     blockOf[m] == bi && m >= blk.first && m < v && ins[k.a].op != Op.frameaddr && ins[k.b].op != Op.frameaddr;
             }
+            bool shlOk(uint m)
+            {   // a shift by a constant becomes the shifted operand of the add or subtract
+                auto k = &ins[m];
+                return k.op == Op.shl && k.ty == j.ty && isConst(k.b) && constVal(k.b) < (j.ty == Ty.i64 ? 64 : 32) && (k.fl & Flive) &&
+                    !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 && blockOf[m] == bi && m >= blk.first && m < v && !isVirtual(ins[k.a].op);
+            }
             if (j.a != j.b && mulOk(j.b)) ins[j.b].fl |= Ffused;
             else if (j.op == Op.add && j.a != j.b && mulOk(j.a)) ins[j.a].fl |= Ffused;
+            else if (j.a != j.b && shlOk(j.b)) ins[j.b].fl |= Ffused;
+            else if (j.op == Op.add && j.a != j.b && shlOk(j.a)) ins[j.a].fl |= Ffused;
         }
         bStart[bi] = order.n;
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);

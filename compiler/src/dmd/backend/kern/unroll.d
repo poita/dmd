@@ -27,8 +27,17 @@ private __gshared
     Vec!uint predTmp;
 }
 
-enum unrollMaxTrips = 8;
-enum unrollMaxIns = 384;
+__gshared uint unrollMaxTrips = 16;    // DMD_KERN_UNROLLTRIPS
+__gshared uint unrollMaxIns = 384;      // DMD_KERN_UNROLLINS
+__gshared bool unrollNoDiscount;        // DMD_KERN_UNROLLNODISC: count what folds once the counter is constant
+shared static this()
+{
+    import core.stdc.stdlib : getenv, atoi;
+    if (auto e = getenv("DMD_KERN_UNROLLTRIPS")) unrollMaxTrips = atoi(e);
+    if (auto e = getenv("DMD_KERN_UNROLLINS")) unrollMaxIns = atoi(e);
+    unrollNoDiscount = getenv("DMD_KERN_UNROLLNODISC") !is null;
+}
+private __gshared Vec!ubyte counterOnly;   // per instruction: its value depends on the loop counter and constants alone
 enum unrollMaxBlocks = 64;
 
 /// The value of v in the copy being made
@@ -239,6 +248,21 @@ private bool unroll(uint h)
         return no(11);
     // size, and what cannot be copied
     uint count = 0;
+    /* what depends on the counter and constants alone folds in each copy: such arithmetic, and loads
+     * from immutable tables at such addresses, are not counted
+     */
+    counterOnly.setLen(ins.n);
+    bool fixed(uint w)
+    {
+        w = resolve(w);
+        return w == kv || isConst(w) || ins[w].op == Op.globaddr || (!inLoop[blockOf[w]] ? false : counterOnly[w] != 0);
+    }
+    bool table(uint w)
+    {
+        w = resolve(w);
+        if (tableBytes(w)) return true;
+        return ins[w].op == Op.add && (table(ins[w].a) || table(ins[w].b));
+    }
     foreach (k; 0 .. loopBlocks.n)
     {
         const b = loopBlocks[k];
@@ -251,9 +275,13 @@ private bool unroll(uint h)
         {
             if (blockOf[v] != b || ins[v].op == Op.nop || ins[v].op == Op.copy) continue;
             if (!copyable(v)) return no(13);
-            if (!isVirtual(ins[v].op)) n++;
+            const op = ins[v].op;
+            counterOnly[v] = !unrollNoDiscount && op != Op.phi &&
+                ((isPureOp(op) && fixed(ins[v].a) && (!hasB(op) || fixed(ins[v].b)) && (op != Op.sel || fixed(ins[v].c))) ||
+                 (op == Op.load && fixed(ins[v].a) && table(ins[v].a)));
+            if (!isVirtual(op) && !counterOnly[v]) n++;
         }
-        if (blk.term == Term.br || blk.term == Term.sw) n++;
+        if ((blk.term == Term.br || blk.term == Term.sw) && !(blk.term == Term.br && b != h && fixed(blk.cond))) n++;
         count += blk.term == Term.exit ? (n + 3) / 4 : n;   // (a failed check is out of the way)
         // where the body leaves the loop, each copy brings its own values to what is merged there
         if (b != h)

@@ -1139,24 +1139,33 @@ private bool definedOutside(uint v, uint header)
     return B[blockOf[v]].rpo < B[header].rpo;
 }
 
-/// The constant that load v reads from an immutable variable whose bytes the glue kept (Symbol.Sconstdata); none if not one
-uint tableLoad(uint v)
+/// The known bytes (after their count as a uint) of the immutable variable whose address globaddr g is; null if not known
+const(ubyte)* tableBytes(uint g)
 {
     import core.atomic : atomicLoad;
     import dmd.backend.symbol : Symbol;
-    auto i = &ins[v];
-    const g = &ins[i.a];
-    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
-    auto s = cast(Symbol*)cast(size_t)(g.b | (cast(ulong)g.c << 32));
+    const gi = &ins[g];
+    if (gi.op != Op.globaddr) return null;
+    auto s = cast(Symbol*)cast(size_t)(gi.b | (cast(ulong)gi.c << 32));
     const p = cast(const(ubyte)*)atomicLoad(*cast(shared(size_t)*)&s.Sconstdata);
-    if (!p) return none;
+    if (!p) return null;
     {   // with PIC on ELF a load from a global symbol's address reads its GOT entry (see elpicpie.el_picvar)
         import dmd.backend.cc : config; import dmd.backend.cdef : OBJ_ELF, CFG3pic, CFG3pie, SC;
         if (config.objfmt == OBJ_ELF && (config.flags3 & CFG3pic) &&
             (s.Sclass == SC.comdat || s.Sclass == SC.comdef || s.Sclass == SC.extern_ || (s.Sclass == SC.global && !(config.flags3 & CFG3pie))))
-            return none;
+            return null;
     }
-    const long off = cast(long)cast(int)g.a + cast(long)cast(int)i.c;
+    return p;
+}
+
+/// The constant that load v reads from an immutable variable whose bytes the glue kept (Symbol.Sconstdata); none if not one
+uint tableLoad(uint v)
+{
+    auto i = &ins[v];
+    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
+    const p = tableBytes(i.a);
+    if (!p) return none;
+    const long off = cast(long)cast(int)ins[i.a].a + cast(long)cast(int)i.c;
     const n = tyBytes(i.ty);
     if (off < 0 || off + n > *cast(const(uint)*)p) return none;
     ulong bits = 0;
@@ -2153,6 +2162,26 @@ private bool loopKeeps(uint L, uint base, int off, uint size)
  * variable of an unrolled loop is a constant in each copy): a constant or one of its operands, else none.
  * Only constants are made here, which have no place.
  */
+/// In place: the constant last in a commutative operation, a multiply by a power of two a shift
+private void canonical(uint v)
+{
+    auto i = &ins[v];
+    if (i.op < Op.add || i.op > Op.ror || isFloat(i.ty) || i.ty == Ty.none) return;
+    const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
+    if (commut && isConst(i.a) && !isConst(i.b)) { const t = i.a; i.a = i.b; i.b = t; }
+    if (i.op == Op.mul && isConst(i.b) && !isConst(i.a))
+    {
+        const bits = 8u << (i.ty & 3);
+        const ulong y = constVal(i.b) & (bits == 64 ? ulong.max : (1UL << bits) - 1);
+        if (y > 1 && (y & (y - 1)) == 0)
+        {
+            const k = konst(i.ty, bsfU(y));
+            i = &ins[v];
+            i.op = Op.shl; i.b = k;
+        }
+    }
+}
+
 private uint foldedValue(uint v)
 {
     const op = ins[v].op, ty = ins[v].ty;
@@ -2279,7 +2308,7 @@ void gvnLicm()
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
-            const op = i.op;
+            Op op = i.op;
             if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) continue;
             if (op == Op.call)
             {
@@ -2352,6 +2381,8 @@ void gvnLicm()
                     i = &ins[v];
                     if (i.op != op) continue;   // (became a floating point comparison)
                 }
+                canonical(v);
+                i = &ins[v]; op = i.op;
                 const f = foldedValue(v);
                 i = &ins[v];        // (a constant may have been made)
                 if (f != none && f != v) { i.op = Op.copy; i.a = f; continue; }

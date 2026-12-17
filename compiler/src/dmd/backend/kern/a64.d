@@ -1019,6 +1019,16 @@ void emitIns(uint v)
                 w32(sf(w) | (i.op == Op.add ? 0x1B000000 : 0x1B008000) | (y << 16) | (z << 10) | (x << 5) | d);
                 finish(v, d); return;
             }
+            const sb = ins[i.b].op == Op.shl && (ins[i.b].fl & Ffused);
+            const sa = !sb && i.op == Op.add && ins[i.a].op == Op.shl && (ins[i.a].fl & Ffused);
+            if (sb || sa)
+            {   // with a shifted register: d = o + (x << n), d = o - (x << n)
+                const m = sb ? i.b : i.a, o = sb ? i.a : i.b;
+                const x = gp(ins[m].a, TA), z = gp(o, TIDX);
+                const n = cast(uint)constVal(ins[m].b);
+                w32(sf(w) | (i.op == Op.add ? 0x0B000000 : 0x4B000000) | (x << 16) | (n << 10) | (z << 5) | d);
+                finish(v, d); return;
+            }
         }
         const a = gp(i.a, TA);
         if (isConst(i.b))
