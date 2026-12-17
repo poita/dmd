@@ -1733,9 +1733,83 @@ __gshared bool haveSelF;        // and for floating point
 /* If-conversion: a branch around one or two short blocks without side effects that only decides
  * which values go on becomes selects. Returns whether there was one.
  */
+private __gshared Vec!uint ifcDropped;     // blocks if-conversion left: their instructions moved to the branch
+private __gshared Vec!uint keepRpo;
+
+/* After if-conversion: the analysis of the control flow graph without the arms that were left, as
+ * analyzeCfg would make it. An arm only jumps on, to the join or along its chain, and is reached
+ * only from the branch, so none is a loop header, a preheader or the dominator of a block that
+ * stays, and the order of the other blocks does not change. DMD_KERN_CFGCHECK=1 compares.
+ */
+void ifConvertedCfg()
+{
+    foreach (a; ifcDropped[]) { B[a].reach = false; dfsState[a] = 0; }
+    ifcDropped.n = 0;
+    const n0 = rpoList.n;
+    keepRpo.setLen(n0 + 1);
+    uint n = 0;
+    foreach (i; 0 .. n0)
+    {
+        keepRpo[i] = n;     // blocks that stay before old index i
+        const b = rpoList[i];
+        if (!B[b].reach) continue;
+        B[b].rpo = n; rpoList[n++] = b;
+    }
+    keepRpo[n0] = n;
+    rpoList.n = n;
+    foreach (i; 0 .. n)
+    {
+        const h = rpoList[i];
+        if (loopEnd[h] != none) loopEnd[h] = keepRpo[loopEnd[h] + 1] - 1;
+    }
+    if (cfgCheck) checkCfg();
+}
+
+private __gshared int cfgCheckOn = -1;
+private bool cfgCheck()
+{
+    if (cfgCheckOn < 0) { import core.stdc.stdlib : getenv; cfgCheckOn = getenv("DMD_KERN_CFGCHECK") !is null; }
+    return cfgCheckOn != 0;
+}
+
+private void checkCfg()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import dmd.backend.cc : funcsym_p;
+    import dmd.backend.mem : mem_malloc, mem_free;
+    const n = rpoList.n, nb = B.n;
+    auto r = cast(uint*)mem_malloc(n * 4);
+    auto info = cast(uint*)mem_malloc(nb * 6 * 4);
+    auto hx = cast(bool*)mem_malloc(nb);
+    foreach (i; 0 .. n) r[i] = rpoList[i];
+    foreach (b; 0 .. nb)
+    {
+        const reached = B[b].reach;
+        info[b * 6 + 0] = reached; info[b * 6 + 1] = reached ? B[b].idom : 0; info[b * 6 + 2] = reached ? B[b].loop : 0;
+        const hdr = reached && loopEnd[b] != none;
+        info[b * 6 + 3] = reached ? loopEnd[b] : 0; info[b * 6 + 4] = hdr ? preheader[b] : 0; info[b * 6 + 5] = hdr ? loopParent[b] : 0;
+        hx[b] = hdr && headerExitOnly[b];
+    }
+    analyzeCfg();
+    bool bad = rpoList.n != n;
+    foreach (i; 0 .. n) if (!bad && rpoList[i] != r[i]) bad = true;
+    foreach (b; 0 .. nb)
+    {
+        const reached = B[b].reach;
+        const hdr = reached && loopEnd[b] != none;
+        if (info[b * 6 + 0] != reached || info[b * 6 + 1] != (reached ? B[b].idom : 0) || info[b * 6 + 2] != (reached ? B[b].loop : 0) ||
+            info[b * 6 + 3] != (reached ? loopEnd[b] : 0) || info[b * 6 + 4] != (hdr ? preheader[b] : 0) ||
+            info[b * 6 + 5] != (hdr ? loopParent[b] : 0) || hx[b] != (hdr && headerExitOnly[b]))
+        { bad = true; fprintf(stderr, "CFGCHECK B%u differs\n", b); }
+    }
+    if (bad) fprintf(stderr, "CFGCHECK mismatch in %s\n", funcsym_p.Sident.ptr);
+    mem_free(r); mem_free(info); mem_free(hx);
+}
+
 bool ifConvert()
 {
     if (!haveSel) return false;
+    ifcDropped.n = 0;
     bool any = false;
     // an arm: a chain of blocks reached only from x that jump on and hold at most `max` cheap instructions.
     // Gives the last block of the chain, or none.
@@ -1850,6 +1924,9 @@ bool ifConvert()
             if (xb.hoistTail == none) xb.hoistHead = p; else hoistNext[xb.hoistTail] = p;
             xb.hoistTail = p;
         }
+        // the arms are left
+        if (pt != x) for (uint a = t; ; a = B[a].s0) { ifcDropped.push(a); if (a == pt) break; }
+        if (pf != x) for (uint a = f; ; a = B[a].s0) { ifcDropped.push(a); if (a == pf) break; }
         // x now jumps to the join
         if (pt != x) { removeEdge(x, t); removeEdge(pt, j); }
         if (pf != x) { removeEdge(x, f); removeEdge(pf, j); }

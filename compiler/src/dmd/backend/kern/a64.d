@@ -1568,7 +1568,9 @@ public void a64Generate(Symbol* sfunc)
     fuseTests = true;
     code.n = 0;
     wideFp = false;
-    foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
+    import dmd.backend.kern.vec : vectorised;
+    if (vectorised)     // (only the vectoriser makes v4 values)
+        foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
     keepConstants();
     layout();
     useTbz = order.n < 1500;        // test-and-branch reaches 32 KB

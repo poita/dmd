@@ -3213,7 +3213,7 @@ private bool kernFinish(Symbol* sfunc)
             bool changed = foldBranches();
             if (changed) { analyzeCfg(); cleanPhis(); resolveAll(); }
             passTime(7);
-            if (!kernNoSel && ifConvert()) { analyzeCfg(); resolveAll(); }
+            if (!kernNoSel && ifConvert()) { ifConvertedCfg(); resolveAll(); }
             passTime(8);
         }
         if (scLate.n > 1) pairSinCosLate();
