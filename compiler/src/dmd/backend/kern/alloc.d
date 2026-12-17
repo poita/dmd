@@ -64,6 +64,7 @@ __gshared
     Vec!uint reloadVals;     // the values that have one
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
+    bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
@@ -258,6 +259,22 @@ void layout()
             if (j.op == Op.add && j.ty == Ty.i64 && addrUses[u] == uses[u]) continue;
             if (j.a == v && commut && !isConst(j.b)) { j.a = j.b; j.b = v; }
             if (j.b == v || (j.a == v && isCmp)) l.fl |= Ffused;
+        }
+        // a product whose only use is an add or subtract (not an address, not of a constant) in the same block
+        if (fuseMulAdd) foreach (v; blk.first .. blk.last)
+        {
+            auto j = &ins[v];
+            if ((j.op != Op.add && j.op != Op.sub) || !(j.fl & Flive) || (j.fl & (Fhoisted | Ffused)) || blockOf[v] != bi) continue;
+            if ((j.ty != Ty.i32 && j.ty != Ty.i64) || isVirtual(ins[j.a].op) || isVirtual(ins[j.b].op)) continue;
+            if (j.op == Op.add && addrOnly(v)) continue;
+            bool mulOk(uint m)
+            {
+                auto k = &ins[m];
+                return k.op == Op.mul && k.ty == j.ty && (k.fl & Flive) && !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 &&
+                    blockOf[m] == bi && m >= blk.first && m < v && ins[k.a].op != Op.frameaddr && ins[k.b].op != Op.frameaddr;
+            }
+            if (j.a != j.b && mulOk(j.b)) ins[j.b].fl |= Ffused;
+            else if (j.op == Op.add && j.a != j.b && mulOk(j.a)) ins[j.a].fl |= Ffused;
         }
         bStart[bi] = order.n;
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);

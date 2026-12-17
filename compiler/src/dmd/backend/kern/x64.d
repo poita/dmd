@@ -1050,7 +1050,7 @@ public void x64Generate(Symbol* sfunc)
 {
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
     gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
-    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true; fuseMulAdd = false;
     import dmd.backend.kern.ssa : SubTime;
     { auto t = SubTime(4); layout(); }
     { auto t = SubTime(5); liveness(); }

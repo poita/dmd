@@ -974,6 +974,18 @@ void emitIns(uint v)
         static immutable uint[6] opcRR = [0x0B000000, 0x4B000000, 0, 0x0A000000, 0x2A000000, 0x4A000000];
         const k = i.op - Op.add;
         const d = dst(v);
+        if (i.op == Op.add || i.op == Op.sub)
+        {   // multiply-add: madd d = m.a * m.b + o, msub d = o - m.a * m.b
+            const mb = ins[i.b].op == Op.mul && (ins[i.b].fl & Ffused);
+            const ma = !mb && i.op == Op.add && ins[i.a].op == Op.mul && (ins[i.a].fl & Ffused);
+            if (mb || ma)
+            {
+                const m = mb ? i.b : i.a, o = mb ? i.a : i.b;
+                const x = gp(ins[m].a, TA), y = gp(ins[m].b, TB), z = gp(o, TIDX);
+                w32(sf(w) | (i.op == Op.add ? 0x1B000000 : 0x1B008000) | (y << 16) | (z << 10) | (x << 5) | d);
+                finish(v, d); return;
+            }
+        }
         const a = gp(i.a, TA);
         if (isConst(i.b))
         {
@@ -1566,6 +1578,7 @@ public void a64Generate(Symbol* sfunc)
     fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
+    { import core.stdc.stdlib : getenv; fuseMulAdd = !getenv("DMD_KERN_NOMADD"); }
     code.n = 0;
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
