@@ -1034,7 +1034,7 @@ private bool ranksBefore(FuncDeclaration g, FuncDeclaration f)
 /* Returns: true if the code of `fd` may be a single basic block once optimized, which
  * the backend inlines, and is small enough to compile again for that
  */
-private bool backendInlineShape(FuncDeclaration fd)
+private ubyte backendInlineShape(FuncDeclaration fd)
 {
     import dmd.visitor : StoppableVisitor;
     import dmd.visitor.postorder : walkPostorder;
@@ -1058,7 +1058,7 @@ private bool backendInlineShape(FuncDeclaration fd)
     }
     scope Finder v = new Finder();
     if (walkPostorder(fd.fbody, v))
-        return false;
+        return 0;
 
     /* A function compiled for inlining where it would not otherwise be duplicates its
      * code, which must then not define what it declares: data, whose address tells it
@@ -1069,7 +1069,8 @@ private bool backendInlineShape(FuncDeclaration fd)
         alias visit = typeof(super).visit;
         extern (D) this() scope {}
         override void visit(Expression e) {}
-        override void visit(FuncExp e) { stop = true; }
+        bool funcs;     // declares functions or function literals (and nothing else)
+        override void visit(FuncExp e) { funcs = true; }
         override void visit(DeclarationExp e)
         {
             auto d = e.declaration;
@@ -1078,7 +1079,9 @@ private bool backendInlineShape(FuncDeclaration fd)
                 if (vd.isDataseg())
                     stop = true;
             }
-            else if (d.isFuncDeclaration() || d.isAggregateDeclaration() || d.isAttribDeclaration())
+            else if (d.isFuncDeclaration())
+                funcs = true;
+            else if (d.isAggregateDeclaration() || d.isAttribDeclaration())
                 stop = true;
         }
     }
@@ -1092,11 +1095,14 @@ private bool backendInlineShape(FuncDeclaration fd)
         if (vd.isDataseg())
             declares = true;
     });
-    return !declares;
+    /* nested functions are defined once where the function itself is compiled anyway:
+     * 2 = may be inlined only where its own module is being compiled
+     */
+    return declares ? 0 : d.funcs ? 2 : 1;
 }
 
 /// Whether each function examined has `backendInlineShape`
-private __gshared bool[void*] inlineShapes;
+private __gshared ubyte[void*] inlineShapes;
 
 /// Returns: true if the backend may inline function `g` into function `f`, which
 /// calls it (see `inlineCallees`). A function nested in a function, directly or as a
@@ -1145,8 +1151,11 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
         return "other module";   // only on Mach-O is every function a weak definition
     if (!(toSymbol(g).Sfunc.Fflags & Finline))
         return "not Finline";
-    if (!inlineShape(g))
-        return "shape (too many statements, try/scope, or declares data/functions)";
+    const shape = inlineShape(g);
+    if (!shape)
+        return "shape (too many statements, try/scope, or declares data/aggregates)";
+    if (shape == 2 && (g.isInstantiated() || g.getModule() !is f.getModule() || !g.getModule().isRoot() || inlineNoNested()))
+        return "declares functions (inlined only within its own module)";
     /* With the backend kernel, which keeps the code of more than single blocks: a function
      * that reaches no cycle of calls among the functions that can be inlined is compiled
      * ahead whatever its rank, as that ends and gives the same code wherever it starts
@@ -1181,7 +1190,14 @@ private bool ownNestedCallees(FuncDeclaration g)
     return true;
 }
 
-private bool inlineShape(FuncDeclaration g)
+private bool inlineNoNested()
+{
+    __gshared int on = -1;
+    if (on < 0) on = getenv("DMD_INLNONESTED") !is null;
+    return on != 0;
+}
+
+private ubyte inlineShape(FuncDeclaration g)
 {
     if (auto p = cast(void*)g in inlineShapes)
         return *p;
@@ -1232,7 +1248,7 @@ private bool inlineCandidate(FuncDeclaration g)
         if (isError(ti) || !ti.needsCodegen())
             return false;
     }
-    return inlineShape(g);
+    return inlineShape(g) != 0;
 }
 
 /// For each function examined: 1 + the length of the longest chain of calls from it among
