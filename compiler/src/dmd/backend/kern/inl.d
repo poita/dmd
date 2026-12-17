@@ -31,7 +31,7 @@ import dmd.backend.kern.lower;
 
 nothrow:
 
-enum uint inlineMaxIns = 64;        // instructions of a body that is kept
+__gshared uint inlineMaxIns = 64;    // instructions of a body that is kept (DMD_KERN_INLMAXINS)
 enum uint inlineMaxBlocks = 12;
 __gshared uint inlineMaxLeafBlocks = 24; // blocks of a kept body that makes no calls but to report a failure (DMD_KERN_INLLEAFBLOCKS)
 enum uint inlineMaxObjs = 8;
@@ -45,6 +45,7 @@ private void readInlLimits()
     if (auto e = getenv("DMD_KERN_INLLEAF")) inlineMaxLeaf = atoi(e);
     if (auto e = getenv("DMD_KERN_INLSTRAIGHT")) inlineMaxStraight = atoi(e);
     if (auto e = getenv("DMD_KERN_INLLEAFBLOCKS")) inlineMaxLeafBlocks = atoi(e);
+    if (auto e = getenv("DMD_KERN_INLMAXINS")) inlineMaxIns = atoi(e);
 }
 enum uint inlineBudget = 1500;      // instructions added to one function
 
