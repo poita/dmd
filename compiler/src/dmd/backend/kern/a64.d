@@ -62,7 +62,7 @@ __gshared
 
 // ---------------------------------------------------------------- encoder
 
-struct Mem { ubyte base = NOREG, index = NOREG, shift; int disp; void* sym; }
+struct Mem { ubyte base = NOREG, index = NOREG, shift; int disp; void* sym; ubyte ext; }    // ext: index is 0 64 bits, 1 a 32 bit one zero extended, 2 sign extended
 
 void w32(uint v) { pragma(inline, true); if (code.n + 4 > code.cap) code.grow(code.n + 64); *cast(uint*)(code.p + code.n) = v; code.n += 4; }
 uint R(uint r) { pragma(inline, true); return r & 31; }
@@ -179,6 +179,16 @@ void symAddr(uint d, void* sym, long off, bool descriptor = false)
 }
 
 /// Load or store register rt (a floating point register if fp) of 1 << szlog bytes
+/// The option field of a register offset for index extension ext: lsl, uxtw, sxtw
+uint extOpt(ubyte ext) { return ext == 0 ? 0x6000 : ext == 1 ? 0x4000 : 0xC000; }
+
+/// d = m.base + the index of m, extended and shifted
+void addIndex(uint d, ref const Mem m)
+{
+    if (m.ext == 0) w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | d);
+    else w32(0x8B200000 | (m.index << 16) | ((m.ext == 1 ? 2 : 6) << 13) | (m.shift << 10) | (R(m.base) << 5) | d);   // add d, base, w, uxtw/sxtw #shift
+}
+
 void ldst(bool load, uint szlog, bool fp, uint rt, Mem m)
 {
     const op = ((szlog & 3) << 30) | (fp ? 0x0400_0000 : 0) | (load ? 0x0040_0000 : 0) | (szlog == 4 ? 0x0080_0000 : 0) | R(rt);   // (q: size 0, opc 1x)
@@ -187,10 +197,10 @@ void ldst(bool load, uint szlog, bool fp, uint rt, Mem m)
     {
         if (m.disp == 0 && (m.shift == 0 || m.shift == szlog))
         {
-            w32(op | 0x38206800 | (m.index << 16) | (m.shift ? 0x1000 : 0) | (R(m.base) << 5));
+            w32(op | 0x38200800 | extOpt(m.ext) | (m.index << 16) | (m.shift ? 0x1000 : 0) | (R(m.base) << 5));
             return;
         }
-        w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | TADDR);     // add x13, base, index, lsl shift
+        addIndex(TADDR, m);     // add x13, base, index, lsl shift
         m.base = TADDR;
     }
     const d = m.disp;
@@ -211,7 +221,7 @@ void lea(uint d, Mem m)
     if (m.sym) { symAddr(d, m.sym, m.disp); return; }
     if (m.index != NOREG)
     {
-        w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | d);
+        addIndex(d, m);
         if (m.disp) addImm(d, d, m.disp);
         return;
     }
@@ -246,6 +256,12 @@ uint gp(uint v, uint scratch)
     }
     if (i.fl & Ffused)
     {
+        if (i.op == Op.sext || i.op == Op.zext)
+        {   // an extended index used on its own
+            const a = gp(i.a, scratch);
+            w32(i.op == Op.sext ? 0x93407C00 | (a << 5) | scratch : 0x2A0003E0 | (a << 16) | scratch);
+            return scratch;
+        }
         if (i.op == Op.shl)
         {   // a scaled index used on its own
             const a = gp(i.a, scratch);
@@ -312,8 +328,11 @@ Mem addrMem(uint base, int off)
         Mem m; m.disp = off;
         m.base = cast(ubyte)gp(i.a, TBASE);
         auto j = &ins[i.b];
-        if (j.op == Op.shl && (j.fl & Ffused)) { m.index = cast(ubyte)gp(j.a, TIDX); m.shift = cast(ubyte)constVal(j.b); }
-        else m.index = cast(ubyte)gp(i.b, TIDX);
+        uint x = i.b;
+        if (j.op == Op.shl && (j.fl & Ffused)) { x = j.a; m.shift = cast(ubyte)constVal(j.b); }
+        auto e = &ins[x];
+        if ((e.op == Op.sext || e.op == Op.zext) && (e.fl & Ffused)) { m.ext = e.op == Op.sext ? 2 : 1; x = e.a; }
+        m.index = cast(ubyte)gp(x, TIDX);
         return m;
     }
     return Mem(cast(ubyte)gp(base, TBASE), NOREG, 0, off);
@@ -1646,6 +1665,7 @@ public void a64Generate(Symbol* sfunc)
     fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
+    { import core.stdc.stdlib : getenv; fuseExtIndex = !getenv("DMD_KERN_NOEXTIDX"); }
     { import core.stdc.stdlib : getenv; fuseMulAdd = !getenv("DMD_KERN_NOMADD"); }
     code.n = 0;
     wideFp = false;

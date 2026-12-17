@@ -65,6 +65,7 @@ __gshared
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
+    bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
@@ -141,6 +142,8 @@ bool producesValue(ref Ins i)
     }
 }
 
+private __gshared Vec!uint extUses;     // per instruction: uses as an extended index
+
 /// Decide what is folded into its user, lay the blocks out in reverse postorder and number the instructions
 void layout()
 {
@@ -193,6 +196,38 @@ void layout()
         {
             auto j = &ins[v];
             if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && j.ty == Ty.i64) j.fl |= Ffused;
+        }
+    }
+    if (fuseExtIndex)
+    {
+        extUses.setLen(ins.n);
+        foreach (ref e; extUses[]) e = 0;
+    }
+    if (fuseExtIndex)
+    {   // count the address uses of 32 to 64 bit extensions: as the index of a fused add, directly or scaled
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                auto i = &ins[v];
+                if (!(i.fl & Flive) || !addrOnly(v)) continue;
+                uint x = i.b;
+                if (ins[x].op == Op.shl && (ins[x].fl & Ffused)) x = ins[x].a;
+                if ((ins[x].op == Op.sext || ins[x].op == Op.zext) && ins[x].c == 32) extUses[x]++;
+            }
+        }
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                auto j = &ins[v];
+                if ((j.fl & Flive) && (j.op == Op.sext || j.op == Op.zext) && j.c == 32 && j.ty == Ty.i64 && extUses[v] == uses[v] && uses[v] &&
+                    !(j.fl & (Ffused | Fhoisted)) && !isVirtual(ins[j.a].op))
+                    j.fl |= Ffused;
+                extUses[v] = 0;
+            }
         }
     }
     foreach (ri; 0 .. rpoList.n)
