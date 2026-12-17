@@ -834,35 +834,60 @@ void emitSwitch(uint bi, uint next)
             return;
         }
     }
+    // the case whose target comes next, when it can end the last chain with a branch to the default
+    bool inverted = false;
+    const dfltMoves = hasPhiMoves(bi, dflt);
+    bool flagsSet = false;     // the flags still hold the comparison with flagsVal
+    long flagsVal;
+    void caseBranch(long cv, uint cond, uint tgt, ubyte kind)
+    {   // compare with a case value and branch on cond (0 eq, 1 ne); zero uses cbz/cbnz
+        if (flagsSet && cv == flagsVal) { fixups.push(Fix(code.n, tgt, kind)); w32(0x54000000 | cond); }
+        else if (cv == 0) { fixups.push(Fix(code.n, tgt, kind)); w32((cond ? 0xB5000000 : 0xB4000000) | r); }
+        else { cmpConst(r, cv); fixups.push(Fix(code.n, tgt, kind)); w32(0x54000000 | cond); }
+    }
     void search(uint lo, uint hi, bool last)
     {
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         if (hi - lo <= 4)
         {
+            uint kn = none;
+            if (last && !dfltMoves)
+                foreach (k; lo .. hi) { const t = swsucc[swOrder[k]]; if (thread(t) == next && !hasPhiMoves(bi, t)) { kn = k; break; } }
             foreach (k; lo .. hi)
             {
-                cmpConst(r, swval[swOrder[k]]);
+                scope (exit) flagsSet = false;
+                if (k == kn) continue;
                 const t = swsucc[swOrder[k]];
                 if (hasPhiMoves(bi, t))
-                {   // b.ne over the moves and the jump
-                    const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x54000001);
+                {   // branch on not equal over the moves and the jump
+                    const fx = fixups.n;
+                    caseBranch(swval[swOrder[k]], 1, none, FixCond | FixLocal);
                     phiMoves(bi, t);
                     jmpTo(t);
                     fixups[fx].tgt = code.n;
                 }
-                else { fixups.push(Fix(code.n, thread(t), FixCond)); w32(0x54000000); }
+                else caseBranch(swval[swOrder[k]], 0, thread(t), FixCond);
             }
+            if (kn != none) { caseBranch(swval[swOrder[kn]], 1, thread(dflt), FixCond); inverted = true; return; }
             if (!last) { swDflt.push(fixups.push(Fix(code.n, none, FixLocal))); w32(0x14000000); }
             return;
         }
         const mid = (lo + hi) / 2;
         cmpConst(r, swval[swOrder[mid]]);
         const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x5400000B);    // b.lt
+        flagsSet = true; flagsVal = swval[swOrder[mid]];
         search(mid, hi, false);
+        flagsSet = false;
         fixups[fx].tgt = code.n;
         search(lo, mid, last);
     }
     search(0, ncase, true);
+    if (!dfltMoves)
+    {   // the chains jump straight to the default; when the last one ended in the next block, that is all
+        foreach (f; swDflt[]) { fixups[f].tgt = thread(dflt); fixups[f].kind = 0; }
+        swDflt.n = 0;
+        if (inverted) return;
+    }
     foreach (f; swDflt[]) fixups[f].tgt = code.n;
     phiMoves(bi, dflt);
     if (thread(dflt) != next) jmpTo(dflt);

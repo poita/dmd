@@ -1007,9 +1007,15 @@ void emit()
                         // the moves may have used rax
                         movRR(RAX, gp(blk.cond, RAX));
                     }
+                    else if (k + 1 == ncase && thread(t) == next && !hasPhiMoves(bi, swsucc[blk.s0]))
+                    {   // the last case falls through: jne to the default
+                        b8(0x0F); b8(0x85); fixups.push(Fix(code.n, thread(swsucc[blk.s0]), 0)); b32(0);
+                        break;
+                    }
                     else { b8(0x0F); b8(0x84); fixups.push(Fix(code.n, thread(t), 0)); b32(0); }
                 }
                 const dflt = swsucc[blk.s0];
+                if (ncase && thread(swsucc[blk.s0 + ncase]) == next && !hasPhiMoves(bi, swsucc[blk.s0 + ncase]) && !hasPhiMoves(bi, dflt)) break;
                 phiMoves(bi, dflt);
                 if (thread(dflt) != next) jmpTo(dflt);
                 break;
