@@ -1310,6 +1310,17 @@ struct Direct
     }
 
     /// A loop condition cheap enough to test twice: no calls, assignments or declarations
+    /* Is e a comparison with a constant? The kernel unrolls loops that run a constant number of
+     * times before it rotates loops, and takes only those it has not rotated yet
+     */
+    static bool constantBound(Expression e)
+    {
+        if (e.op != EXP.lessThan && e.op != EXP.lessOrEqual && e.op != EXP.greaterThan && e.op != EXP.greaterOrEqual &&
+            e.op != EXP.equal && e.op != EXP.notEqual) return false;
+        auto be = e.isBinExp();
+        return be.e1.isConst() || be.e2.isConst();
+    }
+
     static bool smallCond(Expression e)
     {
         int budget = 12;
@@ -1399,7 +1410,7 @@ struct Direct
             {
                 auto sf = s.isForStatement();
                 lowerS(sf._init);
-                if (sf.condition && !kdNoRotate && smallCond(sf.condition))
+                if (sf.condition && !kdNoRotate && smallCond(sf.condition) && !constantBound(sf.condition))
                 {   /* rotated here, as the kernel's rotateLoops would do (with a control flow analysis
                      * for each loop): the test before the loop and again at its bottom
                      *      if (c) { ph: do { body; c: increment; } while (c); }

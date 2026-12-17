@@ -245,7 +245,8 @@ void Statement_toIR(Statement s, ref IRState irs, StmtState* stmtstate)
         {
             incUsage(irs, s.condition.loc);
             elem* ec = toElemDtor(s.condition, irs);
-            if (smallCondition(ec))
+            // (not a comparison with a constant: the kernel unrolls loops it has not rotated yet)
+            if (smallCondition(ec) && !(OTrel(ec.Eoper) && (ec.E1.Eoper == OPconst || ec.E2.Eoper == OPconst)))
             {
                 /* For the kernel backend, which would otherwise rotate the loop itself: the
                  * condition is tested before the loop and again at the end of each iteration
