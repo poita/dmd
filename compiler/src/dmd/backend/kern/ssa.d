@@ -310,6 +310,12 @@ uint konst(ubyte ty, ulong val)
     if (ty == Ty.i32 || ty == Ty.f32) val &= 0xFFFF_FFFF; else if (ty == Ty.i16) val &= 0xFFFF; else if (ty == Ty.i8) val &= 0xFF;
     return pure_(Op.konst, ty, cast(uint)val, cast(uint)(val >> 32), 0);
 }
+/// Whether x and y are the same value: the same instruction or equal constants
+bool sameValue(uint x, uint y)
+{
+    x = resolve(x); y = resolve(y);
+    return x == y || (isConst(x) && isConst(y) && ins[x].ty == ins[y].ty && constVal(x) == constVal(y));
+}
 bool isConst(uint v) { pragma(inline, true); return ins[v].op == Op.konst; }
 ulong constVal(uint v) { pragma(inline, true); return ins[v].a | (cast(ulong)ins[v].b << 32); }
 long sconstVal(uint v)
@@ -689,13 +695,38 @@ uint readVar(uint var, uint blk)
     return readVarRec(var, blk);
 }
 
+private __gshared uint rvDepth;         // readVarRec calls under way through one predecessor
+
+private bool singlePredCycle(uint var, uint blk)
+{
+    uint x = edges[B[blk].predHead].from;
+    foreach (_; 0 .. B.n)
+    {
+        if (x == blk) return true;
+        if (curdef[x * nvar + var] != none || !B[x].sealed || B[x].npred != 1) return false;
+        x = edges[B[x].predHead].from;
+    }
+    return false;
+}
+
 private uint readVarRec(uint var, uint blk)
 {
     uint val;
     if (!B[blk].sealed)
         val = newPhi(blk, var);                         // incomplete: operands are added when the block is sealed
     else if (B[blk].npred == 1)
-        val = readVar(var, edges[B[blk].predHead].from);
+    {
+        /* a cycle of blocks with one predecessor each, none defining var, is not reached (a constant
+         * condition took away the way in): any value does there. Looked for only in long chains.
+         */
+        if (rvDepth >= 64 && singlePredCycle(var, blk)) val = konst(varTy[var], 0);
+        else
+        {
+            rvDepth++;
+            val = readVar(var, edges[B[blk].predHead].from);
+            rvDepth--;
+        }
+    }
     else if (B[blk].npred == 0)
         val = B[blk].ghost != none ? readVar(var, B[blk].ghost)     // not reached: as where it would have come from
                                    : konst(varTy[var], 0);          // read of an uninitialised variable
@@ -922,6 +953,7 @@ void analyzeCfg()
     // iterative depth-first search, postorder
     rpoList.setLen(nb);
     uint npost = 0;
+    bool cyclic = false;
     dfsStack.n = 0; dfsStack.push(entry); dfsState[entry] = 1; dfsIter[entry] = 0;
     while (dfsStack.n)
     {
@@ -942,14 +974,42 @@ void analyzeCfg()
             dfsIter[b]++;
             const s = succ(B[b], k);
             if (!dfsState[s]) { dfsState[s] = 1; dfsIter[s] = 0; dfsStack.push(s); }
+            else if (dfsState[s] == 1) cyclic = true;      // to a block still on the stack
         }
-        else { dfsStack.n--; rpoList[npost++] = b; }
+        else { dfsStack.n--; dfsState[b] = 2; rpoList[npost++] = b; }
     }
     foreach (i; 0 .. npost / 2) { const t = rpoList[i]; rpoList[i] = rpoList[npost - 1 - i]; rpoList[npost - 1 - i] = t; }
     rpoList.n = npost;
     foreach (i; 0 .. npost) { auto b = &B[rpoList[i]]; b.rpo = i; b.reach = true; b.idom = none; b.loop = none; }
     // dominators (Cooper, Harvey, Kennedy)
     B[entry].idom = entry;
+    if (!cyclic)
+    {   /* without a cycle every predecessor comes earlier in reverse postorder: one pass finds
+         * the dominators, and there are no loops
+         */
+        irreducibleCfg = false;
+        foreach (i; 1 .. npost)
+        {
+            const b = rpoList[i];
+            uint nid = none;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next)
+            {
+                uint p = edges[e].from;
+                if (!B[p].reach) continue;
+                if (nid == none) { nid = p; continue; }
+                uint q = nid;
+                while (p != q)
+                {
+                    while (B[p].rpo > B[q].rpo) p = B[p].idom;
+                    while (B[q].rpo > B[p].rpo) q = B[q].idom;
+                }
+                nid = p;
+            }
+            B[b].idom = nid;
+        }
+        foreach (i; 0 .. npost) { const h = rpoList[i]; loopEnd[h] = none; preheader[h] = none; loopParent[h] = none; }
+        return;
+    }
     bool changed = true;
     while (changed)
     {
@@ -1083,6 +1143,40 @@ private bool definedOutside(uint v, uint header)
 {
     if (isVirtual(ins[v].op)) return true;
     return B[blockOf[v]].rpo < B[header].rpo;
+}
+
+/// The known bytes (after their count as a uint) of the immutable variable whose address globaddr g is; null if not known
+const(ubyte)* tableBytes(uint g)
+{
+    import core.atomic : atomicLoad;
+    import dmd.backend.symbol : Symbol;
+    const gi = &ins[g];
+    if (gi.op != Op.globaddr) return null;
+    auto s = cast(Symbol*)cast(size_t)(gi.b | (cast(ulong)gi.c << 32));
+    const p = cast(const(ubyte)*)atomicLoad(*cast(shared(size_t)*)&s.Sconstdata);
+    if (!p) return null;
+    {   // with PIC on ELF a load from a global symbol's address reads its GOT entry (see elpicpie.el_picvar)
+        import dmd.backend.cc : config; import dmd.backend.cdef : OBJ_ELF, CFG3pic, CFG3pie, SC;
+        if (config.objfmt == OBJ_ELF && (config.flags3 & CFG3pic) &&
+            (s.Sclass == SC.comdat || s.Sclass == SC.comdef || s.Sclass == SC.extern_ || (s.Sclass == SC.global && !(config.flags3 & CFG3pie))))
+            return null;
+    }
+    return p;
+}
+
+/// The constant that load v reads from an immutable variable whose bytes the glue kept (Symbol.Sconstdata); none if not one
+uint tableLoad(uint v)
+{
+    auto i = &ins[v];
+    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
+    const p = tableBytes(i.a);
+    if (!p) return none;
+    const long off = cast(long)cast(int)ins[i.a].a + cast(long)cast(int)i.c;
+    const n = tyBytes(i.ty);
+    if (off < 0 || off + n > *cast(const(uint)*)p) return none;
+    ulong bits = 0;
+    foreach (k; 0 .. n) bits |= cast(ulong)p[cast(size_t)(uint.sizeof + off + k)] << (8 * k);
+    return konst(i.ty, bits);
 }
 
 uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i32 || ty == Ty.f32) ? 4 : 8; }
@@ -1704,9 +1798,83 @@ __gshared bool haveSelF;        // and for floating point
 /* If-conversion: a branch around one or two short blocks without side effects that only decides
  * which values go on becomes selects. Returns whether there was one.
  */
+private __gshared Vec!uint ifcDropped;     // blocks if-conversion left: their instructions moved to the branch
+private __gshared Vec!uint keepRpo;
+
+/* After if-conversion: the analysis of the control flow graph without the arms that were left, as
+ * analyzeCfg would make it. An arm only jumps on, to the join or along its chain, and is reached
+ * only from the branch, so none is a loop header, a preheader or the dominator of a block that
+ * stays, and the order of the other blocks does not change. DMD_KERN_CFGCHECK=1 compares.
+ */
+void ifConvertedCfg()
+{
+    foreach (a; ifcDropped[]) { B[a].reach = false; dfsState[a] = 0; }
+    ifcDropped.n = 0;
+    const n0 = rpoList.n;
+    keepRpo.setLen(n0 + 1);
+    uint n = 0;
+    foreach (i; 0 .. n0)
+    {
+        keepRpo[i] = n;     // blocks that stay before old index i
+        const b = rpoList[i];
+        if (!B[b].reach) continue;
+        B[b].rpo = n; rpoList[n++] = b;
+    }
+    keepRpo[n0] = n;
+    rpoList.n = n;
+    foreach (i; 0 .. n)
+    {
+        const h = rpoList[i];
+        if (loopEnd[h] != none) loopEnd[h] = keepRpo[loopEnd[h] + 1] - 1;
+    }
+    if (cfgCheck) checkCfg();
+}
+
+private __gshared int cfgCheckOn = -1;
+private bool cfgCheck()
+{
+    if (cfgCheckOn < 0) { import core.stdc.stdlib : getenv; cfgCheckOn = getenv("DMD_KERN_CFGCHECK") !is null; }
+    return cfgCheckOn != 0;
+}
+
+private void checkCfg()
+{
+    import core.stdc.stdio : fprintf, stderr;
+    import dmd.backend.cc : funcsym_p;
+    import dmd.backend.mem : mem_malloc, mem_free;
+    const n = rpoList.n, nb = B.n;
+    auto r = cast(uint*)mem_malloc(n * 4);
+    auto info = cast(uint*)mem_malloc(nb * 6 * 4);
+    auto hx = cast(bool*)mem_malloc(nb);
+    foreach (i; 0 .. n) r[i] = rpoList[i];
+    foreach (b; 0 .. nb)
+    {
+        const reached = B[b].reach;
+        info[b * 6 + 0] = reached; info[b * 6 + 1] = reached ? B[b].idom : 0; info[b * 6 + 2] = reached ? B[b].loop : 0;
+        const hdr = reached && loopEnd[b] != none;
+        info[b * 6 + 3] = reached ? loopEnd[b] : 0; info[b * 6 + 4] = hdr ? preheader[b] : 0; info[b * 6 + 5] = hdr ? loopParent[b] : 0;
+        hx[b] = hdr && headerExitOnly[b];
+    }
+    analyzeCfg();
+    bool bad = rpoList.n != n;
+    foreach (i; 0 .. n) if (!bad && rpoList[i] != r[i]) bad = true;
+    foreach (b; 0 .. nb)
+    {
+        const reached = B[b].reach;
+        const hdr = reached && loopEnd[b] != none;
+        if (info[b * 6 + 0] != reached || info[b * 6 + 1] != (reached ? B[b].idom : 0) || info[b * 6 + 2] != (reached ? B[b].loop : 0) ||
+            info[b * 6 + 3] != (reached ? loopEnd[b] : 0) || info[b * 6 + 4] != (hdr ? preheader[b] : 0) ||
+            info[b * 6 + 5] != (hdr ? loopParent[b] : 0) || hx[b] != (hdr && headerExitOnly[b]))
+        { bad = true; fprintf(stderr, "CFGCHECK B%u differs\n", b); }
+    }
+    if (bad) fprintf(stderr, "CFGCHECK mismatch in %s\n", funcsym_p.Sident.ptr);
+    mem_free(r); mem_free(info); mem_free(hx);
+}
+
 bool ifConvert()
 {
     if (!haveSel) return false;
+    ifcDropped.n = 0;
     bool any = false;
     // an arm: a chain of blocks reached only from x that jump on and hold at most `max` cheap instructions.
     // Gives the last block of the chain, or none.
@@ -1815,12 +1983,16 @@ bool ifConvert()
             auto i = &ins[p];
             if (i.op != Op.phi) continue;
             const vt = phiops[i.a + kt], vf = phiops[i.a + kf];
+            if (sameValue(vt, vf)) { i.op = Op.copy; i.a = resolve(vt); continue; }   // (the same either way)
             i.op = Op.sel; i.a = vt; i.b = vf; i.c = c;
             if (haveFloorConv) fuseFloor(p);
             i.fl |= Fhoisted; blockOf[p] = x; hoistNext[p] = none;
             if (xb.hoistTail == none) xb.hoistHead = p; else hoistNext[xb.hoistTail] = p;
             xb.hoistTail = p;
         }
+        // the arms are left
+        if (pt != x) for (uint a = t; ; a = B[a].s0) { ifcDropped.push(a); if (a == pt) break; }
+        if (pf != x) for (uint a = f; ; a = B[a].s0) { ifcDropped.push(a); if (a == pf) break; }
         // x now jumps to the join
         if (pt != x) { removeEdge(x, t); removeEdge(pt, j); }
         if (pf != x) { removeEdge(x, f); removeEdge(pf, j); }
@@ -1997,6 +2169,26 @@ private bool loopKeeps(uint L, uint base, int off, uint size)
  * variable of an unrolled loop is a constant in each copy): a constant or one of its operands, else none.
  * Only constants are made here, which have no place.
  */
+/// In place: the constant last in a commutative operation, a multiply by a power of two a shift
+private void canonical(uint v)
+{
+    auto i = &ins[v];
+    if (i.op < Op.add || i.op > Op.ror || isFloat(i.ty) || i.ty == Ty.none) return;
+    const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
+    if (commut && isConst(i.a) && !isConst(i.b)) { const t = i.a; i.a = i.b; i.b = t; }
+    if (i.op == Op.mul && isConst(i.b) && !isConst(i.a))
+    {
+        const bits = 8u << (i.ty & 3);
+        const ulong y = constVal(i.b) & (bits == 64 ? ulong.max : (1UL << bits) - 1);
+        if (y > 1 && (y & (y - 1)) == 0)
+        {
+            const k = konst(i.ty, bsfU(y));
+            i = &ins[v];
+            i.op = Op.shl; i.b = k;
+        }
+    }
+}
+
 private uint foldedValue(uint v)
 {
     const op = ins[v].op, ty = ins[v].ty;
@@ -2035,6 +2227,7 @@ private uint foldedValue(uint v)
         if (x == mask && op == Op.and) return b;
         return none;
     }
+    if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
     if (op == Op.sext || op == Op.zext)
         return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))
@@ -2123,7 +2316,7 @@ void gvnLicm()
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
-            const op = i.op;
+            Op op = i.op;
             if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) continue;
             if (op == Op.call)
             {
@@ -2138,6 +2331,17 @@ void gvnLicm()
             // a scaled index is the second operand of an address
             if (op == Op.add && ins[i.a].op == Op.shl && ins[i.b].op != Op.shl) { const t = i.a; i.a = i.b; i.b = t; }
             if (hcount > (1 << (HBITS - 1))) hashReset();
+            if ((op == Op.load || op == Op.store) && ins[i.a].op == Op.add && isConst(ins[i.a].b) && ins[i.a].ty == Ty.i64)
+            {   // a constant added to the address goes into the offset
+                const long k = cast(long)constVal(ins[i.a].b) + cast(int)i.c;
+                if (k == cast(int)k) { i.a = resolve(ins[i.a].a); i.c = cast(uint)cast(int)k; }
+            }
+            if (op == Op.load && ins[i.a].op == Op.globaddr)
+            {   // a load from an immutable table whose bytes are known
+                const c = tableLoad(v);
+                if (c != none) { i = &ins[v]; i.op = Op.copy; i.a = c; continue; }
+                i = &ins[v];
+            }
             if (op == Op.load && !kernNoLoadCse)
             {   // a load of what an earlier load read
                 uint h = hashKey(Op.load, i.ty, i.a, 0x10AD, i.c);
@@ -2185,6 +2389,8 @@ void gvnLicm()
                     i = &ins[v];
                     if (i.op != op) continue;   // (became a floating point comparison)
                 }
+                canonical(v);
+                i = &ins[v]; op = i.op;
                 const f = foldedValue(v);
                 i = &ins[v];        // (a constant may have been made)
                 if (f != none && f != v) { i.op = Op.copy; i.a = f; continue; }

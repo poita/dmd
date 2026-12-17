@@ -899,6 +899,10 @@ private int tryMain(const(char)[][] argv, out Param params)
                             params.v.verbose);
     }
 
+    {
+        import dmd.semantic3 : sem3CostDump;
+        sem3CostDump();
+    }
     if (workers.isChild)
         exitWorker(!global.errors);
 

@@ -241,6 +241,65 @@ void Statement_toIR(Statement s, ref IRState irs, StmtState* stmtstate)
         if (s._init)
             Statement_toIR(s._init, irs, &mystate);
         block* bpre = blx.curblock;
+        if (s.condition && rotateLoops())
+        {
+            incUsage(irs, s.condition.loc);
+            elem* ec = toElemDtor(s.condition, irs);
+            import dmd.glue.kdirect : constantBound;
+            if (smallCondition(ec) && !constantBound(s.condition))
+            {
+                /* For the kernel backend, which would otherwise rotate the loop itself: the
+                 * condition is tested before the loop and again at the end of each iteration
+                 *      bpre: init; if (!cond) goto break;  body ...  cont: increment; if (cond) goto body
+                 */
+                elem* ec2 = el_copytree(ec);
+                block_appendexp(bpre, ec);
+                block_next(blx, BC.iftrue, null);
+                // (an empty block that only enters the loop: what the loop optimizations hoist goes there)
+                block* bph = blx.curblock;
+                bpre.Bsucc.push(bph);
+                bpre.Bsucc.push(mystate.breakBlock);
+                block_next(blx, BC.goto_, null);
+                block* bbody = blx.curblock;
+                bph.Bsucc.push(bbody);
+                if (s._body)
+                    Statement_toIR(s._body, irs, &mystate);
+                blx.curblock.Bsucc.push(mystate.contBlock);
+                block_setLoc(blx.curblock, s.endloc);
+                block_next(blx, BC.goto_, mystate.contBlock);
+                if (s.increment)
+                {
+                    incUsage(irs, s.increment.loc);
+                    block_appendexp(mystate.contBlock, toElemDtor(s.increment, irs));
+                }
+                block_appendexp(mystate.contBlock, ec2);
+                mystate.contBlock.Bsucc.push(bbody);
+                mystate.contBlock.Bsucc.push(mystate.breakBlock);
+                block_next(blx, BC.iftrue, mystate.breakBlock);
+                return;
+            }
+            // not small: the usual shape, with the condition made already
+            block_next(blx,BC.goto_,null);
+            block* bcond = blx.curblock;
+            bpre.Bsucc.push(bcond);
+            mystate.contBlock.Bsucc.push(bcond);
+            block_appendexp(bcond, ec);
+            block_next(blx,BC.iftrue,null);
+            bcond.Bsucc.push(blx.curblock);
+            bcond.Bsucc.push(mystate.breakBlock);
+            if (s._body)
+                Statement_toIR(s._body, irs, &mystate);
+            blx.curblock.Bsucc.push(mystate.contBlock);
+            block_setLoc(blx.curblock, s.endloc);
+            block_next(blx, BC.goto_, mystate.contBlock);
+            if (s.increment)
+            {
+                incUsage(irs, s.increment.loc);
+                block_appendexp(mystate.contBlock, toElemDtor(s.increment, irs));
+            }
+            block_next(blx,BC.goto_, mystate.breakBlock);
+            return;
+        }
         block_next(blx,BC.goto_,null);
         block* bcond = blx.curblock;
         bpre.Bsucc.push(bcond);
@@ -1676,6 +1735,44 @@ void insertFinallyBlockGotos(block* startblock)
 /*************************************** private *******************************************/
 
 private:
+
+/* DMD_KERN_ELEMROT=1: with -O and the kernel backend, loops are lowered with their test at
+ * the bottom instead of being left for the kernel to rotate. Off: the kernel's loop unrolling
+ * looks for loops before they are rotated, and fewer were unrolled (whiteout ran 13% slower).
+ */
+private bool rotateLoops()
+{
+    import dmd.backend.kern.lower : kernEnabled;
+    __gshared int on = -1;
+    if (on < 0) on = getenv("DMD_KERN_ELEMROT") !is null;
+    return driverParams.optimize && on && kernEnabled(true);
+}
+
+/* Is the loop condition e small and without side effects, so that it can be evaluated in two places? */
+private bool smallCondition(elem* e)
+{
+    int budget = 12;
+    bool walk(elem* e)
+    {
+        if (--budget < 0) return false;
+        const op = e.Eoper;
+        switch (op)
+        {
+            case OPvar: case OPconst: case OPrelconst:
+                return true;
+            case OPind: case OPnot: case OPneg: case OPcom: case OPbool:
+                return walk(e.E1);
+            case OPadd: case OPmin: case OPmul: case OPand: case OPor: case OPxor:
+            case OPshl: case OPshr: case OPashr: case OPandand: case OPoror: case OPeqeq: case OPne:
+                return walk(e.E1) && walk(e.E2);
+            default:
+                if (OTrel(op)) return walk(e.E1) && walk(e.E2);
+                if (OTconv(op)) return walk(e.E1);
+                return false;
+        }
+    }
+    return walk(e);
+}
 
 private void block_setLoc(block* b, Loc loc) nothrow
 {

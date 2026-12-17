@@ -900,6 +900,7 @@ void emit()
             if (ins[v].op == Op.param && (ins[v].fl & Flive) && homeOf[v] >= 0 && regOf[v] != NOREG) storeHome(v);
     }
     blockLabel.setLen(B.n);
+    findTrampolines();
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
@@ -1006,9 +1007,15 @@ void emit()
                         // the moves may have used rax
                         movRR(RAX, gp(blk.cond, RAX));
                     }
+                    else if (k + 1 == ncase && thread(t) == next && !hasPhiMoves(bi, swsucc[blk.s0]))
+                    {   // the last case falls through: jne to the default
+                        b8(0x0F); b8(0x85); fixups.push(Fix(code.n, thread(swsucc[blk.s0]), 0)); b32(0);
+                        break;
+                    }
                     else { b8(0x0F); b8(0x84); fixups.push(Fix(code.n, thread(t), 0)); b32(0); }
                 }
                 const dflt = swsucc[blk.s0];
+                if (ncase && thread(swsucc[blk.s0 + ncase]) == next && !hasPhiMoves(bi, swsucc[blk.s0 + ncase]) && !hasPhiMoves(bi, dflt)) break;
                 phiMoves(bi, dflt);
                 if (thread(dflt) != next) jmpTo(dflt);
                 break;
@@ -1049,9 +1056,9 @@ public void x64Generate(Symbol* sfunc)
 {
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
     gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
-    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
     import dmd.backend.kern.ssa : SubTime;
-    { auto t = SubTime(4); layout(); }
+    { auto t = SubTime(4); layout(); callsLeft(); }
     { auto t = SubTime(5); liveness(); }
     { auto t = SubTime(6); regalloc(); }
     { auto t = SubTime(7); emit(); }

@@ -29,9 +29,9 @@ import dmd.mtype;
 import dmd.statement;
 import dmd.tokens;
 import dmd.typesem : size, toBasetype, nextOf, isZeroInit, equivalent, alignsize, isUnsigned, isIntegral;
-import dmd.funcsem : needsClosure, isVirtual;
+import dmd.funcsem : needsClosure, isVirtual, hasNestedFrameRefs;
 import dmd.expressionsem : toInteger;
-import dmd.dsymbolsem : toAlias;
+import dmd.dsymbolsem : toAlias, isPOD;
 import dmd.glue : totym;
 import dmd.glue.toir : IRState, intrinsic_op, retStyle;
 import dmd.glue.tocsym : toSymbol, toSrcpos;
@@ -43,6 +43,7 @@ import dmd.backend.cc;
 import dmd.backend.cdef;
 import dmd.backend.symbol : Symbol, symbol_add;
 import dmd.backend.ty;
+import dmd.backend.rtlsym : getRtlsym, RTLSYM;
 import dmd.backend.type : type, type_alignsize;
 import dmd.backend.kern.ssa;
 import dmd.backend.kern.lower : kernEnabled, kernDirectBegin, kernAccess, kernAddressTaken, kernCopied,
@@ -90,6 +91,8 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
             bool ok = kernDirectBegin(sfunc);
             if (ok)
             {
+                if (fd.vthis)   // (the context of a nested function is read by ethis())
+                    kernAccess(toSymbol(fd.vthis), 0, TYnptr, null, false);
                 d.scanS(fd.fbody);
                 ok = !bailed && kernDirectStart(sfunc);
             }
@@ -125,6 +128,19 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
  * then has the function, does not write them again
  */
 private __gshared bool[void*] staticsWritten;
+
+/* The functions written whose frames nested functions reach (hasNestedFrameRefs):
+ * the Soffset of their locals is known
+ */
+private __gshared bool[void*] framesWritten;
+
+/// fd has been written to the object file
+void noteFrameWritten(FuncDeclaration fd)
+{
+    import dmd.funcsem : hasNestedFrameRefs;
+    if (fd.hasNestedFrameRefs())
+        framesWritten[cast(void*)fd] = true;
+}
 
 /* Whether the kernel takes thread locals: their addresses are calls in the trees
  * (__tls_get_addr with PIC on ELF, the descriptor's thunk on Mach-O), which it has
@@ -193,13 +209,13 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
 {
     if (!fd.fbody) return "no body";
     if (irs.Cfile) return "C";
-    if (fd.isNested()) return "nested";
-    if (fd.vthis && !fd.isThis()) return "context";
-    if (fd.closureVars.length || fd.needsClosure()) return "closure";
-    {
-        import dmd.inline : declaresNestedFunction;
-        if (declaresNestedFunction(fd)) return "declares nested";
-    }
+    // a nested function: its context is a hidden parameter, as `this` is (see Direct.ethis)
+    if (fd.vthis && !fd.isThis() && !fd.isNested()) return "context";
+    if (fd.hasDualContext) return "dual context";
+    if (fd.needsClosure()) return "closure";
+    // locals that nested functions reach through the frame: the elem path lays them out
+    if (fd.closureVars.length || fd.hasNestedFrameRefs()) return "nested frame references";
+    if (fd.ident == Id.require || fd.ident == Id.ensure) return "contract";
     if (fd.v_argptr) return "variadic";
     if (fd.hasInlineAsm) return "asm";
     if (fd.isCtorDeclaration() || fd.isDtorDeclaration() || fd.isStaticCtorDeclaration() || fd.isStaticDtorDeclaration() ||
@@ -224,7 +240,7 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
         foreach (v; *fd.parameters)
         {
             if (v.storage_class & STC.lazy_) return "lazy parameter";
-            if (!v.isReference() && !valueTypeOk(v.type, false)) return "parameter type";
+            if (!v.isReference() && !valueTypeOk(v.type, false)) { if (whyOn()) fprintf(stderr, "KPTYPE %s\n", v.type.toChars()); return "parameter type"; }
             if (v.inClosure || v.inAlignSection) return "parameter in closure";
         }
     return null;
@@ -259,7 +275,8 @@ bool structOk(Type t)
     auto ts = t.toBasetype().isTypeStruct();
     if (!ts) return false;
     auto sd = ts.sym;
-    if (sd.sizeok != Sizeok.done || sd.isNested() || sd.postblit || sd.dtor || sd.hasCopyCtor || sd.hasMoveCtor ||
+    // (a nested struct's context pointer is a field: copying it is a copy of its bytes)
+    if (sd.sizeok != Sizeok.done || sd.postblit || sd.dtor || sd.hasCopyCtor || sd.hasMoveCtor ||
         sd.alignment.isPack() || sd.structsize == 0 || sd.structsize > 64)
         return false;
     // the fields: plain values, at their natural places
@@ -267,6 +284,13 @@ bool structOk(Type t)
         if (!(scalarOk(v.type) || v.type.toBasetype().ty == Tarray || structOk(v.type)))
             return false;
     return true;
+}
+
+/// A struct that is not POD (a nested one): passed by the address of a copy
+bool nonPod(Type t)
+{
+    auto ts = t.toBasetype().isTypeStruct();
+    return ts && !ts.sym.isPOD();
 }
 
 bool valueTypeOk(Type t, bool voidOk)
@@ -404,6 +428,15 @@ struct Direct
                 return true;
             case STMT.Scope:
                 return check(s.isScopeStatement().statement);
+            case STMT.UnrolledLoop:
+            {   // static foreach and foreach over a sequence: each copy of the body continues to the next
+                brkOpen++; contOpen++;
+                bool ok = true;
+                foreach (s2; s.isUnrolledLoopStatement().statements[])
+                    if (!check(s2)) { ok = false; break; }
+                brkOpen--; contOpen--;
+                return ok;
+            }
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -462,8 +495,10 @@ struct Direct
                 return contOpen > 0 || no("continue outside loop");
             case STMT.Import:
                 return true;
+            case STMT.Throw:
+                return check(s.isThrowStatement().exp, false);
             default:
-                return no("statement");
+                { if (whyOn()) fprintf(stderr, "KSTMT %d\n", cast(int)s.stmt); return no("statement"); }
         }
     }
     uint brkOpen, contOpen, switchesOpen;   // (check: enclosing break and continue targets, switches)
@@ -505,6 +540,7 @@ struct Direct
                 return no("dot of type");
             }
             case EXP.this_:
+                if (!ownThis(e)) return no("outer this");
                 return fd.vthis && e.type.toBasetype().ty == Tstruct || no("this lvalue");
             case EXP.star:
                 return check(e.isPtrExp().e1, false);
@@ -532,6 +568,120 @@ struct Direct
         }
     }
 
+    /// `this` of fd itself, not of an enclosing function (ThisExp.var: see visitThis in e2ir)
+    bool ownThis(Expression e)
+    {
+        auto te = e.isThisExp();
+        return !te || !te.var || te.var.toParent2() is fd;
+    }
+
+    /* ------------------------------------------------------------ contexts (as getEthis in toir)
+     * The context of a nested function is its hidden parameter fd.vthis. getEthis() builds
+     * an expression from it: here that is an EV, a value or a load not yet made (OPind),
+     * since a variable's address is that expression with OPaddr in front.
+     */
+    static struct EV { uint p = none; bool ind; bool sthis; }
+
+    /// The frames of these functions are laid out (their locals that nested functions reach have Soffset)
+    static bool frameWritten(FuncDeclaration f) { return framesWritten.length && (cast(void*)f in framesWritten) !is null; }
+
+    uint evValue(EV ev)
+    {
+        if (ev.sthis) return thisValue();
+        if (ev.ind) return load(Ty.i64, Addr(ev.p, 0));
+        return ev.p;
+    }
+
+    /// *(ev + off)
+    EV evDeref(EV ev, uint off, bool emit)
+    {
+        EV r; r.ind = true;
+        if (emit)
+        {
+            r.p = evValue(ev);
+            if (off) r.p = joinAddr(Addr(r.p, off));
+        }
+        return r;
+    }
+
+    /** The walk of getEthis(target, fdp, origSc): emit = false only checks that it can be
+     * made (no frame address of fd, no dual contexts)
+     */
+    bool ethis(Dsymbol target, Dsymbol fdp, Dsymbol origSc, bool emit, ref EV ev)
+    {
+        import dmd.dsymbolsem : toParentP, followInstantiationContext;
+        Dsymbol ctxt0 = fdp ? fdp : target;
+        Dsymbol ctxt1 = origSc ? origSc.toParent2() : null;
+        if (!fdp) fdp = target.toParent2();
+        Dsymbol fdparent = fdp;
+        if (target.ident == Id.require || target.ident == Id.ensure) return no("contract context");
+        if (fdparent is fd)
+        {   // a function nested in fd: fd has no frame references (functionOk)
+            if (fd.vthis) ev.sthis = true;
+            else if (emit) ev.p = konst(Ty.i64, 0);
+            return true;
+        }
+        if (!fd.vthis) return no("no context");
+        ev.sthis = true;
+        Dsymbol s = fd;
+        while (target !is s)
+        {
+            if (auto f = s.isFuncDeclaration())
+            {
+                if (f.hasDualContext) return no("dual context");
+            }
+            else
+            {
+                auto ad = s.isAggregateDeclaration();
+                if (!ad || !ad.isNested() || !ad.vthis) return no("context of aggregate");
+                if (ad.vthis2 || followInstantiationContext(ad, ctxt0, ctxt1)) return no("dual context");
+                ev = evDeref(ev, ad.vthis.offset, emit);
+            }
+            auto up = s.toParentP(ctxt0, ctxt1);
+            if (!up) return no("context");
+            if (fdparent is up) break;
+            auto fdp2 = up.isFuncDeclaration();
+            if (fdp2 && fdp2.hasNestedFrameRefs()) ev = evDeref(ev, 0, emit);
+            s = up;
+        }
+        return true;
+    }
+
+    /// v is a local of an enclosing function, reached through the context
+    bool outerVarOk(VarDeclaration v, Dsymbol origSc = null)
+    {
+        auto fv = v.toParent2().isFuncDeclaration();
+        if (!fv) return no("variable of another function");
+        if (v.isReference() || refVar(v)) return no("outer reference");
+        if (v.inAlignSection) return no("outer aligned variable");
+        if (fv.isNRVO && fv.nrvo_var is v || fv.shidden && v.nrvo) return no("outer result variable");
+        if (!valueTypeOk(v.type, false)) return no("outer variable type");
+        if (fv.isVirtual() && (fv.fdrequire || fv.fdensure)) return no("outer variable of contracts");
+        if (!v.inClosure && !frameWritten(fv)) return no("outer frame not laid out");
+        EV ev;
+        if (!ethis(fv, null, origSc, false, ev)) return false;
+        return ev.ind || no("outer variable address");
+    }
+
+    /// The place of outer variable v (outerVarOk)
+    LV outerVar(VarDeclaration v, Dsymbol origSc)
+    {
+        LV r;
+        auto fv = v.toParent2().isFuncDeclaration();
+        EV ev;
+        if (!ethis(fv, null, origSc, true, ev) || !ev.ind) { bail("direct: outer variable"); r.a = Addr(konst(Ty.i64, 0), 0); return r; }
+        int off;
+        if (v.inClosure) off = v.offset;
+        else
+        {
+            off = cast(int)symOf(v).Soffset;
+            if (fv.vthis) off -= cast(int)symOf(fv.vthis).Soffset;
+        }
+        r.a = splitAddr(ev.p);
+        r.a.off += off;
+        return r;
+    }
+
     bool checkVar(VarDeclaration v)
     {
         if (v.ident == Id.ctfe) return true;
@@ -542,7 +692,7 @@ struct Direct
             if (v.storage_class & STC.manifest) return no("manifest");
             return valueTypeOk(v.type, false) || no("global type");
         }
-        if (v.parent !is fd && v.toParent2() !is fd) return no("variable of another function");
+        if (v.parent !is fd && v.toParent2() !is fd) return outerVarOk(v);
         if (v.inClosure || v.inAlignSection) return no("closure variable");
         if (v.isReference() && !v.isParameter() && !refInit(v)) return no("ref local");
         if (!v.isReference() && !valueTypeOk(v.type, false)) return no("variable type");
@@ -573,6 +723,7 @@ struct Direct
                 return checkVar(v);
             }
             case EXP.this_:
+                if (!ownThis(e)) return no("outer this");
                 return fd.vthis !is null || no("this");
             case EXP.dotVariable:
             case EXP.star:
@@ -773,6 +924,7 @@ struct Direct
     bool checkStructLit(StructLiteralExp sle)
     {
         if (!structOk(sle.type)) return no("struct literal type");
+        if (sle.sd.isNested()) return no("nested struct literal");
         if (sle.useStaticInit || sle.origin !is sle) return no("struct literal init");
         auto sd = sle.sd;
         if (!sle.elements || sle.elements.length != sd.fields.length) return no("struct literal elements");
@@ -814,7 +966,14 @@ struct Direct
         if (!tf) return no("call type");
         if (intrinsic_op(f) != -1) return no("intrinsic");
         if (f.ident == Id.__alloca) return no("alloca");
-        if (f.isNested() || (f.vthis && !f.isThis())) return no("call of nested function");
+        if (f.vthis && !f.isThis() && !f.isNested()) return no("call of function with context");
+        if (f.isNested())
+        {   // its context is passed as `this` is
+            if (f.hasDualContext) return no("call of dual context function");
+            if (ce.e1.op != EXP.variable) return no("nested call target");
+            EV ev;
+            if (!ethis(f, f.toParentLocal(), null, false, ev)) return false;
+        }
         if (tf.parameterList.varargs != VarArg.none) return no("variadic call");
         if (tf.linkage != LINK.d && tf.linkage != LINK.c) return no("call linkage");
         if (retStyle(tf, f.needThis()) == RET.stack) return no("result in memory");
@@ -900,6 +1059,10 @@ struct Direct
                 foreach (s2; s.isCompoundStatement().statements[]) scanS(s2);
                 break;
             case STMT.Scope: scanS(s.isScopeStatement().statement); break;
+            case STMT.Throw: scanE(s.isThrowStatement().exp); break;
+            case STMT.UnrolledLoop:
+                foreach (s2; s.isUnrolledLoopStatement().statements[]) scanS(s2);
+                break;
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -1197,6 +1360,23 @@ struct Direct
             case STMT.Scope:
                 lowerS(s.isScopeStatement().statement);
                 break;
+            case STMT.UnrolledLoop:
+            {
+                const x = newBlock();
+                foreach (s2; s.isUnrolledLoopStatement().statements[])
+                {
+                    if (!s2) continue;
+                    const c = newBlock();
+                    loops ~= Loop(x, c);
+                    lowerS(s2);
+                    loops.pop();
+                    jumpTo(c);
+                    sealBlock(c); startBlock(c);
+                }
+                jumpTo(x);
+                sealBlock(x); startBlock(x);
+                break;
+            }
             case STMT.If:
             {
                 auto si = s.isIfStatement();
@@ -1219,7 +1399,7 @@ struct Direct
             {
                 auto sf = s.isForStatement();
                 lowerS(sf._init);
-                if (sf.condition && !kdNoRotate && smallCond(sf.condition))
+                if (sf.condition && !kdNoRotate && smallCond(sf.condition) && !constantBound(sf.condition))
                 {   /* rotated here, as the kernel's rotateLoops would do (with a control flow analysis
                      * for each loop): the test before the loop and again at its bottom
                      *      if (c) { ph: do { body; c: increment; } while (c); }
@@ -1358,6 +1538,25 @@ struct Direct
                 break;
             case STMT.Import:
                 break;
+            case STMT.Throw:
+            {   // a call of the runtime's throw, which does not return (as s2ir)
+                V x = value(s.isThrowStatement().exp);
+                if (bailed) return;
+                auto sf = getRtlsym(config.ehmethod == EHmethod.EH_DWARF ? RTLSYM.THROWDWARF : RTLSYM.THROWC);
+                const pbase = paramTmp.n;
+                CallArg a;
+                a.pre.lo = val(x.lo); a.ety = TYnptr; a.psize = 8; a.alsize = 8;
+                paramTmp.push(a);
+                CallDesc cd;
+                cd.sf = sf; cd.tyf = sf.Stype.Tty;
+                cd.rty = TYvoid; cd.rti = ti(Type.tvoid);
+                callCore(cd, pbase);
+                if (bailed) return;
+                endBlock();
+                B[cur].term = Term.exit;
+                deadBlock();
+                break;
+            }
             default:
                 bail("direct: statement");
                 break;
@@ -1490,6 +1689,8 @@ struct Direct
             case EXP.variable:
             {
                 auto v = e.isVarExp().var.isVarDeclaration();
+                if (!v.isDataseg() && v.parent !is fd && v.toParent2() !is fd)
+                    return outerVar(v, e.isVarExp().originalScope);
                 Symbol* s = symOf(v);
                 if (refVar(v))
                 {   // the parameter is the address
@@ -2194,6 +2395,12 @@ struct Direct
         // the arguments, left to right
         const pbase = paramTmp.n;
         uint thisv = none;
+        if (f.isNested())
+        {   // the context, passed where `this` is
+            EV ev;
+            if (!ethis(f, f.toParentLocal(), null, true, ev)) { bail("direct: nested call"); return r; }
+            thisv = evValue(ev);
+        }
         if (auto dv = ce.e1.isDotVarExp())
         {
             auto t = dv.e1.type.toBasetype();
@@ -2214,6 +2421,17 @@ struct Direct
             {
                 const lv = lvalue(arg);
                 a.pre.lo = lv.si != none ? joinAddr(Addr(frameAddr(lv.si, 0), lv.off)) : joinAddr(lv.a);
+                a.ety = TYnptr;
+                a.psize = 8; a.alsize = 8;
+            }
+            else if (nonPod(arg.type))
+            {   // a struct that is not POD (a nested one) is passed as the address of a copy (ISX64REF in e2ir)
+                const x = value(arg);
+                if (bailed) { paramTmp.n = pbase; return r; }
+                LV lv;
+                lv.si = newTemp((ti(arg.type).size + 7) & ~7);
+                write(lv, x, arg.type);
+                a.pre.lo = frameAddr(lv.si, 0);
                 a.ety = TYnptr;
                 a.psize = 8; a.alsize = 8;
             }
@@ -2282,4 +2500,34 @@ struct Direct
         }
         return callCore(cd, pbase);
     }
+}
+
+/* Is loop condition e a comparison with a constant, or with a variable initialized with one (the
+ * limit of foreach over a range)? The kernel unrolls loops that run a constant number of times
+ * before it rotates loops, and takes only those it has not rotated yet, so these are left to it.
+ */
+public bool constantBound(Expression e)
+{
+    import dmd.init : ExpInitializer;
+    if (e.op != EXP.lessThan && e.op != EXP.lessOrEqual && e.op != EXP.greaterThan && e.op != EXP.greaterOrEqual &&
+        e.op != EXP.equal && e.op != EXP.notEqual) return false;
+    static bool constant(Expression x)
+    {
+        while (x.op == EXP.cast_) x = x.isCastExp().e1;
+        if (x.isConst()) return true;
+        if (auto ve = x.isVarExp())
+            if (auto v = ve.var.isVarDeclaration())
+                if (v._init)
+                    if (auto ei = v._init.isExpInitializer())
+                    {
+                        auto ie = ei.exp;
+                        if (ie.op == EXP.construct || ie.op == EXP.blit || ie.op == EXP.assign)
+                            ie = ie.isBinExp().e2;      // (a construction `limit = 4`)
+                        while (ie.op == EXP.cast_) ie = ie.isCastExp().e1;
+                        return ie.isConst() != 0;
+                    }
+        return false;
+    }
+    auto be = e.isBinExp();
+    return constant(be.e1) || constant(be.e2);
 }

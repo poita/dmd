@@ -62,7 +62,7 @@ __gshared
 
 // ---------------------------------------------------------------- encoder
 
-struct Mem { ubyte base = NOREG, index = NOREG, shift; int disp; void* sym; }
+struct Mem { ubyte base = NOREG, index = NOREG, shift; int disp; void* sym; ubyte ext; }    // ext: index is 0 64 bits, 1 a 32 bit one zero extended, 2 sign extended
 
 void w32(uint v) { pragma(inline, true); if (code.n + 4 > code.cap) code.grow(code.n + 64); *cast(uint*)(code.p + code.n) = v; code.n += 4; }
 uint R(uint r) { pragma(inline, true); return r & 31; }
@@ -179,6 +179,27 @@ void symAddr(uint d, void* sym, long off, bool descriptor = false)
 }
 
 /// Load or store register rt (a floating point register if fp) of 1 << szlog bytes
+/// The register and bit number tested by (x & 2^b), or ((x >> k) & 2^b) with the shift folded in
+uint bitOf(uint and_, out ubyte bit)
+{
+    auto a = &ins[and_];
+    const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+    while (!((m >> bit) & 1)) bit++;
+    auto sh = &ins[a.a];
+    if ((sh.op == Op.shr || sh.op == Op.sar) && (sh.fl & Ffused)) { bit += cast(ubyte)constVal(sh.b); return gp(sh.a, TA); }
+    return gp(a.a, TA);
+}
+
+/// The option field of a register offset for index extension ext: lsl, uxtw, sxtw
+uint extOpt(ubyte ext) { return ext == 0 ? 0x6000 : ext == 1 ? 0x4000 : 0xC000; }
+
+/// d = m.base + the index of m, extended and shifted
+void addIndex(uint d, ref const Mem m)
+{
+    if (m.ext == 0) w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | d);
+    else w32(0x8B200000 | (m.index << 16) | ((m.ext == 1 ? 2 : 6) << 13) | (m.shift << 10) | (R(m.base) << 5) | d);   // add d, base, w, uxtw/sxtw #shift
+}
+
 void ldst(bool load, uint szlog, bool fp, uint rt, Mem m)
 {
     const op = ((szlog & 3) << 30) | (fp ? 0x0400_0000 : 0) | (load ? 0x0040_0000 : 0) | (szlog == 4 ? 0x0080_0000 : 0) | R(rt);   // (q: size 0, opc 1x)
@@ -187,10 +208,10 @@ void ldst(bool load, uint szlog, bool fp, uint rt, Mem m)
     {
         if (m.disp == 0 && (m.shift == 0 || m.shift == szlog))
         {
-            w32(op | 0x38206800 | (m.index << 16) | (m.shift ? 0x1000 : 0) | (R(m.base) << 5));
+            w32(op | 0x38200800 | extOpt(m.ext) | (m.index << 16) | (m.shift ? 0x1000 : 0) | (R(m.base) << 5));
             return;
         }
-        w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | TADDR);     // add x13, base, index, lsl shift
+        addIndex(TADDR, m);     // add x13, base, index, lsl shift
         m.base = TADDR;
     }
     const d = m.disp;
@@ -211,7 +232,7 @@ void lea(uint d, Mem m)
     if (m.sym) { symAddr(d, m.sym, m.disp); return; }
     if (m.index != NOREG)
     {
-        w32(0x8B000000 | (m.index << 16) | (m.shift << 10) | (R(m.base) << 5) | d);
+        addIndex(d, m);
         if (m.disp) addImm(d, d, m.disp);
         return;
     }
@@ -246,6 +267,20 @@ uint gp(uint v, uint scratch)
     }
     if (i.fl & Ffused)
     {
+        if (i.op == Op.shr || i.op == Op.sar)
+        {   // a shift folded into a bit test, used on its own
+            const a = gp(i.a, scratch);
+            const w = i.ty == Ty.i64;
+            const n = cast(uint)constVal(i.b);
+            w32((i.op == Op.shr ? (w ? 0xD340FC00 : 0x53007C00) : (w ? 0x9340FC00 : 0x13007C00)) | (n << 16) | (a << 5) | scratch);
+            return scratch;
+        }
+        if (i.op == Op.sext || i.op == Op.zext)
+        {   // an extended index used on its own
+            const a = gp(i.a, scratch);
+            w32(i.op == Op.sext ? 0x93407C00 | (a << 5) | scratch : 0x2A0003E0 | (a << 16) | scratch);
+            return scratch;
+        }
         if (i.op == Op.shl)
         {   // a scaled index used on its own
             const a = gp(i.a, scratch);
@@ -312,8 +347,11 @@ Mem addrMem(uint base, int off)
         Mem m; m.disp = off;
         m.base = cast(ubyte)gp(i.a, TBASE);
         auto j = &ins[i.b];
-        if (j.op == Op.shl && (j.fl & Ffused)) { m.index = cast(ubyte)gp(j.a, TIDX); m.shift = cast(ubyte)constVal(j.b); }
-        else m.index = cast(ubyte)gp(i.b, TIDX);
+        uint x = i.b;
+        if (j.op == Op.shl && (j.fl & Ffused)) { x = j.a; m.shift = cast(ubyte)constVal(j.b); }
+        auto e = &ins[x];
+        if ((e.op == Op.sext || e.op == Op.zext) && (e.fl & Ffused)) { m.ext = e.op == Op.sext ? 2 : 1; x = e.a; }
+        m.index = cast(ubyte)gp(x, TIDX);
         return m;
     }
     return Mem(cast(ubyte)gp(base, TBASE), NOREG, 0, off);
@@ -385,14 +423,13 @@ JC emitCmp(uint v, bool forBranch)
     const signed = cond >= Cond.lt && cond <= Cond.ge;
     if (ins[i.a].op == Op.and && (ins[i.a].fl & Ffused))
     {   // test bits
-        const x = gp(ins[i.a].a, TA);
         const ulong mask = w ? constVal(ins[i.a].b) : cast(uint)constVal(ins[i.a].b);
         if (forBranch && useTbz && mask && !(mask & (mask - 1)))
         {
-            ubyte bit = 0;
-            while (!((mask >> bit) & 1)) bit++;
+            ubyte bit; const x = bitOf(i.a, bit);
             return JC(cond == Cond.eq ? 3 : 4, 0, cast(ubyte)x, w, bit);
         }
+        const x = gp(ins[i.a].a, TA);
         if (!logImm(3, w, ZR, x, mask))
         {
             movImm(TB, mask);
@@ -834,38 +871,72 @@ void emitSwitch(uint bi, uint next)
             return;
         }
     }
+    // the case whose target comes next, when it can end the last chain with a branch to the default
+    bool inverted = false;
+    const dfltMoves = hasPhiMoves(bi, dflt);
+    bool flagsSet = false;     // the flags still hold the comparison with flagsVal
+    long flagsVal;
+    void caseBranch(long cv, uint cond, uint tgt, ubyte kind)
+    {   // compare with a case value and branch on cond (0 eq, 1 ne); zero uses cbz/cbnz
+        if (flagsSet && cv == flagsVal) { fixups.push(Fix(code.n, tgt, kind)); w32(0x54000000 | cond); }
+        else if (cv == 0) { fixups.push(Fix(code.n, tgt, kind)); w32((cond ? 0xB5000000 : 0xB4000000) | r); }
+        else { cmpConst(r, cv); fixups.push(Fix(code.n, tgt, kind)); w32(0x54000000 | cond); }
+    }
     void search(uint lo, uint hi, bool last)
     {
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         if (hi - lo <= 4)
         {
+            uint kn = none;
+            if (last && !dfltMoves)
+                foreach (k; lo .. hi) { const t = swsucc[swOrder[k]]; if (thread(t) == next && !hasPhiMoves(bi, t)) { kn = k; break; } }
             foreach (k; lo .. hi)
             {
-                cmpConst(r, swval[swOrder[k]]);
+                scope (exit) flagsSet = false;
+                if (k == kn) continue;
                 const t = swsucc[swOrder[k]];
                 if (hasPhiMoves(bi, t))
-                {   // b.ne over the moves and the jump
-                    const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x54000001);
+                {   // branch on not equal over the moves and the jump
+                    const fx = fixups.n;
+                    caseBranch(swval[swOrder[k]], 1, none, FixCond | FixLocal);
                     phiMoves(bi, t);
                     jmpTo(t);
                     fixups[fx].tgt = code.n;
                 }
-                else { fixups.push(Fix(code.n, thread(t), FixCond)); w32(0x54000000); }
+                else caseBranch(swval[swOrder[k]], 0, thread(t), FixCond);
             }
+            if (kn != none) { caseBranch(swval[swOrder[kn]], 1, thread(dflt), FixCond); inverted = true; return; }
             if (!last) { swDflt.push(fixups.push(Fix(code.n, none, FixLocal))); w32(0x14000000); }
             return;
         }
         const mid = (lo + hi) / 2;
         cmpConst(r, swval[swOrder[mid]]);
         const fx = fixups.push(Fix(code.n, none, FixCond | FixLocal)); w32(0x5400000B);    // b.lt
+        flagsSet = true; flagsVal = swval[swOrder[mid]];
         search(mid, hi, false);
+        flagsSet = false;
         fixups[fx].tgt = code.n;
         search(lo, mid, last);
     }
     search(0, ncase, true);
+    if (!dfltMoves)
+    {   // the chains jump straight to the default; when the last one ended in the next block, that is all
+        foreach (f; swDflt[]) { fixups[f].tgt = thread(dflt); fixups[f].kind = 0; }
+        swDflt.n = 0;
+        if (inverted) return;
+    }
     foreach (f; swDflt[]) fixups[f].tgt = code.n;
     phiMoves(bi, dflt);
     if (thread(dflt) != next) jmpTo(dflt);
+}
+
+/// Whether block b has no code and returns, a scalar value if any
+bool emptyReturn(uint b)
+{
+    auto rb = &B[b];
+    if (rb.term != Term.ret && (rb.term != Term.retv || rb.retHfaN || hfaForwarded(b))) return false;
+    foreach (p; bStart[b] .. bEnd[b]) if (order[p] != none && ins[order[p]].op != Op.phi) return false;
+    return true;
 }
 
 /// Return: the first one has the epilogue, the others jump to it when it is more than a few instructions
@@ -974,6 +1045,28 @@ void emitIns(uint v)
         static immutable uint[6] opcRR = [0x0B000000, 0x4B000000, 0, 0x0A000000, 0x2A000000, 0x4A000000];
         const k = i.op - Op.add;
         const d = dst(v);
+        if (i.op == Op.add || i.op == Op.sub)
+        {   // multiply-add: madd d = m.a * m.b + o, msub d = o - m.a * m.b
+            const mb = ins[i.b].op == Op.mul && (ins[i.b].fl & Ffused);
+            const ma = !mb && i.op == Op.add && ins[i.a].op == Op.mul && (ins[i.a].fl & Ffused);
+            if (mb || ma)
+            {
+                const m = mb ? i.b : i.a, o = mb ? i.a : i.b;
+                const x = gp(ins[m].a, TA), y = gp(ins[m].b, TB), z = gp(o, TIDX);
+                w32(sf(w) | (i.op == Op.add ? 0x1B000000 : 0x1B008000) | (y << 16) | (z << 10) | (x << 5) | d);
+                finish(v, d); return;
+            }
+            const sb = ins[i.b].op == Op.shl && (ins[i.b].fl & Ffused);
+            const sa = !sb && i.op == Op.add && ins[i.a].op == Op.shl && (ins[i.a].fl & Ffused);
+            if (sb || sa)
+            {   // with a shifted register: d = o + (x << n), d = o - (x << n)
+                const m = sb ? i.b : i.a, o = sb ? i.a : i.b;
+                const x = gp(ins[m].a, TA), z = gp(o, TIDX);
+                const n = cast(uint)constVal(ins[m].b);
+                w32(sf(w) | (i.op == Op.add ? 0x0B000000 : 0x4B000000) | (x << 16) | (n << 10) | (z << 5) | d);
+                finish(v, d); return;
+            }
+        }
         const a = gp(i.a, TA);
         if (isConst(i.b))
         {
@@ -1301,6 +1394,7 @@ void emit()
             if (ins[v].op == Op.param && (ins[v].fl & Flive) && homeOf[v] >= 0 && regOf[v] != NOREG) stSlot(regOf[v], homeOf[v]);
     }
     blockLabel.setLen(B.n);
+    findTrampolines();
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
@@ -1371,6 +1465,20 @@ void emit()
                 phiMoves(bi, blk.s0);
                 const h = thread(blk.s0);
                 if (h == next) break;
+                if (emptyReturn(h))
+                {   // a jump to a block that only returns: return here
+                    auto rb = &B[h];
+                    if (rb.term == Term.retv)
+                    {
+                        const m0 = moves.n;
+                        moves.push(Move(retReg1, rb.cond));
+                        if (rb.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, rb.retHi));
+                        parallelMoves(m0);
+                    }
+                    noteEndLine(code.n);
+                    leave();
+                    break;
+                }
                 // loop rotation: a jump to a block that only tests and branches gets a copy of the test
                 auto hb = &B[h];
                 if (hb.term == Term.br && (ins[hb.cond].fl & Ffused) && ins[hb.cond].op == Op.cmp && testOnly(h)
@@ -1389,7 +1497,14 @@ void emit()
             {
                 const c = blk.cond;
                 JC jc;
-                if (ins[c].fl & Ffused) jc = emitCmp(c, true);
+                if (ins[c].op == Op.and && (ins[c].fl & Ffused))
+                {   // one bit: tbnz, or tst and b.ne
+                    const w = ins[c].ty == Ty.i64;
+                    const ulong m = w ? constVal(ins[c].b) : cast(uint)constVal(ins[c].b);
+                    if (useTbz) { ubyte bit; const x = bitOf(c, bit); jc = JC(4, 0, cast(ubyte)x, w, bit); }
+                    else { logImm(3, w, ZR, gp(ins[c].a, TA), m); jc = JC(0, 1); }
+                }
+                else if (ins[c].fl & Ffused) jc = emitCmp(c, true);
                 else jc = JC(2, 0, cast(ubyte)gp(c, TA), false);
                 const tMoves = hasPhiMoves(bi, blk.s0);
                 if (!tMoves)
@@ -1565,11 +1680,16 @@ public void a64Generate(Symbol* sfunc)
     fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
+    { import core.stdc.stdlib : getenv; fuseExtIndex = !getenv("DMD_KERN_NOEXTIDX"); }
+    { import core.stdc.stdlib : getenv; fuseMulAdd = !getenv("DMD_KERN_NOMADD"); }
     code.n = 0;
     wideFp = false;
-    foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
+    import dmd.backend.kern.vec : vectorised;
+    if (vectorised)     // (only the vectoriser makes v4 values)
+        foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
     keepConstants();
     layout();
+    callsLeft();
     useTbz = order.n < 1500;        // test-and-branch reaches 32 KB
     liveness();
     regalloc();

@@ -42,8 +42,12 @@ private struct Stream { uint base; int off; bool store; }
 private enum K : ubyte { outside, vec, control, index, addr }
 
 /// Vectorises the loops that qualify. Returns whether there was one (the control flow graph is analyzed again)
+/// Did the last vectorizeLoops() make vector instructions?
+__gshared bool vectorised;
+
 bool vectorizeLoops()
 {
+    vectorised = false;
     import core.stdc.stdlib : getenv;
     __gshared int off = -1;
     if (off < 0) off = getenv("DMD_KERN_NOVEC") !is null;
@@ -56,6 +60,7 @@ bool vectorizeLoops()
         if (h >= B.n || B[h].loop != h || loopEnd[h] == none) continue;
         if (tryVec(h)) any = true;
     }
+    vectorised = any;
     return any;
 }
 

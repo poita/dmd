@@ -64,6 +64,8 @@ __gshared
     Vec!uint reloadVals;     // the values that have one
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
+    bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
+    bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
@@ -140,6 +142,23 @@ bool producesValue(ref Ins i)
     }
 }
 
+/// (x >> k) & 2^b tested for a branch: the shift goes into the bit number (AArch64 tbz)
+void fuseBitShift(uint and_, uint bi)
+{
+    auto a = &ins[and_];
+    const sh = a.a;
+    auto s = &ins[sh];
+    if ((s.op != Op.shr && s.op != Op.sar) || s.ty != a.ty || !isConst(s.b) || uses[sh] != 1 || blockOf[sh] != bi ||
+        (s.fl & (Fhoisted | Ffused)) || isVirtual(ins[s.a].op)) return;
+    const width = a.ty == Ty.i64 ? 64 : 32;
+    const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+    uint bit = 0;
+    while (!((m >> bit) & 1)) bit++;
+    if (bit + constVal(s.b) < width) s.fl |= Ffused;
+}
+
+private __gshared Vec!uint extUses;     // per instruction: uses as an extended index
+
 /// Decide what is folded into its user, lay the blocks out in reverse postorder and number the instructions
 void layout()
 {
@@ -163,18 +182,20 @@ void layout()
     }
     bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op) && (fuseIndexOffs || !(i.fl & Foffs)); }
     // the sum of a base and an index that is used with an offset is made once, in a register
-    if (!fuseIndexOffs)
-        foreach (ri; 0 .. rpoList.n)
-        {
-            auto blk = &B[rpoList[ri]];
-            foreach (v; blk.first .. blk.last)
-            {
-                auto i = &ins[v];
-                if ((i.fl & Flive) && (i.op == Op.load || i.op == Op.store) && i.c != 0 && uses[i.a] > 1) ins[i.a].fl |= Foffs;
-            }
-        }
-    // a shift that only scales the index of fused addresses becomes part of the addressing mode
+    bool anyShl = false;
     foreach (ri; 0 .. rpoList.n)
+    {
+        auto blk = &B[rpoList[ri]];
+        foreach (v; blk.first .. blk.last)
+        {
+            auto i = &ins[v];
+            if (!(i.fl & Flive)) continue;
+            if (i.op == Op.shl) anyShl = true;
+            else if (!fuseIndexOffs && (i.op == Op.load || i.op == Op.store) && i.c != 0 && uses[i.a] > 1) ins[i.a].fl |= Foffs;
+        }
+    }
+    // a shift that only scales the index of fused addresses becomes part of the addressing mode
+    if (anyShl) foreach (ri; 0 .. rpoList.n)
     {
         auto blk = &B[rpoList[ri]];
         foreach (v; blk.first .. blk.last)
@@ -183,13 +204,47 @@ void layout()
             if ((i.fl & Flive) && addrOnly(v) && ins[i.b].op == Op.shl) addrUses[i.b]++;
         }
     }
-    foreach (ri; 0 .. rpoList.n)
+    if (anyShl) foreach (ri; 0 .. rpoList.n)
     {
         auto blk = &B[rpoList[ri]];
         foreach (v; blk.first .. blk.last)
         {
             auto j = &ins[v];
             if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && j.ty == Ty.i64) j.fl |= Ffused;
+        }
+    }
+    if (fuseExtIndex)
+    {
+        extUses.setLen(ins.n);
+        foreach (ref e; extUses[]) e = 0;
+    }
+    if (fuseExtIndex)
+    {   // count the address uses of 32 to 64 bit extensions: as the index of a fused add, directly or scaled
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                auto i = &ins[v];
+                if (!(i.fl & Flive)) continue;
+                // (each user once: a scaling shift is one use of the extension however many addresses share it)
+                uint x = none;
+                if (i.op == Op.shl && (i.fl & Ffused)) x = i.a;
+                else if (addrOnly(v) && ins[i.b].op != Op.shl) x = i.b;
+                if (x != none && (ins[x].op == Op.sext || ins[x].op == Op.zext) && ins[x].c == 32) extUses[x]++;
+            }
+        }
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+            {
+                auto j = &ins[v];
+                if ((j.fl & Flive) && (j.op == Op.sext || j.op == Op.zext) && j.c == 32 && j.ty == Ty.i64 && extUses[v] == uses[v] && uses[v] &&
+                    !(j.fl & (Ffused | Fhoisted)) && !isVirtual(ins[j.a].op))
+                    j.fl |= Ffused;
+                extUses[v] = 0;
+            }
         }
     }
     foreach (ri; 0 .. rpoList.n)
@@ -200,6 +255,14 @@ void layout()
         {   // a compare whose only use is the branch of its block is emitted with the branch
             const c = blk.cond;
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi) ins[c].fl |= Ffused;
+            // a branch on one bit (x & 2^k) tests the bit
+            auto a = &ins[c];
+            if (fuseTests && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
+                !(a.fl & (Fhoisted | Ffused)) && !isVirtual(ins[a.a].op))
+            {
+                const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+                if (m && !(m & (m - 1))) { a.fl |= Ffused; fuseBitShift(c, bi); }
+            }
         }
         // (x & constant) compared with zero: the compare tests the bits
         if (fuseTests) foreach (v; blk.first .. blk.last)
@@ -208,7 +271,12 @@ void layout()
             if (c.op != Op.cmp || !(c.fl & Flive) || (c.fl & Fhoisted) || (c.c != Cond.eq && c.c != Cond.ne) || (c.ty != Ty.i32 && c.ty != Ty.i64)) continue;
             if (!isConst(c.b) || constVal(c.b) != 0) continue;
             auto a = &ins[c.a];
-            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi) a.fl |= Ffused;
+            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
+            {
+                a.fl |= Ffused;
+                const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
+                if (m && !(m & (m - 1))) fuseBitShift(c.a, bi);
+            }
         }
         // a compare whose only use is a select is emitted with it
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
@@ -256,6 +324,30 @@ void layout()
             if (j.op == Op.add && j.ty == Ty.i64 && addrUses[u] == uses[u]) continue;
             if (j.a == v && commut && !isConst(j.b)) { j.a = j.b; j.b = v; }
             if (j.b == v || (j.a == v && isCmp)) l.fl |= Ffused;
+        }
+        // a product whose only use is an add or subtract (not an address, not of a constant) in the same block
+        if (fuseMulAdd) foreach (v; blk.first .. blk.last)
+        {
+            auto j = &ins[v];
+            if ((j.op != Op.add && j.op != Op.sub) || !(j.fl & Flive) || (j.fl & (Fhoisted | Ffused)) || blockOf[v] != bi) continue;
+            if ((j.ty != Ty.i32 && j.ty != Ty.i64) || isVirtual(ins[j.a].op) || isVirtual(ins[j.b].op)) continue;
+            if (j.op == Op.add && addrOnly(v)) continue;
+            bool mulOk(uint m)
+            {
+                auto k = &ins[m];
+                return k.op == Op.mul && k.ty == j.ty && (k.fl & Flive) && !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 &&
+                    blockOf[m] == bi && m >= blk.first && m < v && ins[k.a].op != Op.frameaddr && ins[k.b].op != Op.frameaddr;
+            }
+            bool shlOk(uint m)
+            {   // a shift by a constant becomes the shifted operand of the add or subtract
+                auto k = &ins[m];
+                return k.op == Op.shl && k.ty == j.ty && isConst(k.b) && constVal(k.b) < (j.ty == Ty.i64 ? 64 : 32) && (k.fl & Flive) &&
+                    !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 && blockOf[m] == bi && m >= blk.first && m < v && !isVirtual(ins[k.a].op);
+            }
+            if (j.a != j.b && mulOk(j.b)) ins[j.b].fl |= Ffused;
+            else if (j.op == Op.add && j.a != j.b && mulOk(j.a)) ins[j.a].fl |= Ffused;
+            else if (j.a != j.b && shlOk(j.b)) ins[j.b].fl |= Ffused;
+            else if (j.op == Op.add && j.a != j.b && shlOk(j.a)) ins[j.a].fl |= Ffused;
         }
         bStart[bi] = order.n;
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);
@@ -896,6 +988,14 @@ bool hasPhiMoves(uint from, uint to)
 }
 
 /// The block emits no code but its (fused) compare and branch
+/// Whether calls are still left once the passes ran (folding can remove all of them, such as bounds checks)
+void callsLeft()
+{
+    if (!hasCalls) return;
+    foreach (v; order[]) if (v != none && (ins[v].op == Op.call || ins[v].op == Op.tlsaddr)) return;
+    hasCalls = false;
+}
+
 bool testOnly(uint b)
 {
     foreach (p; bStart[b] .. bEnd[b])
@@ -908,7 +1008,16 @@ bool testOnly(uint b)
     return true;
 }
 /// An empty block that only jumps on, with nothing to move on the way, is skipped
-bool isTrampoline(uint b) { return bStart[b] == bEnd[b] && B[b].term == Term.jmp && B[b].s0 != b && !hasPhiMoves(b, B[b].s0); }
+bool isTrampoline(uint b) { return trampolines[b] != 0; }
+private bool isTrampoline2(uint b) { return bStart[b] == bEnd[b] && B[b].term == Term.jmp && B[b].s0 != b && !hasPhiMoves(b, B[b].s0); }
+private __gshared Vec!ubyte trampolines;
+/// Find the trampolines, once the registers are allocated (before the code is emitted)
+void findTrampolines()
+{
+    trampolines.setLen(B.n);
+    foreach (b; 0 .. B.n) trampolines[b] = 0;
+    foreach (ri; 0 .. rpoList.n) { const b = rpoList[ri]; trampolines[b] = isTrampoline2(b); }
+}
 uint thread(uint b) { uint n = 0; while (isTrampoline(b) && n++ < 64) b = B[b].s0; return b; }
 
 /// Write the exception handling table of sfunc from ehSites
