@@ -893,6 +893,15 @@ void emitSwitch(uint bi, uint next)
     if (thread(dflt) != next) jmpTo(dflt);
 }
 
+/// Whether block b has no code and returns, a scalar value if any
+bool emptyReturn(uint b)
+{
+    auto rb = &B[b];
+    if (rb.term != Term.ret && (rb.term != Term.retv || rb.retHfaN || hfaForwarded(b))) return false;
+    foreach (p; bStart[b] .. bEnd[b]) if (order[p] != none && ins[order[p]].op != Op.phi) return false;
+    return true;
+}
+
 /// Return: the first one has the epilogue, the others jump to it when it is more than a few instructions
 void leave()
 {
@@ -1409,6 +1418,20 @@ void emit()
                 phiMoves(bi, blk.s0);
                 const h = thread(blk.s0);
                 if (h == next) break;
+                if (emptyReturn(h))
+                {   // a jump to a block that only returns: return here
+                    auto rb = &B[h];
+                    if (rb.term == Term.retv)
+                    {
+                        const m0 = moves.n;
+                        moves.push(Move(retReg1, rb.cond));
+                        if (rb.retHi != none && retReg2 != noReg) moves.push(Move(retReg2, rb.retHi));
+                        parallelMoves(m0);
+                    }
+                    noteEndLine(code.n);
+                    leave();
+                    break;
+                }
                 // loop rotation: a jump to a block that only tests and branches gets a copy of the test
                 auto hb = &B[h];
                 if (hb.term == Term.br && (ins[hb.cond].fl & Ffused) && ins[hb.cond].op == Op.cmp && testOnly(h)
