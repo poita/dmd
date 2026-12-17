@@ -1175,7 +1175,7 @@ uint tableLoad(uint v)
     const n = tyBytes(i.ty);
     if (off < 0 || off + n > *cast(const(uint)*)p) return none;
     ulong bits = 0;
-    foreach (k; 0 .. n) bits |= cast(ulong)p[uint.sizeof + off + k] << (8 * k);
+    foreach (k; 0 .. n) bits |= cast(ulong)p[cast(size_t)(uint.sizeof + off + k)] << (8 * k);
     return konst(i.ty, bits);
 }
 
