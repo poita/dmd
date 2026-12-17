@@ -29,7 +29,7 @@ import dmd.mtype;
 import dmd.statement;
 import dmd.tokens;
 import dmd.typesem : size, toBasetype, nextOf, isZeroInit, equivalent, alignsize, isUnsigned, isIntegral;
-import dmd.funcsem : needsClosure, isVirtual;
+import dmd.funcsem : needsClosure, isVirtual, hasNestedFrameRefs;
 import dmd.expressionsem : toInteger;
 import dmd.dsymbolsem : toAlias, isPOD;
 import dmd.glue : totym;
@@ -91,6 +91,8 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
             bool ok = kernDirectBegin(sfunc);
             if (ok)
             {
+                if (fd.vthis)   // (the context of a nested function is read by ethis())
+                    kernAccess(toSymbol(fd.vthis), 0, TYnptr, null, false);
                 d.scanS(fd.fbody);
                 ok = !bailed && kernDirectStart(sfunc);
             }
@@ -126,6 +128,19 @@ bool kernDirect(FuncDeclaration fd, Symbol* sfunc, ref IRState irs)
  * then has the function, does not write them again
  */
 private __gshared bool[void*] staticsWritten;
+
+/* The functions written whose frames nested functions reach (hasNestedFrameRefs):
+ * the Soffset of their locals is known
+ */
+private __gshared bool[void*] framesWritten;
+
+/// fd has been written to the object file
+void noteFrameWritten(FuncDeclaration fd)
+{
+    import dmd.funcsem : hasNestedFrameRefs;
+    if (fd.hasNestedFrameRefs())
+        framesWritten[cast(void*)fd] = true;
+}
 
 /* Whether the kernel takes thread locals: their addresses are calls in the trees
  * (__tls_get_addr with PIC on ELF, the descriptor's thunk on Mach-O), which it has
@@ -194,13 +209,13 @@ const(char)* functionOk(FuncDeclaration fd, ref IRState irs)
 {
     if (!fd.fbody) return "no body";
     if (irs.Cfile) return "C";
-    if (fd.isNested()) return "nested";
-    if (fd.vthis && !fd.isThis()) return "context";
-    if (fd.closureVars.length || fd.needsClosure()) return "closure";
-    {
-        import dmd.inline : declaresNestedFunction;
-        if (declaresNestedFunction(fd)) return "declares nested";
-    }
+    // a nested function: its context is a hidden parameter, as `this` is (see Direct.ethis)
+    if (fd.vthis && !fd.isThis() && !fd.isNested()) return "context";
+    if (fd.hasDualContext) return "dual context";
+    if (fd.needsClosure()) return "closure";
+    // locals that nested functions reach through the frame: the elem path lays them out
+    if (fd.closureVars.length || fd.hasNestedFrameRefs()) return "nested frame references";
+    if (fd.ident == Id.require || fd.ident == Id.ensure) return "contract";
     if (fd.v_argptr) return "variadic";
     if (fd.hasInlineAsm) return "asm";
     if (fd.isCtorDeclaration() || fd.isDtorDeclaration() || fd.isStaticCtorDeclaration() || fd.isStaticDtorDeclaration() ||
@@ -525,6 +540,7 @@ struct Direct
                 return no("dot of type");
             }
             case EXP.this_:
+                if (!ownThis(e)) return no("outer this");
                 return fd.vthis && e.type.toBasetype().ty == Tstruct || no("this lvalue");
             case EXP.star:
                 return check(e.isPtrExp().e1, false);
@@ -552,6 +568,120 @@ struct Direct
         }
     }
 
+    /// `this` of fd itself, not of an enclosing function (ThisExp.var: see visitThis in e2ir)
+    bool ownThis(Expression e)
+    {
+        auto te = e.isThisExp();
+        return !te || !te.var || te.var.toParent2() is fd;
+    }
+
+    /* ------------------------------------------------------------ contexts (as getEthis in toir)
+     * The context of a nested function is its hidden parameter fd.vthis. getEthis() builds
+     * an expression from it: here that is an EV, a value or a load not yet made (OPind),
+     * since a variable's address is that expression with OPaddr in front.
+     */
+    static struct EV { uint p = none; bool ind; bool sthis; }
+
+    /// The frames of these functions are laid out (their locals that nested functions reach have Soffset)
+    static bool frameWritten(FuncDeclaration f) { return framesWritten.length && (cast(void*)f in framesWritten) !is null; }
+
+    uint evValue(EV ev)
+    {
+        if (ev.sthis) return thisValue();
+        if (ev.ind) return load(Ty.i64, Addr(ev.p, 0));
+        return ev.p;
+    }
+
+    /// *(ev + off)
+    EV evDeref(EV ev, uint off, bool emit)
+    {
+        EV r; r.ind = true;
+        if (emit)
+        {
+            r.p = evValue(ev);
+            if (off) r.p = joinAddr(Addr(r.p, off));
+        }
+        return r;
+    }
+
+    /** The walk of getEthis(target, fdp, origSc): emit = false only checks that it can be
+     * made (no frame address of fd, no dual contexts)
+     */
+    bool ethis(Dsymbol target, Dsymbol fdp, Dsymbol origSc, bool emit, ref EV ev)
+    {
+        import dmd.dsymbolsem : toParentP, followInstantiationContext;
+        Dsymbol ctxt0 = fdp ? fdp : target;
+        Dsymbol ctxt1 = origSc ? origSc.toParent2() : null;
+        if (!fdp) fdp = target.toParent2();
+        Dsymbol fdparent = fdp;
+        if (target.ident == Id.require || target.ident == Id.ensure) return no("contract context");
+        if (fdparent is fd)
+        {   // a function nested in fd: fd has no frame references (functionOk)
+            if (fd.vthis) ev.sthis = true;
+            else if (emit) ev.p = konst(Ty.i64, 0);
+            return true;
+        }
+        if (!fd.vthis) return no("no context");
+        ev.sthis = true;
+        Dsymbol s = fd;
+        while (target !is s)
+        {
+            if (auto f = s.isFuncDeclaration())
+            {
+                if (f.hasDualContext) return no("dual context");
+            }
+            else
+            {
+                auto ad = s.isAggregateDeclaration();
+                if (!ad || !ad.isNested() || !ad.vthis) return no("context of aggregate");
+                if (ad.vthis2 || followInstantiationContext(ad, ctxt0, ctxt1)) return no("dual context");
+                ev = evDeref(ev, ad.vthis.offset, emit);
+            }
+            auto up = s.toParentP(ctxt0, ctxt1);
+            if (!up) return no("context");
+            if (fdparent is up) break;
+            auto fdp2 = up.isFuncDeclaration();
+            if (fdp2 && fdp2.hasNestedFrameRefs()) ev = evDeref(ev, 0, emit);
+            s = up;
+        }
+        return true;
+    }
+
+    /// v is a local of an enclosing function, reached through the context
+    bool outerVarOk(VarDeclaration v, Dsymbol origSc = null)
+    {
+        auto fv = v.toParent2().isFuncDeclaration();
+        if (!fv) return no("variable of another function");
+        if (v.isReference() || refVar(v)) return no("outer reference");
+        if (v.inAlignSection) return no("outer aligned variable");
+        if (fv.isNRVO && fv.nrvo_var is v || fv.shidden && v.nrvo) return no("outer result variable");
+        if (!valueTypeOk(v.type, false)) return no("outer variable type");
+        if (fv.isVirtual() && (fv.fdrequire || fv.fdensure)) return no("outer variable of contracts");
+        if (!v.inClosure && !frameWritten(fv)) return no("outer frame not laid out");
+        EV ev;
+        if (!ethis(fv, null, origSc, false, ev)) return false;
+        return ev.ind || no("outer variable address");
+    }
+
+    /// The place of outer variable v (outerVarOk)
+    LV outerVar(VarDeclaration v, Dsymbol origSc)
+    {
+        LV r;
+        auto fv = v.toParent2().isFuncDeclaration();
+        EV ev;
+        if (!ethis(fv, null, origSc, true, ev) || !ev.ind) { bail("direct: outer variable"); r.a = Addr(konst(Ty.i64, 0), 0); return r; }
+        int off;
+        if (v.inClosure) off = v.offset;
+        else
+        {
+            off = cast(int)symOf(v).Soffset;
+            if (fv.vthis) off -= cast(int)symOf(fv.vthis).Soffset;
+        }
+        r.a = splitAddr(ev.p);
+        r.a.off += off;
+        return r;
+    }
+
     bool checkVar(VarDeclaration v)
     {
         if (v.ident == Id.ctfe) return true;
@@ -562,7 +692,7 @@ struct Direct
             if (v.storage_class & STC.manifest) return no("manifest");
             return valueTypeOk(v.type, false) || no("global type");
         }
-        if (v.parent !is fd && v.toParent2() !is fd) return no("variable of another function");
+        if (v.parent !is fd && v.toParent2() !is fd) return outerVarOk(v);
         if (v.inClosure || v.inAlignSection) return no("closure variable");
         if (v.isReference() && !v.isParameter() && !refInit(v)) return no("ref local");
         if (!v.isReference() && !valueTypeOk(v.type, false)) return no("variable type");
@@ -593,6 +723,7 @@ struct Direct
                 return checkVar(v);
             }
             case EXP.this_:
+                if (!ownThis(e)) return no("outer this");
                 return fd.vthis !is null || no("this");
             case EXP.dotVariable:
             case EXP.star:
@@ -835,7 +966,14 @@ struct Direct
         if (!tf) return no("call type");
         if (intrinsic_op(f) != -1) return no("intrinsic");
         if (f.ident == Id.__alloca) return no("alloca");
-        if (f.isNested() || (f.vthis && !f.isThis())) return no("call of nested function");
+        if (f.vthis && !f.isThis() && !f.isNested()) return no("call of function with context");
+        if (f.isNested())
+        {   // its context is passed as `this` is
+            if (f.hasDualContext) return no("call of dual context function");
+            if (ce.e1.op != EXP.variable) return no("nested call target");
+            EV ev;
+            if (!ethis(f, f.toParentLocal(), null, false, ev)) return false;
+        }
         if (tf.parameterList.varargs != VarArg.none) return no("variadic call");
         if (tf.linkage != LINK.d && tf.linkage != LINK.c) return no("call linkage");
         if (retStyle(tf, f.needThis()) == RET.stack) return no("result in memory");
@@ -1551,6 +1689,8 @@ struct Direct
             case EXP.variable:
             {
                 auto v = e.isVarExp().var.isVarDeclaration();
+                if (!v.isDataseg() && v.parent !is fd && v.toParent2() !is fd)
+                    return outerVar(v, e.isVarExp().originalScope);
                 Symbol* s = symOf(v);
                 if (refVar(v))
                 {   // the parameter is the address
@@ -2255,6 +2395,12 @@ struct Direct
         // the arguments, left to right
         const pbase = paramTmp.n;
         uint thisv = none;
+        if (f.isNested())
+        {   // the context, passed where `this` is
+            EV ev;
+            if (!ethis(f, f.toParentLocal(), null, true, ev)) { bail("direct: nested call"); return r; }
+            thisv = evValue(ev);
+        }
         if (auto dv = ce.e1.isDotVarExp())
         {
             auto t = dv.e1.type.toBasetype();

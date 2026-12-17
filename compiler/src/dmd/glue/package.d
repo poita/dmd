@@ -2226,6 +2226,10 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
     }
 
     writefunc(s); // hand off to backend
+    {
+        import dmd.glue.kdirect : noteFrameWritten;
+        noteFrameWritten(fd);
+    }
     foreach (g; inlined)
         toSymbol(g).Sfunc.Fflags &= ~Finlinecallee;
 
