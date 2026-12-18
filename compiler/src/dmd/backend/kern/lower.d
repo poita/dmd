@@ -93,7 +93,7 @@ struct FrameObj
     bool stackParam;    // passed on the stack: lives in the caller's frame
     bool agg;           // a struct or static array
     bool noFields;      // cannot be held as fields (state 3)
-    bool pinned;        // must stay in memory (volatile, a parameter, kept for the debugger)
+    bool pinned;        // must stay in memory (volatile, a parameter on the stack, kept for the debugger)
     ubyte hfa;          // AArch64: the number of floats it is made of, which go in as many registers, else 0
     ubyte nf;           // state 3: number of fields, each an SSA variable
     uint fld;           // state 3: the first of them in `fields`
@@ -594,7 +594,8 @@ private void classifyInit()
             const keep = config.fulltypes && !(config.flags4 & CFG4optimized) &&
                 (!(s.Sident.ptr[0] == '_' && (s.Sident.ptr[1] == '_' || s.Sident.ptr[1] == 'T')) ||
                  strcmp(s.Sident.ptr, "__closptr") == 0);   // which locates the variables of a closure
-            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.fastpar || cls == SC.parameter;
+            // a parameter passed in registers is stored to its object on entry, and is a local from there on
+            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.parameter;
             if ((s.ty() & mTYvolatile) || keep) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
