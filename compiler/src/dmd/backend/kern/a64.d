@@ -1011,10 +1011,14 @@ void emitVec(uint v)
     }
 }
 
+private __gshared uint flagsFor = none;     // the compare whose flags the last instructions made are, for the next select
+private __gshared uint flagsCc;
+
 void emitIns(uint v)
 {
     auto i = &ins[v];
     const ty = i.ty;
+    if (i.op != Op.sel) flagsFor = none;
     if (ty == Ty.v4 || i.op == Op.vdup) { emitVec(v); return; }
     const w = ty == Ty.i64;
     const dbl = ty == Ty.f64 ? 0x400000 : 0;
@@ -1161,12 +1165,18 @@ void emitIns(uint v)
     {
         // the flags first: making the operands does not change them
         uint cc;
-        if ((ins[i.c].op == Op.cmp || ins[i.c].op == Op.fcmp) && (ins[i.c].fl & Ffused)) cc = emitCmp(i.c, false).cc;
+        if (flagsFor == i.c) cc = flagsCc;      // (a select before it chose by the same compare: csel keeps the flags)
+        else if ((ins[i.c].op == Op.cmp || ins[i.c].op == Op.fcmp) && (ins[i.c].fl & Ffused))
+        {
+            cc = emitCmp(i.c, false).cc;
+            flagsFor = i.c; flagsCc = cc;
+        }
         else
         {
             const r = gp(i.c, TA);
             w32(sf(ins[i.c].ty == Ty.i64) | 0x7100001F | (r << 5));     // cmp r, #0
             cc = 1;                                                     // ne
+            flagsFor = none;
         }
         const d = dst(v);
         if (isFloat(ty))
@@ -1395,13 +1405,20 @@ void emit()
     }
     blockLabel.setLen(B.n);
     findTrampolines();
+    uint prevEmitted = none;
+    flagsFor = none;
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
         auto blk = &B[bi];
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         blockLabel[bi] = code.n;
+        // the flags only carry over from the block before, when that falls into this one alone
+        if (blk.npred != 1 || prevEmitted == none || edges[blk.predHead].from != prevEmitted || B[prevEmitted].term != Term.jmp)
+            flagsFor = none;
+        prevEmitted = none;
         if (bi != entry && isTrampoline(bi)) continue;
+        prevEmitted = bi;
         const tail = tailCallOf(bi);
         foreach (p; bStart[bi] .. bEnd[bi])
         {
@@ -1680,6 +1697,7 @@ public void a64Generate(Symbol* sfunc)
     fuseLoads = false;
     fuseIndexOffs = false;
     fuseTests = true;
+    { import core.stdc.stdlib : getenv; fuseCondCmps = !getenv("DMD_KERN_NOCONDCMP"); }
     { import core.stdc.stdlib : getenv; fuseExtIndex = !getenv("DMD_KERN_NOEXTIDX"); }
     { import core.stdc.stdlib : getenv; fuseMulAdd = !getenv("DMD_KERN_NOMADD"); }
     code.n = 0;

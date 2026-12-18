@@ -65,6 +65,7 @@ __gshared
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
+    bool fuseCondCmps;       // a compare used only as the condition of selects and the branch of its block is made at each
     bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
@@ -158,6 +159,7 @@ void fuseBitShift(uint and_, uint bi)
 }
 
 private __gshared Vec!uint extUses;     // per instruction: uses as an extended index
+private __gshared Vec!uint condUses;    // per compare: uses as the condition of a select or branch of its own block
 
 /// Decide what is folded into its user, lay the blocks out in reverse postorder and number the instructions
 void layout()
@@ -247,6 +249,24 @@ void layout()
             }
         }
     }
+    if (fuseCondCmps)
+    {   // the uses of each compare as the condition of a select or a branch
+        condUses.setLen(ins.n);
+        memset(condUses.p, 0, ins.n * uint.sizeof);
+        void countCond(uint c)
+        {
+            if (ins[c].op == Op.cmp || ins[c].op == Op.fcmp) condUses[c]++;
+        }
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto blk = &B[rpoList[ri]];
+            foreach (v; blk.first .. blk.last)
+                if (ins[v].op == Op.sel && (ins[v].fl & Flive) && !(ins[v].fl & Fhoisted)) countCond(resolve(ins[v].c));
+            for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+                if (ins[h].op == Op.sel && (ins[h].fl & Flive)) countCond(resolve(ins[h].c));
+            if (blk.term == Term.br) countCond(blk.cond);
+        }
+    }
     foreach (ri; 0 .. rpoList.n)
     {
         const bi = rpoList[ri];
@@ -324,6 +344,18 @@ void layout()
             if (j.op == Op.add && j.ty == Ty.i64 && addrUses[u] == uses[u]) continue;
             if (j.a == v && commut && !isConst(j.b)) { j.a = j.b; j.b = v; }
             if (j.b == v || (j.a == v && isCmp)) l.fl |= Ffused;
+        }
+        /* a compare whose uses are all conditions of selects or branches is made again where each
+         * needs the flags, rather than kept as 0 or 1 in a register that each tests. Not one that a
+         * load is folded into, which may not move past a store
+         */
+        if (fuseCondCmps) foreach (v; blk.first .. blk.last)
+        {
+            auto j = &ins[v];
+            if ((j.op != Op.cmp && j.op != Op.fcmp) || !(j.fl & Flive) || (j.fl & (Fhoisted | Ffused)) || blockOf[v] != bi || uses[v] < 2) continue;
+            if (condUses[v] != uses[v]) continue;
+            if ((ins[j.a].op == Op.load && (ins[j.a].fl & Ffused)) || (ins[j.b].op == Op.load && (ins[j.b].fl & Ffused))) continue;
+            j.fl |= Ffused;
         }
         // a product whose only use is an add or subtract (not an address, not of a constant) in the same block
         if (fuseMulAdd) foreach (v; blk.first .. blk.last)
