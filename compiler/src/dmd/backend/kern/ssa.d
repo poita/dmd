@@ -2631,6 +2631,130 @@ bool combineLoads()
     return changed;
 }
 
+/**
+ * Drop extensions of values whose bits above the extended ones are clear in
+ * their register already: narrow loads, comparisons, extensions, masks and
+ * the phis and selects of them. Each value's count of possibly set low bits
+ * starts at none and grows to a fixed point, so a phi in a loop of such
+ * values counts only what comes into it.
+ * Returns: true if any extension became a copy
+ */
+bool dropRedundantExts()
+{
+    __gshared Vec!ubyte width;
+    width.setLen(ins.n);
+    foreach (v; 0 .. ins.n) width[v] = 0;
+    uint w(uint v)
+    {
+        v = resolve(v);
+        return width[v];
+    }
+    uint bitLen(ulong x) { uint n = 0; while (x) { n++; x >>= 1; } return n; }
+    uint widthOf(uint v)
+    {
+        const i = &ins[v];
+        const tyBits = (i.ty & 4) ? 64u : 8u << (i.ty & 3);
+        switch (i.op)
+        {
+            case Op.load:
+                return isFloat(i.ty) ? 64 : tyBits;
+            case Op.cmp, Op.fcmp:
+                return 1;
+            case Op.konst:
+            {
+                const x = constVal(v);
+                return x < 0x8000_0000 ? bitLen(x) : 64;
+            }
+            case Op.zext:
+            {
+                const a = w(i.a);
+                return a < i.c ? a : i.c;
+            }
+            case Op.sext:
+            {
+                const a = w(i.a);
+                return a < i.c ? a : 64;
+            }
+            case Op.and:
+            {
+                const a = w(i.a), b = w(i.b);
+                return a < b ? a : b;
+            }
+            case Op.or, Op.xor:
+            {
+                const a = w(i.a), b = w(i.b);
+                return a > b ? a : b;
+            }
+            case Op.shr:
+            {
+                const b = resolve(i.b);
+                if (!isConst(b) || i.ty > Ty.i64) return 64;
+                // a narrow value with bits set above its type is not cleared by the shift
+                uint a = w(i.a);
+                if (a > tyBits)
+                {
+                    if (tyBits < 64) return 64;
+                    a = 64;
+                }
+                const k = constVal(b);
+                return k >= a ? 0 : cast(uint)(a - k);
+            }
+            case Op.sar:
+            {
+                // with the sign bit clear it shifts as a logical shift does
+                const b = resolve(i.b);
+                if (!isConst(b) || (i.ty != Ty.i32 && i.ty != Ty.i64)) return 64;
+                const a = w(i.a);
+                if (a >= tyBits) return 64;
+                const k = constVal(b);
+                return k >= a ? 0 : cast(uint)(a - k);
+            }
+            case Op.sel:
+            {
+                if (isFloat(i.ty)) return 64;
+                const a = w(i.a), b = w(i.b);
+                return a > b ? a : b;
+            }
+            case Op.phi:
+            {
+                if (isFloat(i.ty)) return 64;
+                uint m = 0;
+                foreach (k; 0 .. i.b)
+                {
+                    const x = w(phiops[i.a + k]);
+                    if (x > m) m = x;
+                }
+                return m;
+            }
+            default:
+                return 64;
+        }
+    }
+    bool grew = true;
+    for (uint round = 0; grew; round++)
+    {
+        if (round == 16) return false;      // no fixed point soon: change nothing
+        grew = false;
+        foreach (v; 0 .. ins.n)
+        {
+            if (!(ins[v].fl & Flive) || ins[v].op == Op.copy) continue;
+            const x = widthOf(v);
+            if (x > width[v]) { width[v] = cast(ubyte)x; grew = true; }
+        }
+    }
+    bool changed;
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || (i.op != Op.zext && i.op != Op.sext)) continue;
+        const a = resolve(i.a);
+        if (isFloatVal(a) || (i.op == Op.zext ? width[a] > i.c : width[a] >= i.c)) continue;
+        i.op = Op.copy; i.a = a; i.b = 0; i.c = 0;
+        changed = true;
+    }
+    return changed;
+}
+
 /// Print the function's instructions by block
 void ssaDump(const(char)* title)
 {

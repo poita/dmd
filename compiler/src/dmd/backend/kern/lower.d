@@ -3218,7 +3218,7 @@ private bool kernFinish(Symbol* sfunc)
         }
         if (scLate.n > 1) pairSinCosLate();
         dce();
-        if (!kernNoFold && combineLoads())
+        if (!kernNoFold && (combineLoads() | dropRedundantExts()))
         {
             resolveAll();
             foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
