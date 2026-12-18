@@ -3,7 +3,7 @@
 // functions named opsN_... is at most N instructions but its return, each
 // named loopN_... has at most N instructions in its loop (from where its last
 // backward branch goes to that branch), and each named noN_<mnemonic>_... has at
-// most N instructions of that mnemonic.
+// most N instructions of that mnemonic (bcc: of the conditional branches b.<cond>).
 module test.dshell.kern_codegen;
 
 import dshell;
@@ -15,7 +15,7 @@ import std.path : baseName, stripExtension;
 import std.process : execute;
 import std.regex : matchAll, matchFirst, regex;
 import std.stdio : writeln;
-import std.string : lineSplitter;
+import std.string : lineSplitter, startsWith;
 
 int main()
 {
@@ -92,7 +92,7 @@ int main()
                 {
                     if (at >= pool || (mnems[k] == "brk" && at + 4 == pool))   // (the pool's alignment)
                         continue;
-                    if (loop ? at >= loopFrom && at <= loopTo : ops ? mnems[k] != "ret" : mnems[k] == mnemonic)
+                    if (loop ? at >= loopFrom && at <= loopTo : ops ? mnems[k] != "ret" : mnems[k] == mnemonic || (mnemonic == "bcc" && mnems[k].startsWith("b.")))
                         ++count;
                 }
                 if (loop && loopTo == 0)

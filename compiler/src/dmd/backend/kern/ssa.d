@@ -1878,8 +1878,11 @@ private void checkCfg()
     mem_free(r); mem_free(info); mem_free(hx);
 }
 
+__gshared uint ifcMax = 3;     // instructions of an arm that is if-converted (DMD_KERN_IFCMAX)
+
 bool ifConvert()
 {
+    { import core.stdc.stdlib : getenv, atoi; __gshared bool inited; if (!inited) { inited = true; if (auto e = getenv("DMD_KERN_IFCMAX")) ifcMax = atoi(e); } }
     if (!haveSel) return false;
     ifcDropped.n = 0;
     bool any = false;
@@ -1956,7 +1959,7 @@ bool ifConvert()
         auto xb = &B[x];
         if (xb.term != Term.br || xb.s0 == xb.s1) continue;
         const t = xb.s0, f = xb.s1;
-        const et = arm(t, x, 2), ef = arm(f, x, 2);
+        const et = arm(t, x, ifcMax), ef = arm(f, x, ifcMax);
         uint j, pt, pf;         // the join and its predecessors on the true and the false path
         if (et != none && B[et].s0 == f) { j = f; pt = et; pf = x; }
         else if (ef != none && B[ef].s0 == t) { j = t; pt = x; pf = ef; }
