@@ -1598,16 +1598,26 @@ void keepConstants()
     __gshared Vec!uint ncd;
     __gshared Vec!ubyte inLoopOnly;     // kept only if its uses are in a loop: it is made before the loop
     ncd.setLen(ins.n); inLoopOnly.setLen(ins.n);
+    foreach (v; 0 .. ins.n) inLoopOnly[v] = 0;
+    // a constant an instruction can only take in a register (as a factor) is made before the loops it is used in
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || (i.op != Op.mul && i.op != Op.umulh && i.op != Op.smulh)) continue;
+        if (isConst(i.a)) inLoopOnly[i.a] = 2;
+        if (isConst(i.b)) inLoopOnly[i.b] = 2;
+    }
     bool any = false;
     foreach (v; 0 .. ins.n)
     {
         ncd[v] = none;
+        const factor = inLoopOnly[v] == 2;
         inLoopOnly[v] = 0;
         auto i = &ins[v];
         if (!(i.fl & Flive) || !uses[v]) continue;
         if (uses[v] < 2)
         {
-            if (i.op == Op.globaddr || (i.op == Op.konst && constVal(v) > 0xFFFF)) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
+            if (i.op == Op.globaddr || (i.op == Op.konst && (constVal(v) > 0xFFFF || factor))) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
             continue;
         }
         if (i.op == Op.globaddr) { ncd[v] = none - 1; any = true; }
@@ -1619,7 +1629,7 @@ void keepConstants()
             code.n = n0;
             if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = constVal(v) ? cost + 1 : 0;
             if (cost >= 2 && (uses[v] - 1) * cost >= threshold) { ncd[v] = none - 1; any = true; }
-            else if (cost >= 2) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
+            else if (cost >= 2 || factor) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
         }
     }
     if (!any) return;
