@@ -2233,6 +2233,20 @@ private uint foldedValue(uint v)
         if (x == mask && op == Op.and) return b;
         return none;
     }
+    if (op >= Op.fadd && op <= Op.fdiv && isFloat(ty))
+    {   // operations with an identity operand: x * 1, 1 * x, x / 1, x - +0, x + -0 and -0 + x are exactly x
+        const ulong one = ty == Ty.f32 ? 0x3F80_0000 : 0x3FF0_0000_0000_0000;
+        const ulong negZero = ty == Ty.f32 ? 0x8000_0000 : 0x8000_0000_0000_0000;
+        bool isK(uint x, ulong k) { x = resolve(x); return isConst(x) && ins[x].ty == ty && constVal(x) == k; }
+        switch (op)
+        {
+            case Op.fmul: return isK(b, one) ? resolve(a) : isK(a, one) ? resolve(b) : none;
+            case Op.fdiv: return isK(b, one) ? resolve(a) : none;
+            case Op.fsub: return isK(b, 0) ? resolve(a) : none;
+            case Op.fadd: return isK(b, negZero) ? resolve(a) : isK(a, negZero) ? resolve(b) : none;
+            default: return none;
+        }
+    }
     if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
     if (op == Op.sext || op == Op.zext)
         return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
