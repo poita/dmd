@@ -249,6 +249,14 @@ void layout()
             }
         }
     }
+    // a compare whose only use is a hoisted select is emitted with it, before any block places it
+    foreach (ri; 0 .. rpoList.n)
+        for (uint h = B[rpoList[ri]].hoistHead; h != none; h = hoistNext[h])
+        {
+            if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
+            const c = resolve(ins[h].c);
+            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1) ins[c].fl |= Ffused;
+        }
     if (fuseCondCmps)
     {   // the uses of each compare as the condition of a select or a branch
         condUses.setLen(ins.n);
@@ -299,12 +307,6 @@ void layout()
             }
         }
         // a compare whose only use is a select is emitted with it
-        for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
-        {
-            if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
-            const c = ins[h].c;
-            if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1) ins[c].fl |= Ffused;
-        }
         foreach (v; blk.first .. blk.last)
         {
             if (ins[v].op != Op.sel || !(ins[v].fl & Flive) || (ins[v].fl & Fhoisted) || blockOf[v] != bi) continue;
