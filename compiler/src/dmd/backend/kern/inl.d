@@ -61,7 +61,7 @@ struct SBlk
     ubyte retHfaN, retHfaEsz;   // retv: cond is the address of that many floating point values of that size, returned in registers
 }
 
-struct SObj { uint size, alignment; bool pinned; }
+struct SObj { uint size, alignment; bool pinned; int inOff = -1; }    // inOff: a parameter on the stack, its offset among the arguments
 
 /// The optimized SSA form of a function, with everything numbered from 0
 struct SavedBody
@@ -93,6 +93,7 @@ __gshared
     private Vec!uint vmap;          // per instruction of the body: the value in the function inlined into
     private Vec!uint bmap;
     private Vec!uint omap;
+    private Vec!uint stackArgs;     // (store or copy, object of the body, offset in it) of the arguments on the stack of a call
     private Vec!uint tmp, tmp2;
     private Vec!uint chain, heads, eoff;
     ulong statInlined, statKept, statRejected, statUsed, statAheadKept, statAheadUsed;
@@ -169,9 +170,6 @@ private const(char)* saveBody2(Symbol* sfunc)
     }
     foreach (ri; 0 .. rpoList.n) if (chain[ri] == none) return "block order";
     if (heads.n > inlineMaxLeafBlocks) return "blocks";
-    foreach (i; 0 .. nsym)
-        if (frameObjs[i].stackParam)
-            return "stack parameter";
 
     {   // a quick look first: most bodies that are too long are much too long
         uint nreal = 0;
@@ -211,7 +209,7 @@ private const(char)* saveBody2(Symbol* sfunc)
                 break;
             }
             case Op.frameaddr:
-                if (i.c != outObj && (i.c >= frameObjs.n || frameObjs[i.c].stackParam)) { bad = true; return; }
+                if (i.c != outObj && i.c >= frameObjs.n) { bad = true; return; }
                 break;
             case Op.phi: break;
             case Op.call:
@@ -317,7 +315,11 @@ private const(char)* saveBody2(Symbol* sfunc)
     if (nobjs > inlineMaxObjs) return "frame objects";
     sb.objs = alloc!SObj(nobjs); sb.nobjs = nobjs;
     foreach (k; 0 .. frameObjs.n)
-        if (omap[k] != none) sb.objs[omap[k]] = SObj(frameObjs[k].size, frameObjs[k].alignment, frameObjs[k].pinned);
+        if (omap[k] != none)
+        {   // (a parameter on the stack is a local of the caller, which the stores of the argument write)
+            const fo = &frameObjs[k];
+            sb.objs[omap[k]] = fo.stackParam ? SObj(fo.size, fo.alignment, false, fo.offset) : SObj(fo.size, fo.alignment, fo.pinned);
+        }
 
     uint pp = 0, pa = 0, pc = 0, ps = 0, pe = 0;
     foreach (ri; 0 .. heads.n)
@@ -574,6 +576,42 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         }
     }
 
+    /* the arguments on the stack: the stores and copies to the outgoing argument area between the
+     * call and the call before it write the parameters on the stack of the body, which become its locals
+     */
+    stackArgs.n = 0;
+    {
+        bool anyStack = false;
+        foreach (k; 0 .. sb.nobjs) if (sb.objs[k].inOff >= 0) anyStack = true;
+        if (anyStack)
+        {
+            foreach_reverse (k; B[bi].first .. v)
+            {
+                if (blockOf[k] != bi) continue;
+                const op = ins[k].op;
+                if (op == Op.call || op == Op.tlsaddr) break;
+                if (op != Op.store && op != Op.memcpy) continue;
+                const base = resolve(ins[k].a);
+                if (ins[base].op != Op.frameaddr || ins[base].c != outObj) continue;
+                const off = cast(int)ins[base].a + (op == Op.store ? cast(int)ins[k].c : 0);
+                const size = op == Op.store ? tyBytes(ins[k].ty) : ins[k].c;
+                uint o = none;
+                foreach (q; 0 .. sb.nobjs)
+                    if (sb.objs[q].inOff >= 0 && off >= sb.objs[q].inOff && off < sb.objs[q].inOff + cast(int)sb.objs[q].size) { o = q; break; }
+                if (o == none) continue;        // an argument the body does not read
+                if (off + cast(int)size > sb.objs[o].inOff + cast(int)sb.objs[o].size) return none;
+                stackArgs.push(k); stackArgs.push(o); stackArgs.push(off - sb.objs[o].inOff);
+            }
+            foreach (q; 0 .. sb.nobjs)
+            {
+                if (sb.objs[q].inOff < 0) continue;
+                bool found = false;
+                for (uint n = 0; n < stackArgs.n; n += 3) if (stackArgs[n + 1] == q && stackArgs[n + 2] == 0) found = true;
+                if (!found) return none;
+            }
+        }
+    }
+
     // split the block: what follows the call goes to block t
     const saveCur = cur;
     const saveLine = curLine;
@@ -612,6 +650,14 @@ private uint expand(uint v, uint bi, SavedBody* sb)
     omap.setLen(sb.nobjs);
     foreach (k; 0 .. sb.nobjs) { omap[k] = newTemp(sb.objs[k].size, sb.objs[k].alignment); frameObjs[omap[k]].pinned = sb.objs[k].pinned; }
     if (sb.maxOutArgs > maxOutArgs) maxOutArgs = sb.maxOutArgs;
+    for (uint n = 0; n < stackArgs.n; n += 3)
+    {
+        auto i = &ins[stackArgs[n]];
+        const fa = pure_(Op.frameaddr, Ty.i64, i.op == Op.store ? 0 : stackArgs[n + 2], 0, omap[stackArgs[n + 1]]);
+        i = &ins[stackArgs[n]];
+        i.a = fa;
+        if (i.op == Op.store) i.c = stackArgs[n + 2];
+    }
 
     // its blocks
     bmap.setLen(sb.nblk);
