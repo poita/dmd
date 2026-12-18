@@ -1907,13 +1907,19 @@ V callCore(ref CallDesc cd, uint pbase)
                 if (!B[x].sealed || B[x].predHead == none || edges[B[x].predHead].next != none) { x = none; break; }
             }
             if (x != cur) continue;
-            calls[ins[g.call].c].sym = cast(void*)sinCosStret(scDbl);
-            calls[ins[g.call].c].reg2 = cast(ubyte)(fpBase + 1);
-            ins[g.hi] = Ins(Op.callhi, ti.ty, Fpinned, g.call, 0, fpBase + 1);
-            if (g.kind == 2) ins[g.res].a = g.hi;
+            /* __sincos_stret gives the sine in the first register and the cosine in the
+             * second. The earlier call keeps its value, which can already be in use (not
+             * only through g.res), so its result register is the one of its function, and
+             * this call's value is the other one.
+             */
+            auto gc = &calls[ins[g.call].c];
+            gc.sym = cast(void*)sinCosStret(scDbl);
+            gc.reg1 = cast(ubyte)(g.kind == 1 ? fpBase : fpBase + 1);
+            gc.reg2 = cast(ubyte)(g.kind == 1 ? fpBase + 1 : fpBase);
+            ins[g.hi] = Ins(Op.callhi, ti.ty, Fpinned, g.call, 0, gc.reg2);
             g.kind = 0;
             args.n = first;
-            r.lo = sck == 1 ? g.call : g.hi;
+            r.lo = g.hi;
             return r;
         }
     }

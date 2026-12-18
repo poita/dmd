@@ -55,6 +55,19 @@ pragma(inline, false) V2 polar(float a, float r)
     return V2(cos(a) * r, sin(a) * r);
 }
 
+// The cosine first, kept in a local that is used after the sine
+pragma(inline, false) float cosFirst(float x)
+{
+    const c = cos(x);
+    return c * 2 + 1000 * sin(x);
+}
+
+pragma(inline, false) double cosFirstD(double x)
+{
+    const c = cos(x);
+    return c * 2 + 1000 * sin(x);
+}
+
 // Through a pointer, with a branch before and between
 pragma(inline, false) float viaPointer(const(float)* p, bool b)
 {
@@ -123,6 +136,9 @@ void main()
 
         const v = polar(xf, 2);
         assert(v.x == rf.c * 2 && v.y == rf.s * 2);
+
+        assert(cosFirst(xf) == rf.c * 2 + 1000 * rf.s);
+        assert(cosFirstD(xd) == rd.c * 2 + 1000 * rd.s);
 
         float pv = xf;
         assert(viaPointer(&pv, true) == rf.s * 4 + rf.c);
