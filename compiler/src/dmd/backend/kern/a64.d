@@ -1038,6 +1038,14 @@ void emitVec(uint v)
 
 private __gshared uint flagsFor = none;     // the compare whose flags the last instructions made are, for the next select
 private __gshared uint flagsCc;
+private __gshared uint flagsWord;   // the instruction that made them
+
+/// Whether compares x and y compare the same values the same way, whatever their conditions
+private bool sameOperands(uint x, uint y)
+{
+    const a = &ins[x], b = &ins[y];
+    return a.op == b.op && a.ty == b.ty && resolve(a.a) == resolve(b.a) && resolve(a.b) == resolve(b.b);
+}
 
 void emitIns(uint v)
 {
@@ -1193,8 +1201,14 @@ void emitIns(uint v)
         if (flagsFor == i.c) cc = flagsCc;      // (a select before it chose by the same compare: csel keeps the flags)
         else if ((ins[i.c].op == Op.cmp || ins[i.c].op == Op.fcmp) && (ins[i.c].fl & Ffused))
         {
+            const n0 = code.n;
             cc = emitCmp(i.c, false).cc;
-            flagsFor = i.c; flagsCc = cc;
+            const word = *cast(uint*)(code.p + code.n - 4);
+            // a compare of the same values in the same registers as the one before, one instruction
+            // that sets the flags as that did: the flags it made serve this condition too
+            if (flagsFor != none && code.n == n0 + 4 && word == flagsWord && sameOperands(flagsFor, i.c))
+                code.n -= 4;
+            flagsFor = i.c; flagsCc = cc; flagsWord = word;
         }
         else
         {
