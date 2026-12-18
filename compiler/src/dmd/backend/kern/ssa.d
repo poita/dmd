@@ -654,6 +654,8 @@ uint ext(Op op, ubyte ty, uint a, uint fromBits)
         if (op == Op.zext && j.op == Op.and && isConst(j.b) && fromBits < 64 && (constVal(j.b) >> fromBits) == 0) return a;
         // narrow loads are zero-extended to the full register by the emitter
         if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) <= fromBits && fromBits < 64) return a;
+        // and a sign bit above the loaded bits is clear
+        if (op == Op.sext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) < fromBits && fromBits < 64) return a;
         // so are the results of comparisons
         if (op == Op.zext && (j.op == Op.cmp || j.op == Op.fcmp)) return a;
     }
@@ -1194,6 +1196,13 @@ private __gshared bool kernNoLoadCse, kernNoRefold;
 private bool loadAvailable(uint w, uint v, uint x)
 {
     const i = &ins[v];
+    return memUnchanged(w, v, x, i.a, cast(int)i.c, tyBytes(i.ty));
+}
+
+/// Is nothing written to the `size` bytes at base + off between the load or store w and the load v of block x?
+private bool memUnchanged(uint w, uint v, uint x, uint base, int off, uint size)
+{
+    const i = &ins[v];
     Ins jj = ins[w];
     if (jj.op == Op.store)
     {
@@ -1201,9 +1210,6 @@ private bool loadAvailable(uint w, uint v, uint x)
         jj.b = storeEpoch[w];
     }
     const j = &jj;
-    const base = i.a;
-    const off = cast(int)i.c;
-    const size = tyBytes(i.ty);
     uint budget = 256;
     // the instructions [from, to) of a block whose memory epoch advances by `epochs` over them
     bool clean(uint from, uint to, uint epochs)
@@ -2527,6 +2533,103 @@ void dce()
 }
 
 // ---------------------------------------------------------------- debugging
+
+/* Little-endian load combining: an or of zero-extended loads of consecutive bytes from one
+ * base, each shifted left by eight times its distance from the lowest, is one load of all of
+ * them where the last of them is, if nothing writes those bytes between the loads. The ors,
+ * shifts and loads may have no other uses. Call after dce(), which counts the uses.
+ */
+bool combineLoads()
+{
+    struct Leaf { uint ld; int off; uint size, shift; }
+    Leaf[8] leaves = void;
+    uint[16] stack = void;
+    bool changed;
+    bool dirtyKnown;
+    foreach_reverse (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        foreach_reverse (root; B[b].first .. B[b].last)
+        {
+            auto r = &ins[root];
+            if (r.op != Op.or || !(r.fl & Flive) || blockOf[root] != b || (r.ty != Ty.i32 && r.ty != Ty.i64)) continue;
+            const ty = r.ty;
+            const bits = 8u << (ty & 3);
+            uint nleaf = 0, nstack = 0;
+            bool ok = true;
+            stack[nstack++] = resolve(r.a); stack[nstack++] = resolve(r.b);
+            while (ok && nstack)
+            {
+                const x = stack[--nstack];
+                auto xi = &ins[x];
+                if (uses[x] != 1) { ok = false; break; }
+                if (xi.op == Op.or && xi.ty == ty)
+                {
+                    if (nstack + 2 > stack.length) { ok = false; break; }
+                    stack[nstack++] = resolve(xi.a); stack[nstack++] = resolve(xi.b);
+                    continue;
+                }
+                uint ld = x, shift = 0;
+                if (xi.op == Op.shl && xi.ty == ty && isConst(resolve(xi.b)))
+                {
+                    const sh = constVal(resolve(xi.b));
+                    ld = resolve(xi.a);
+                    if (sh >= bits || (sh & 7) || uses[ld] != 1) { ok = false; break; }
+                    shift = cast(uint)sh;
+                }
+                auto li = &ins[ld];
+                if (li.op != Op.load || isFloat(li.ty) || li.ty == Ty.i64 || (li.fl & Fhoisted) || nleaf == leaves.length ||
+                    (nleaf && li.a != ins[leaves[0].ld].a))
+                { ok = false; break; }
+                leaves[nleaf++] = Leaf(ld, cast(int)li.c, tyBytes(li.ty), shift);
+            }
+            if (!ok || nleaf < 2) continue;
+            // in order of address: consecutive, each shifted by its distance from the first
+            foreach (k; 1 .. nleaf)
+                for (uint m = k; m > 0 && leaves[m - 1].off > leaves[m].off; m--)
+                { const t = leaves[m - 1]; leaves[m - 1] = leaves[m]; leaves[m] = t; }
+            const off0 = leaves[0].off;
+            uint total = 0;
+            foreach (k; 0 .. nleaf)
+            {
+                if (leaves[k].off != off0 + cast(int)total || leaves[k].shift != 8 * total) { ok = false; break; }
+                total += leaves[k].size;
+            }
+            if (!ok || (total != 2 && total != 4 && total != 8) || total * 8 > bits) continue;
+            // the load that comes last: every other one is before it in its block or in a block that dominates it
+            uint last = leaves[0].ld;
+            foreach (k; 1 .. nleaf)
+            {
+                const l = leaves[k].ld;
+                if (blockOf[l] == blockOf[last] ? l > last : dominates(blockOf[last], blockOf[l])) last = l;
+            }
+            const lb = blockOf[last];
+            if (!dirtyKnown)
+            {
+                dirtyBefore.setLen(rpoList.n + 1);
+                dirtyBefore[0] = 0;
+                foreach (rj; 0 .. rpoList.n) dirtyBefore[rj + 1] = dirtyBefore[rj] + (B[rpoList[rj]].memEpoch != 0);
+                dirtyKnown = true;
+            }
+            const base = ins[last].a;
+            foreach (k; 0 .. nleaf)
+            {
+                const l = leaves[k].ld;
+                if (l == last) continue;
+                if (blockOf[l] == lb ? l > last : !dominates(blockOf[l], lb)) { ok = false; break; }
+                if (!memUnchanged(l, last, lb, base, off0, total)) { ok = false; break; }
+            }
+            if (!ok) continue;
+            auto li = &ins[last];
+            li.ty = total == 8 ? Ty.i64 : total == 4 ? Ty.i32 : Ty.i16;
+            li.c = cast(uint)off0;
+            r = &ins[root];
+            r.op = Op.copy; r.a = last; r.b = 0; r.c = 0;
+            changed = true;
+        }
+    }
+    return changed;
+}
 
 /// Print the function's instructions by block
 void ssaDump(const(char)* title)

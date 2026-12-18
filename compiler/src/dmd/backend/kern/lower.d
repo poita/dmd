@@ -3218,6 +3218,12 @@ private bool kernFinish(Symbol* sfunc)
         }
         if (scLate.n > 1) pairSinCosLate();
         dce();
+        if (!kernNoFold && combineLoads())
+        {
+            resolveAll();
+            foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
+            dce();
+        }
         if (!kernNoFold) sinkBranchConds();
         passTime(9);
         if (kernDump) ssaDump("optimized");
