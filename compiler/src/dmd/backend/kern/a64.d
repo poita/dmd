@@ -93,13 +93,38 @@ int fmovImm8(ulong bits, ubyte ty)
     if (((bits >> 54) & 0xFF) != (b ? 0xFF : 0) || ((bits >> 62) & 1) == b) return -1;
     return cast(int)(((bits >> 63) << 7) | (b << 6) | ((bits >> 48) & 0x3F));
 }
-/// A floating point register from a constant
+/// A floating point register from a constant: an fmov, else a load from the function's literal pool
 void fConst(uint d, ulong bits, ubyte ty)
 {
     if (bits == 0) { fFromGp(d, ZR, ty); return; }
     const k = fmovImm8(bits, ty);
     if (k >= 0) { w32(0x1E201000 | ((ty == Ty.f32 ? 0 : 1) << 22) | (k << 13) | R(d)); return; }
-    movImm(TADDR, bits); fFromGp(d, TADDR, ty);
+    if (ty == Ty.f32) bits &= 0xFFFF_FFFF;
+    uint slot = 0;
+    while (slot < litVals.n && litVals[slot] != bits) slot++;
+    if (slot == litVals.n) litVals.push(bits);
+    litFix.push(code.n); litSlot.push(slot);
+    w32((ty == Ty.f32 ? 0x1C000000 : 0x5C000000) | R(d));      // ldr st/dt, literal (the offset is filled in by placeLiterals)
+}
+
+/* The literal pool: the constants fConst loads, 8 bytes each (a float in the low 4), after the
+ * function's code, where a pc-relative ldr reaches them
+ */
+__gshared Vec!ulong litVals;
+__gshared Vec!uint litFix, litSlot;     // per load from the pool: where it is, which constant
+
+void placeLiterals()
+{
+    if (!litVals.n) return;
+    while (code.n & 7) w32(0xD4200020);                         // brk: never reached
+    const at = code.n;
+    foreach (k; 0 .. litVals.n) { w32(cast(uint)litVals[k]); w32(cast(uint)(litVals[k] >> 32)); }
+    foreach (k; 0 .. litFix.n)
+    {
+        const d = (cast(int)(at + 8 * litSlot[k]) - cast(int)litFix[k]) >> 2;
+        if (d >= (1 << 18)) { bail("literal range"); return; }
+        *cast(uint*)(code.p + litFix[k]) |= (d & 0x7FFFF) << 5;
+    }
 }
 void fFromGp(uint d, uint s, ubyte ty) { w32((ty == Ty.f32 ? 0x1E270000 : 0x9E670000) | (s << 5) | R(d)); }
 
@@ -1357,6 +1382,7 @@ void emit()
     debugLocs();
     lineRecs.n = 0; lastLine = 0; endLine = 0;
     code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; ehSites.n = 0; patchAt = none; epilogueAt = none;
+    litVals.n = 0; litFix.n = 0; litSlot.n = 0;
     tailTaintDone = false;
     if (code.cap < 4096) code.grow(4096);
     if (needRecord)
@@ -1564,10 +1590,10 @@ void emit()
         if (!mv && ehStub[es.handler] != none) { es.lpad = ehStub[es.handler]; continue; }
         es.lpad = code.n;
         if (!mv) ehStub[es.handler] = code.n;
-        const nr = relocs.n, nf = fixups.n;
+        const nr = relocs.n, nf = fixups.n, nl = litFix.n;
         movRR(TIDX, X0); movRR(TBASE, X1);
         if (mv) phiMoves(es.blk, es.handler);
-        if (mv && nr == relocs.n && nf == fixups.n)
+        if (mv && nr == relocs.n && nf == fixups.n && nl == litFix.n)
         {   // the same moves as an earlier landing pad of this handler?
             const len = code.n - es.lpad;
             bool same = false;
@@ -1583,6 +1609,7 @@ void emit()
         jmpTo(es.handler);
     }
     resolveJumps();
+    placeLiterals();
 }
 
 /// Allocate registers and generate the code of the function in SSA form into this module's buffer
@@ -1627,9 +1654,11 @@ void keepConstants()
             movImm(0, constVal(v));
             uint cost = cast(uint)(code.n - n0) / 4;
             code.n = n0;
-            if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = constVal(v) ? cost + 1 : 0;
+            // a floating point one is an fmov or a load from the literal pool, kept in a register through loops
+            const fpc = (i.ty == Ty.f32 || i.ty == Ty.f64) && constVal(v);
+            if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = fpc ? 1 : 0;
             if (cost >= 2 && (uses[v] - 1) * cost >= threshold) { ncd[v] = none - 1; any = true; }
-            else if (cost >= 2 || factor) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
+            else if (cost >= 2 || factor || fpc) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
         }
     }
     if (!any) return;
