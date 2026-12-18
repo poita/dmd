@@ -2777,6 +2777,33 @@ bool dropRedundantExts()
         i.op = Op.copy; i.a = a; i.b = 0; i.c = 0;
         changed = true;
     }
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || i.op != Op.cmp || i.ty > Ty.i16) continue;
+        /* a compare of narrow values whose upper bits are clear (and, for a signed condition,
+         * whose sign bits are) is the compare of them as 32 bit values, which need no extension
+         */
+        const bits = 8u << i.ty;
+        const c = cast(Cond)i.c;
+        const signed = c >= Cond.lt && c <= Cond.ge;
+        const a = resolve(i.a), b = resolve(i.b);
+        const lim = signed ? bits - 1 : bits;
+        if (width[a] > lim || width[b] > lim) continue;
+        if (isConst(b) && (c == Cond.eq || c == Cond.ne) && constVal(b) == 1 && width[a] <= 1)
+        {   // a value of 0 or 1: == 1 is != 0
+            i.c = c == Cond.eq ? Cond.ne : Cond.eq;
+            i.b = konst(Ty.i32, 0);
+        }
+        else
+        {
+            if (isConst(a)) i.a = konst(Ty.i32, constVal(a));
+            if (isConst(b)) i.b = konst(Ty.i32, constVal(b));
+        }
+        i = &ins[v];
+        i.ty = Ty.i32;
+        changed = true;
+    }
     return changed;
 }
 
