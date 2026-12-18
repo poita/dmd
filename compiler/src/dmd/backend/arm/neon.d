@@ -465,6 +465,20 @@ void emitBinary(ref CodeBuilder cdb, OPER op, tym_t tym, reg_t Vd, reg_t Vn, reg
     }
 }
 
+/***********************
+ * The vector type whose lanes the operator e works on: that of its left
+ * operand, as on x86 (see xmmoperator). e.Ety can differ: when the optimizer
+ * replaces a variable by the expression assigned to it, the expression takes
+ * the variable's type, so `cast(void16)(a * b)` of float4 a and b becomes a
+ * multiply typed void16 (byte lanes).
+ */
+@trusted
+tym_t operandType(const elem* e)
+{
+    const t1 = tybasic(e.E1.Ety);
+    return tyvector(t1) && tysize(t1) == 16 ? t1 : tybasic(e.Ety);
+}
+
 /// The operator of an assignment operator
 OPER opOfAss(OPER op)
 {
@@ -532,12 +546,16 @@ void cdneon(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
         case OPvecfill:
         {
             elem* e1 = e.E1;
-            const es = laneSize(tym);
+            /* The lanes are those of the element, not of e.Ety: the optimizer can
+             * repaint a float4 broadcast as another vector type (such as void16).
+             */
+            const fe = tyfloating(e1.Ety) != 0;
+            const es = fe ? tysize(e1.Ety) : laneSize(tym);
             if (e1.Eoper == OPconst)
             {
                 // a constant broadcast is a vector constant
                 ulong v;
-                if (isFloatVec(tym))
+                if (fe)
                 {
                     if (es == 4)
                     {
@@ -583,6 +601,7 @@ void cdneon(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
         case OPneg:
         case OPcom:
         {
+            const tymo = operandType(e);
             regm_t retregs1 = INSTR.FLOATREGS;
             codelem(cg, cdb, e.E1, retregs1, true);
             const reg_t Vn = findreg(retregs1);
@@ -590,10 +609,10 @@ void cdneon(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
             const reg_t Vd = allocreg(cdb, retregs, tym);
             if (e.Eoper == OPcom)
                 cdb.gen1(NEON.not(Vn, Vd));
-            else if (isFloatVec(tym))
-                cdb.gen1(NEON.fneg(fsz(tym), Vn, Vd));
+            else if (isFloatVec(tymo))
+                cdb.gen1(NEON.fneg(fsz(tymo), Vn, Vd));
             else
-                cdb.gen1(NEON.neg(laneSize(tym), Vn, Vd));
+                cdb.gen1(NEON.neg(laneSize(tymo), Vn, Vd));
             return fixresult(cg, cdb, e, retregs, pretregs);
         }
 
@@ -624,8 +643,8 @@ void cdneon(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
         return fixresult(cg, cdb, e, retregs, pretregs);
     }
 
-    // the comparisons are of the operands' type
-    const tymo = (OTrel(op)) ? tybasic(e1.Ety) : tym;
+    // the lanes are those of the operands (comparisons have a mask type)
+    const tymo = operandType(e);
 
     reg_t Vn, Vm;
     evalOperands(cg, cdb, e1, e2, Vn, Vm);
