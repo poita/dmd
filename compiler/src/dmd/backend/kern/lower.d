@@ -2559,7 +2559,8 @@ private void lowerParams(Symbol* sfunc)
         {
             const r1 = s.Spreg, r2 = s.Spreg2;
             const sz = fo.size;
-            ubyte pty(reg_t r, uint n) { return r >= fpBase ? (n <= 4 ? Ty.f32 : Ty.f64) : Ty.i64; }
+            // an integer of 1, 2 or 4 bytes is stored as its size, so that its loads find a slot of it
+            ubyte pty(reg_t r, uint n) { return r >= fpBase ? (n <= 4 ? Ty.f32 : Ty.f64) : n == 1 ? Ty.i8 : n == 2 ? Ty.i16 : n == 4 ? Ty.i32 : Ty.i64; }
             const fa = frameAddr(i, 0);
             if (a64 && !a64RegsOk(s.ty(), s.Stype))
             {
@@ -3425,7 +3426,11 @@ private bool pCand(uint o) { return o != none && o < pState.n && pState[o] != 0;
 /* Note an access of ty at off of obj; false if obj cannot be promoted. An integer slot may also be
  * read in part, from its low bytes, as long as no store writes that part only
  */
-private bool pAccess(uint obj, long off, ubyte ty, bool store)
+/* An access of ty at off in obj, which its slot there can give or take. A load or store
+ * (`cross`) may have the other kind of value of the slot's size: a float as an integer
+ * or the reverse, its bits moved between registers.
+ */
+private bool pAccess(uint obj, long off, ubyte ty, bool store, bool cross = false)
 {
     if (off < 0 || off + slotSize(ty) > frameObjs[obj].size) return false;
     uint* link = &pHead[obj];
@@ -3434,7 +3439,12 @@ private bool pAccess(uint obj, long off, ubyte ty, bool store)
     {
         auto sl = &pSlots[*link];
         if (sl.ty == ty) { sl.stored |= store; return true; }
-        if (isFloat(sl.ty) || isFloat(ty)) return false;
+        if (isFloat(sl.ty) || isFloat(ty))
+        {
+            if (!cross || slotSize(ty) != slotSize(sl.ty) || ty == Ty.v4 || sl.ty == Ty.v4) return false;
+            sl.stored |= store;
+            return true;
+        }
         if (slotSize(ty) < slotSize(sl.ty)) return !store;     // a part read
         if (sl.stored) return false;
         sl.ty = ty; sl.stored = store;      // what was read in part so far is a part of this
@@ -3601,7 +3611,7 @@ bool promoteFrameObjects()
             {
                 if (pPair[v] != none) continue;     // a word copy
                 const o = pObjOf(resolve(i.a), off);
-                if (pCand(o) && !pAccess(o, cast(long)off + cast(int)i.c, i.ty, false)) pKill(o, 3088);
+                if (pCand(o) && !pAccess(o, cast(long)off + cast(int)i.c, i.ty, false, true)) pKill(o, 3088);
                 continue;
             }
             if (op == Op.store)
@@ -3619,7 +3629,7 @@ bool promoteFrameObjects()
                 if (pCand(o))
                 {
                     if (isFloat(i.ty) != isFloatVal(val) || (isFloat(i.ty) && ins[val].ty != i.ty) ||
-                        !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pKill(o, 3106);
+                        !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true, true)) pKill(o, 3106);
                 }
                 continue;
             }
@@ -3906,7 +3916,9 @@ bool promoteFrameObjects()
                 const sl = pFind(o, off + cast(int)ins[v].c);
                 const x = readVar(pCount[sl], b);
                 auto i = &ins[v];
-                if (pSlots[sl].ty != i.ty)
+                if (isFloat(pSlots[sl].ty) != isFloat(i.ty))
+                { i.op = Op.bits; i.a = x; i.b = 0; i.c = 0; i.fl = 0; }
+                else if (pSlots[sl].ty != i.ty)
                 {   // the low bytes of the slot, as a load of them gives them
                     const bits = slotSize(i.ty) * 8;
                     i.op = Op.zext; i.a = x; i.b = 0; i.c = bits; i.ty = i.ty == Ty.i32 ? Ty.i64 : Ty.i32; i.fl = 0;
@@ -3951,7 +3963,16 @@ bool promoteFrameObjects()
                 }
                 const o = pObjOf(resolve(ins[v].a), off);
                 if (!pCand(o)) continue;
-                const k = var(o, off + cast(int)ins[v].c);
+                const sl = pFind(o, off + cast(int)ins[v].c);
+                const k = pCount[sl], sty = pSlots[sl].ty;
+                if (isFloat(sty) != isFloat(ins[v].ty))
+                {   // the bits of the other kind of value
+                    if (isConst(val)) { kill(v); writeVar(k, b, konst(sty, constVal(val))); continue; }
+                    auto i = &ins[v];
+                    i.op = Op.bits; i.a = val; i.b = 0; i.c = 0; i.ty = sty; i.fl = 0;
+                    writeVar(k, b, v);
+                    continue;
+                }
                 writeVar(k, b, asLoaded(v, val, ins[v].ty));
             }
             else if (op == Op.memcpy)

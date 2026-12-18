@@ -720,6 +720,13 @@ void emitIns(uint v)
         code[j2] = cast(ubyte)(code.n - (j2 + 1));
         finish(v, d); return;
     }
+    case Op.bits:
+    {
+        const d = dst(v);
+        if (isFloat(ty)) { const a = gp(i.a, RAX); rr(0x66, 0x0F6E, ty == Ty.f64, d - 16, a); }    // movd/movq xmm, r
+        else { const a = fp(i.a, X15); rr(0x66, 0x0F7E, w, a - 16, d); }                         // movd/movq r, xmm
+        finish(v, d); return;
+    }
     case Op.f2i:
     {
         const d = dst(v); const a = fp(i.a, X15);

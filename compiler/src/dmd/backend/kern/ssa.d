@@ -63,6 +63,7 @@ enum Op : ubyte
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
     vdup,               // ty v4: a (a 32 bit value) in every lane
+    bits,               // the bits of a, a floating point value as an integer of its size or the reverse; ty = result
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -217,7 +218,7 @@ private ubyte opProp(Op op)
         case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
-        case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
+        case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u: case Op.bits:
             return PPURE | PHOIST;
         case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
             return PB | PPURE;
@@ -2246,6 +2247,13 @@ private uint foldedValue(uint v)
             case Op.fadd: return isK(b, negZero) ? resolve(a) : isK(a, negZero) ? resolve(b) : none;
             default: return none;
         }
+    }
+    if (op == Op.bits)
+    {
+        const x = resolve(a);
+        if (isConst(x)) return konst(ty, constVal(x));
+        if (ins[x].op == Op.bits && ins[resolve(ins[x].a)].ty == ty) return resolve(ins[x].a);
+        return none;
     }
     if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
     if (op == Op.sext || op == Op.zext)

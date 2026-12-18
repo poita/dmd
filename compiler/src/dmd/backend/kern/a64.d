@@ -1262,6 +1262,13 @@ void emitIns(uint v)
         w32(0x9E230000 | dbl | (a << 5) | R(d));
         finish(v, d); return;
     }
+    case Op.bits:
+    {
+        const d = dst(v);
+        if (isFloat(ty)) { const a = gp(i.a, TA); w32((ty == Ty.f64 ? 0x9E670000 : 0x1E270000) | (a << 5) | R(d)); }    // fmov d, x / s, w
+        else { const a = fp(i.a, V30); w32((w ? 0x9E660000 : 0x1E260000) | (R(a) << 5) | d); }                      // fmov x, d / w, s
+        finish(v, d); return;
+    }
     case Op.f2i:
     {
         const d = dst(v); const a = fp(i.a, V30);
