@@ -68,6 +68,14 @@ pragma(inline, false) double cosFirstD(double x)
     return c * 2 + 1000 * sin(x);
 }
 
+// The cosine first in a local, then a sine of another value, then the paired
+// sine, each into its own field of the returned struct
+pragma(inline, false) V2 cosLocalToField(float a, float b)
+{
+    const c = cos(b);
+    return V2(c * sin(a), -sin(b));
+}
+
 // Through a pointer, with a branch before and between
 pragma(inline, false) float viaPointer(const(float)* p, bool b)
 {
@@ -139,6 +147,11 @@ void main()
 
         assert(cosFirst(xf) == rf.c * 2 + 1000 * rf.s);
         assert(cosFirstD(xd) == rd.c * 2 + 1000 * rd.s);
+
+        const ya = opaque(0.5f);
+        const w = cosLocalToField(ya, xf);
+        assert(w.x == rf.c * __sincosf_stret(ya).s || w.x == rf.c * sinf(ya));
+        assert(w.y == -rf.s);
 
         float pv = xf;
         assert(viaPointer(&pv, true) == rf.s * 4 + rf.c);
