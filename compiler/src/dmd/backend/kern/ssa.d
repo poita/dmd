@@ -2328,7 +2328,7 @@ private bool loopKeeps(uint L, uint base, int off, uint size)
     {
         const b = rpoList[ri];
         auto blk = &B[b];
-        if (!blk.memEpoch) continue;
+        if (!blk.memEpoch || blk.term == Term.exit) continue;       // (a failed check does not go on)
         if (blk.last - blk.first > budget) return false;
         budget -= blk.last - blk.first;
         uint stores = 0;
@@ -2613,8 +2613,12 @@ void gvnLicm()
                         break;
                     }
                 }
-                const L = alwaysRun[bi];
-                if (i.op == Op.load && L != none && definedOutside(i.a, L) && loopKeeps(L, i.a, cast(int)i.c, tyBytes(i.ty)))
+                import dmd.backend.kern.mem : Loc, readable;
+                const always = alwaysRun[bi];
+                const L = always != none || kernNoLoadHoist ? always : blk.loop;
+                if (i.op == Op.load && L != none && preheader[L] != none && !(i.fl & Fvolatile) && definedOutside(i.a, L) &&
+                    loopKeeps(L, i.a, cast(int)i.c, tyBytes(i.ty)) &&
+                    (always != none || readable(L, Loc(i.a, cast(int)i.c, i.ty))))
                 {
                     const target = preheader[L];
                     i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;

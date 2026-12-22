@@ -134,6 +134,33 @@ Mem frameMem(uint obj, int off)
     return Mem(RSP, NOREG, 0, fo.offset + off);
 }
 void* symOf(ref Ins i) { return cast(void*)cast(size_t)(i.b | (cast(ulong)i.c << 32)); }
+/// d = a * c without a multiplication, in up to two steps (or three of which one is a move)
+private bool mulBySmall(uint d, uint a, int c, bool w)
+{
+    void lea(uint x, int m) { rm(0, 0x8D, w, d, Mem(cast(ubyte)x, cast(ubyte)x, cast(ubyte)(m == 3 ? 1 : m == 5 ? 2 : 3), 0)); }
+    static bool isLea(int m) { return m == 3 || m == 5 || m == 9; }
+    if (c < 3) return false;
+    if (isLea(c)) { lea(a, c); return true; }
+    foreach (m; [9, 5, 3])
+    {
+        if (c % m) continue;
+        const r = c / m;
+        if (isLea(r)) { lea(a, m); lea(d, r); return true; }
+        if (!(r & (r - 1))) { lea(a, m); rr(0, 0xC1, w, 4, d); b8(ctz(r)); return true; }
+    }
+    const up = !(c & (c + 1));
+    if (!up && ((c - 1) & (c - 2))) return false;
+    const t = d == a ? RAX : d;
+    if (t == a) return false;
+    movRR(t, a, w);
+    rr(0, 0xC1, w, 4, t); b8(ctz(up ? c + 1 : c - 1));
+    rr(0, up ? 0x29 : 0x01, w, a, t);
+    movRR(d, t, w);
+    return true;
+}
+
+private uint ctz(uint x) { uint n = 0; while (!(x & 1)) { x >>= 1; n++; } return n; }
+
 
 /// A general register holding v, materialising constants, addresses and spilled values in `scratch`
 uint gp(uint v, uint scratch)
@@ -906,7 +933,13 @@ void emitIns(uint v)
     case Op.mul:
     {
         const d = dst(v);
-        if (isConst(i.b) && sconstVal(i.b) == cast(int)sconstVal(i.b)) { rr(0, 0x69, w, d, gp(i.a, RAX)); b32(cast(uint)sconstVal(i.b)); finish(v, d); return; }
+        if (isConst(i.b) && sconstVal(i.b) == cast(int)sconstVal(i.b))
+        {
+            const c = cast(int)sconstVal(i.b);
+            const a = gp(i.a, RAX);
+            if (!mulBySmall(d, a, c, w)) { rr(0, 0x69, w, d, a); b32(c); }
+            finish(v, d); return;
+        }
         if (memOp(i.b))
         {
             const a = gp(i.a, RAX);

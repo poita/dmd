@@ -18,8 +18,8 @@ private __gshared
     Vec!ubyte inLoopB;          // per block: in the loop being looked at
 }
 
-private struct Loc { uint base; int off; ubyte ty; }
-private Loc locOf(uint v) { return Loc(resolve(ins[v].a), cast(int)ins[v].c, ins[v].ty); }
+struct Loc { uint base; int off; ubyte ty; }
+private Loc locOf(uint v) @nogc { return Loc(resolve(ins[v].a), cast(int)ins[v].c, ins[v].ty); }
 
 /* What a loop both reads and writes at one address, like a member of `this`, is carried around the
  * loop in a phi: its loads become the value stored last. The stores stay. The loop may not have calls,
@@ -104,7 +104,7 @@ private bool carryLoop(uint h)
  * the loop, or at its start, there is an access to it, or to both what is before and what is behind it
  * on the same page, and no call since, which may have released the memory
  */
-private bool readable(uint h, Loc l)
+bool readable(uint h, Loc l) @nogc
 {
     if (ins[l.base].op == Op.frameaddr) return true;
     bool low = false, high = false;
