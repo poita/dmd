@@ -1783,6 +1783,9 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         return;
     }
 
+    if (fd !is generatedForInlining && waitForFrame(fd))
+        return;
+
     Symbol* s = toSymbol(fd); // may set skipCodegen
     func_t* f = s.Sfunc;
     if (fd.skipCodegen) // test it again, as toSymbol() might have set it
@@ -1810,6 +1813,8 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
 
     // start code generation
     fd.semanticRun = PASS.obj;
+    framesNotReady[cast(void*)fd] = true;
+    scope (exit) frameReady(fd);
     findUnusedNested(fd);
 
     if (global.params.v.verbose)
@@ -2438,6 +2443,7 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         }
     }
 
+    framesNotReady.remove(cast(void*)fd);
     foreach (sd; *irs.deferToObj)
     {
         toObjFile(sd, false);
@@ -3253,6 +3259,39 @@ private void genModuleInfo(Module m, Symbol* msictor,
 
 
 /* ================================================================== */
+
+/* A function compiled ahead to be inlined into `f` may declare functions nested in `f`, or members of
+ * aggregates nested in it: these reach the frame of `f`, so they wait until `f` itself is generated
+ */
+private bool waitForFrame(FuncDeclaration fd)
+{
+    if (!framesNotReady.length)
+        return false;
+    for (Dsymbol p = fd.toParent2(); p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+            if (cast(void*)f in framesNotReady)
+            {
+                waitingForFrame[cast(void*)f] ~= fd;
+                return true;
+            }
+    return false;
+}
+
+private void frameReady(FuncDeclaration f)
+{
+    framesNotReady.remove(cast(void*)f);
+    if (auto p = cast(void*)f in waitingForFrame)
+    {
+        auto list = *p;
+        waitingForFrame.remove(cast(void*)f);
+        foreach (fd; list)
+            if (fd.semanticRun < PASS.obj)
+                toObjFile(fd, false);
+    }
+}
+
+private __gshared bool[void*] framesNotReady;                   // functions being generated
+private __gshared FuncDeclaration[][void*] waitingForFrame;     // functions put off, by the one they wait for
 
 private UnitTestDeclaration needsDeferredNested(FuncDeclaration fd)
 {
