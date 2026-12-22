@@ -2224,14 +2224,15 @@ void appendHoisted(uint n0, uint b)
 __gshared bool kernNoIv;
 
 /* Strength reduction: where a loop counts i up by a constant and uses i * C + x, with x from before
- * the loop, as an address (C not a scale that an addressing mode has), that address becomes a
+ * the loop, as an address (C a constant that is not a scale of an addressing mode, or any value from
+ * before the loop), that address becomes a
  * variable of the loop that is counted up by itself: p = i0 * C + x before the loop, p += C * step
  * where i is counted. Call before gvnLicm, on loops as analyzeCfg found them.
  */
 void reduceStrength()
 {
     if (kernNoIv) return;
-    struct Mul { uint v; ulong c; }
+    struct Mul { uint v; ulong c; uint m; }        // times the constant c, or if there is one the value m
     struct Made { uint m, x, p; }
     Mul[8] muls = void;
     Made[8] made = void;
@@ -2267,9 +2268,14 @@ void reduceStrength()
                         const y = constVal(resolve(i.b));
                         if (i.op == Op.shl ? (y > 3 && y < 32) : (y & (y - 1)) != 0)
                         {
-                            if (nmul < muls.length) muls[nmul++] = Mul(v, i.op == Op.shl ? 1UL << y : y);
+                            if (nmul < muls.length) muls[nmul++] = Mul(v, i.op == Op.shl ? 1UL << y : y, none);
                         }
                         continue;
+                    }
+                    if (i.op == Op.mul && nmul < muls.length)
+                    {
+                        const m = resolve(i.a) == ph ? resolve(i.b) : resolve(i.b) == ph ? resolve(i.a) : none;
+                        if (m != none && !isConst(m) && definedOutside(m, h)) { muls[nmul++] = Mul(v, 0, m); continue; }
                     }
                     if (i.op != Op.add || !nmul) continue;
                     const a = resolve(i.a), bb = resolve(i.b);
@@ -2285,12 +2291,13 @@ void reduceStrength()
                     if (p == none)
                     {
                         if (nmade == made.length) continue;
-                        const c = muls[k].c;
+                        const c = muls[k].c, m = muls[k].m;
                         const saveCur = cur;
                         // its value on entry, made before the loop
                         cur = pre;
                         uint n0 = ins.n;
-                        const e0 = binop(Op.add, Ty.i64, binop(Op.mul, Ty.i64, i0, konst(Ty.i64, c)), x);
+                        const e0 = binop(Op.add, Ty.i64, binop(Op.mul, Ty.i64, i0, m == none ? konst(Ty.i64, c) : m), x);
+                        const by = m == none ? konst(Ty.i64, c * step) : binop(Op.mul, Ty.i64, m, konst(Ty.i64, step));
                         appendHoisted(n0, pre);
                         // the phi, and its value the next time round, made where i is counted
                         cur = h;
@@ -2301,7 +2308,7 @@ void reduceStrength()
                         phiNext[p] = B[h].phiHead; B[h].phiHead = p;
                         cur = incBlk;
                         n0 = ins.n;
-                        const pn = emitRaw(Op.add, Ty.i64, p, konst(Ty.i64, c * step), 0);
+                        const pn = emitRaw(Op.add, Ty.i64, p, by, 0);
                         appendHoisted(n0, incBlk);
                         phiops[first + kEntry] = e0;
                         phiops[first + 1 - kEntry] = pn;
