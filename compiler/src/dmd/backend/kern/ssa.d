@@ -1326,7 +1326,13 @@ private int edgeDecides(uint h, uint from, uint k, uint c, bool inLoop)
         const r = thrCompare(ins[c].ty, cast(Cond)ins[c].c, constVal(ka), constVal(kb));
         return r ? 1 : -1;
     }
-    const y = cmpKeyOf(ka, kb, cast(Cond)ins[c].c);
+    return edgeShows(h, from, cmpKeyOf(ka, kb, cast(Cond)ins[c].c), ins[c].ty, inLoop ? h : none);
+}
+
+/// Returns: 1 if the comparison y is true for whoever goes from block `from` to block h, as a branch
+/// before has shown, -1 if it is false, 0 if that is not known. Looks no further back than block `last`.
+private int edgeShows(uint h, uint from, CmpKey y, ubyte ty, uint last)
+{
     uint child = h;
     foreach (step; 0 .. 16)
     {
@@ -1336,13 +1342,13 @@ private int edgeDecides(uint h, uint from, uint k, uint c, bool inLoop)
         if (db.term == Term.br && db.s0 != db.s1 && (step == 0 || B[child].npred == 1))
         {
             const dc = resolve(db.cond);
-            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ins[c].ty)
+            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ty)
             {
                 const rel = keyRelation(cmpKey(dc), y);
                 if (rel && (child == db.s0 || child == db.s1)) return child == db.s0 ? rel : -rel;
             }
         }
-        if (inLoop && d == h) break;
+        if (d == last) break;
         child = d;
     }
     return 0;
@@ -1367,6 +1373,49 @@ private int loopDecides(uint x, uint c)
         const rel = edgeDecides(h, f, k, c, B[f].rpo >= B[h].rpo);
         if (rel == 0 || (all && rel != all)) return 0;
         all = rel;
+    }
+    return all;
+}
+
+/// Returns: 1 if the comparison c of a phi with a constant is true for all that the phi gets, over whatever
+/// other phis, -1 if it is always false, 0 if that is not known
+private int webDecides(uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    uint p = resolve(ins[c].a), kc = resolve(ins[c].b);
+    auto cond = cast(Cond)ins[c].c;
+    if (isConst(p)) { const t = p; p = kc; kc = t; cond = condSwap(cond); }
+    if (!isConst(kc) || ins[p].op != Op.phi) return 0;
+    const ty = ins[c].ty;
+    uint[16] web = void;
+    uint n = 1;
+    web[0] = p;
+    int all = 0;
+    for (uint w = 0; w < n; w++)
+    {
+        const q = web[w], b = blockOf[q];
+        uint k = 0;
+    edge:
+        for (uint e = B[b].predHead; e != none; e = edges[e].next, k++)
+        {
+            const u = resolve(phiops[ins[q].a + k]);
+            if (u == none) return 0;
+            int rel = 0;
+            if (isConst(u)) rel = thrCompare(ty, cond, constVal(u), constVal(kc)) ? 1 : -1;
+            else
+            {
+                foreach (x; web[0 .. n]) if (x == u) continue edge;
+                rel = edgeShows(b, edges[e].from, cmpKeyOf(u, kc, cond), ty, none);
+                if (rel == 0)
+                {
+                    if (ins[u].op != Op.phi || n == web.length) return 0;
+                    web[n++] = u;
+                    continue;
+                }
+            }
+            if (all && rel != all) return 0;
+            all = rel;
+        }
     }
     return all;
 }
@@ -1456,7 +1505,11 @@ bool foldBranches()
                 child = d;
             }
             if (known < 0)
-                if (const rel = loopDecides(x, resolve(c))) known = rel > 0;
+            {
+                int rel = loopDecides(x, resolve(c));
+                if (rel == 0) rel = webDecides(resolve(c));
+                if (rel) known = rel > 0;
+            }
         }
         if (known < 0) continue;
         const dead = known ? blk.s1 : blk.s0;

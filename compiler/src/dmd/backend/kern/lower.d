@@ -3254,6 +3254,21 @@ private bool kernFinish(Symbol* sfunc)
             uint rounds = 0;
             while (rounds++ < 16 && unrollLoops()) { analyzeCfg(); cleanPhis(); }
             if (kernDump && rounds > 1) ssaDump("unrolled");
+            if (!kernNoFold)
+            {
+                import dmd.backend.kern.unroll : foldPhiWebs, mergeHeads, peelLoops;
+                void again() { analyzeCfg(); cleanPhis(); resolveAll(); }
+                rounds = 0;
+                while (rounds < 8 && peelLoops())
+                {
+                    rounds++;
+                    again();
+                    if (foldBranches()) again();
+                    if (foldPhiWebs()) { resolveAll(); if (foldBranches()) again(); }
+                    if (mergeHeads()) again();
+                }
+                if (kernDump && rounds) ssaDump("peeled");
+            }
             passTime(4);
         }
         if (!kernNoRotate)
