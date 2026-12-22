@@ -1536,20 +1536,21 @@ public void x64Generate(Symbol* sfunc)
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
     // rcx and rdx are left to the instructions that need them, where there are any
     bool rcx = true, rdx = true;
+    static immutable ubyte[Op.max + 1] fixed = () {
+        ubyte[Op.max + 1] t;
+        foreach (op; [Op.shl, Op.shr, Op.sar, Op.rol, Op.ror]) t[op] = 1;
+        foreach (op; [Op.umulh, Op.smulh, Op.sdiv, Op.udiv, Op.smod, Op.umod, Op.callhi, Op.ehreg]) t[op] = 2;
+        return t;
+    }();
     foreach (ref i; ins[])
     {
-        if (!(i.fl & Flive)) continue;
-        switch (i.op)
-        {
-            case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
-                if (!isConst(i.b)) rcx = false;
-                break;
-            case Op.umulh: case Op.smulh: case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod: case Op.callhi: case Op.ehreg:
-                rdx = false;
-                break;
-            default: break;
-        }
+        const f = fixed[i.op];
+        if (!f || !(i.fl & Flive)) continue;
+        if (f == 2) rdx = false;
+        else if (!isConst(i.b)) rcx = false;
     }
+    bool loops = false;
+    foreach (ri; 0 .. rpoList.n) if (B[rpoList[ri]].loop != none) { loops = true; break; }
     foreach (ref b; B[]) if (b.reach && b.term == Term.inv) rdx = false;
     if (rcx) gpCallerSaved |= 1 << RCX;
     if (rdx) gpCallerSaved |= 1 << RDX;
@@ -1561,7 +1562,7 @@ public void x64Generate(Symbol* sfunc)
         foreach (v; 0 .. ins.n) if (isVec(ins[v].ty) && (ins[v].fl & Flive)) { wideFp = true; fpCallerSaved &= ~(1u << (X13 - 16)); fpReloadOk &= fpCallerSaved; break; }
     import dmd.backend.kern.ssa : SubTime;
     constsWhole = true;
-    { auto t = SubTime(4); keepConstants(true, &constCost); layout(); callsLeft(); }
+    { auto t = SubTime(4); if (loops) keepConstants(true, &constCost); layout(); callsLeft(); }
     { auto t = SubTime(5); liveness(); }
     { auto t = SubTime(6); regalloc(); remakeConstants(); }
     { auto t = SubTime(7); emit(); }

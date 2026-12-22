@@ -3293,8 +3293,9 @@ private bool kernFinish(Symbol* sfunc)
             bool changed = foldBranches();
             if (changed)
             {   // (a block jumped over may be left with one value for what it tests)
+                const again = threadedLast;
                 analyzeCfg(); cleanPhis(); resolveAll();
-                if (foldBranches()) { analyzeCfg(); cleanPhis(); resolveAll(); }
+                if (again && foldBranches()) { analyzeCfg(); cleanPhis(); resolveAll(); }
             }
             passTime(7);
             if (!kernNoSel && ifConvert()) { ifConvertedCfg(); resolveAll(); }

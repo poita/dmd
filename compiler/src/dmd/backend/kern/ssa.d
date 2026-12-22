@@ -1535,7 +1535,7 @@ private Range shownRange(uint v, uint h, uint from)
 {
     auto r = Range.all(ins[v].ty);
     uint child = h == none ? from : h;
-    foreach (step; 0 .. 16)
+    foreach (step; 0 .. 8)
     {
         const d = step == 0 && h != none ? from : B[child].idom;
         if (d == none || (d == child && (step || h == none))) break;
@@ -1569,6 +1569,18 @@ private Range shownRange(uint v, uint h, uint from)
         child = d;
     }
     return r;
+}
+
+/// Does the operation that makes v tell something about its values (see rangeOf)?
+private bool tellsRange(uint v)
+{
+    switch (ins[v].op)
+    {
+        case Op.zext: case Op.sext: case Op.add: return true;
+        case Op.and: case Op.shr: return isConst(resolve(ins[v].b));
+        case Op.phi: return ins[v].b == 2 && B[blockOf[v]].loop == blockOf[v];
+        default: return false;
+    }
 }
 
 /// The values v, used as a number of type ty, can have in block x
@@ -1740,6 +1752,11 @@ bool foldBranches()
         if (isConst(c)) known = constVal(c) != 0;
         else if ((known = thrEval(x, resolve(c), none, 0)) < 0)
         {
+            // is there a hint at the values of what is compared? (its own operation, or a branch before on the same)
+            const ci = &ins[resolve(c)];
+            const isCmp = ci.op == Op.cmp;
+            const ca = isCmp ? resolve(ci.a) : none, cb = isCmp ? resolve(ci.b) : none;
+            bool hint = isCmp && (tellsRange(ca) || tellsRange(cb));
             uint child = x;
             foreach (step; 0 .. 16)
             {
@@ -1748,7 +1765,13 @@ bool foldBranches()
                 auto db = &B[d];
                 if (db.term == Term.br && db.s0 != db.s1 && B[child].npred == 1)
                 {
-                    const rel = db.cond == c ? 1 : condRelation(resolve(db.cond), c);
+                    const dc = resolve(db.cond);
+                    const rel = db.cond == c ? 1 : condRelation(dc, c);
+                    if (isCmp && !hint && ins[dc].op == Op.cmp)
+                    {
+                        const da = resolve(ins[dc].a), dd = resolve(ins[dc].b);
+                        hint = isConst(dd) ? da == ca || da == cb : isConst(da) && (dd == ca || dd == cb);
+                    }
                     if (rel != 0)
                     {
                         if (child == db.s0) { known = rel > 0; break; }
@@ -1761,7 +1784,7 @@ bool foldBranches()
             {
                 int rel = loopDecides(x, resolve(c));
                 if (rel == 0) rel = webDecides(resolve(c));
-                if (rel == 0) rel = rangeDecides(x, resolve(c));
+                if (rel == 0 && hint) rel = rangeDecides(x, resolve(c));
                 if (rel) known = rel > 0;
             }
         }
@@ -1772,7 +1795,8 @@ bool foldBranches()
         removeEdge(x, dead);
         any = true;
     }
-    if (!kernNoThread && threadBranches()) any = true;
+    threadedLast = !kernNoThread && threadBranches();
+    if (threadedLast) any = true;
     return any;
 }
 
@@ -1787,6 +1811,7 @@ private __gshared
     Vec!uint thrOwned;      // the blocks whose values are marked in thrOwner
 }
 __gshared bool kernNoThread;
+__gshared bool threadedLast;            // did the last foldBranches() make jumps over blocks?
 
 /* Evaluate the condition v of block y, made of zext/sext/cmp/and/or/xor with constants of phi
  * p, for p = k. Returns: 0, 1, or -1 if it cannot be done.
