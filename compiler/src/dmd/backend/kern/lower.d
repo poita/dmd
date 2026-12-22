@@ -2190,8 +2190,13 @@ private V lower(elem* e, bool unused = false)
         if (lvalueVar(lhs, var)) { writeLvalue(lhs, v, Addr(), true); return v; }
         const a = lvalueAddr(lhs);
         if (bailed) return r;
+        const n0 = ins.n;
         writeLvalue(lhs, v, a, false);
-        if (lhs.Ety & mTYvolatile) clobberMemory();
+        if (lhs.Ety & mTYvolatile)
+        {
+            foreach (k; n0 .. ins.n) if (ins[k].op == Op.store) ins[k].fl |= Fvolatile;
+            clobberMemory();
+        }
         return v;
     }
     case OPaddass: case OPminass: case OPmulass: case OPdivass: case OPmodass: case OPshrass: case OPshlass:
@@ -3260,6 +3265,9 @@ private bool kernFinish(Symbol* sfunc)
             if (kernDump && rounds > 1) ssaDump("rotated");
             passTime(5);
         }
+        __gshared int noMem = -1;
+        if (noMem < 0) noMem = getenv("DMD_KERN_NOMEM") !is null;
+        if (!noMem) { import dmd.backend.kern.mem : carryLoads; if (carryLoads()) cleanPhis(); }
         reduceStrength();
         gvnLicm();
         foreach (ri; 0 .. rpoList.n) resolveHoisted(B[rpoList[ri]]);     // operands that became copies
@@ -3273,6 +3281,7 @@ private bool kernFinish(Symbol* sfunc)
             passTime(8);
         }
         if (scLate.n > 1) pairSinCosLate();
+        if (!noMem) { import dmd.backend.kern.mem : deadStores; deadStores(); }
         dce();
         if (!kernNoFold) sinkBranchConds();
         passTime(9);

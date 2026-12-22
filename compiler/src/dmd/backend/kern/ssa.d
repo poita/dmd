@@ -91,7 +91,8 @@ bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 bool isFloatVal(uint v) { return isFloat(ins[v].ty) && ins[v].op != Op.fcmp; }
 
 enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16,
-    Foffs = 32 }       // Foffs: an address that a load or store adds an offset to
+    Foffs = 32,             // an address that a load or store adds an offset to
+    Fvolatile = 64 }        // a store that has to be made
 
 struct Ins { Op op; ubyte ty; ushort fl; uint a, b, c; }   // 16 bytes
 
@@ -2099,7 +2100,7 @@ bool storedAsLoaded(uint val, ubyte ty)
 }
 
 /// Put the instructions made since there were n0 of them at the end of block b (as those moved out of loops are)
-private void appendHoisted(uint n0, uint b)
+void appendHoisted(uint n0, uint b)
 {
     hoistNext.setLen(ins.n + 64);
     foreach (v; n0 .. ins.n)
