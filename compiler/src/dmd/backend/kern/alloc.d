@@ -214,7 +214,7 @@ void layout()
         foreach (v; blk.first .. blk.last)
         {
             auto j = &ins[v];
-            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && (j.ty == Ty.i64 || (fuseScaled && j.ty == Ty.i32))) j.fl |= Ffused;
+            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && !isConst(resolve(j.a)) && constVal(j.b) <= 3 && (j.ty == Ty.i64 || (fuseScaled && j.ty == Ty.i32))) j.fl |= Ffused;
         }
     }
     if (fuseExtIndex)
