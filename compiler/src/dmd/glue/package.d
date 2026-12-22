@@ -1303,10 +1303,13 @@ private bool onlyPassesFrame(FuncDeclaration fd)
     extern (C++) final class Uses : StoppableVisitor
     {
         alias visit = typeof(super).visit;
+        extern (D) bool delegate(VarDeclaration) initUses;
         extern (D) this() scope {}
         override void visit(Expression e) {}
         override void visit(SymbolExp e) { if (!own(e.var)) stop = true; }
         override void visit(ThisExp e) { if (e.var && e.var !is fd.vthis) stop = true; }
+        // (a variable of the outer function, seen from a member the front end inlined)
+        override void visit(DotVarExp e) { if (!own(e.var)) stop = true; }
         override void visit(CallExp e) { if (e.f && !sameContext(e.f)) stop = true; }
         override void visit(DelegateExp e) { if (!sameContext(e.func)) stop = true; }
         override void visit(FuncExp e) { stop = true; }
@@ -1316,7 +1319,7 @@ private bool onlyPassesFrame(FuncDeclaration fd)
         {
             if (auto vd = e.declaration.isVarDeclaration())
             {
-                if (vd.isDataseg() || !typeOk(vd.type))
+                if (vd.isDataseg() || !typeOk(vd.type) || initUses(vd))
                     stop = true;
             }
             else if (e.declaration.isFuncDeclaration() || e.declaration.isAggregateDeclaration())
@@ -1324,15 +1327,20 @@ private bool onlyPassesFrame(FuncDeclaration fd)
         }
     }
     scope Uses u = new Uses();
-    bool uses = false;
+    bool uses(Expression e) { return e && walkPostorder(e, u); }
+    bool initUses(VarDeclaration vd)
+    {
+        auto ei = vd._init ? vd._init.isExpInitializer() : null;
+        return (ei && uses(ei.exp)) || uses(vd.edtor);
+    }
+    u.initUses = &initUses;
+    bool found = false;
     foreachExpAndVar(fd.fbody, (Expression e) {
-        if (!uses && walkPostorder(e, u))
-            uses = true;
+        found = found || uses(e);
     }, (VarDeclaration vd) {
-        if (vd.isDataseg() || !typeOk(vd.type))
-            uses = true;
+        found = found || vd.isDataseg() || !typeOk(vd.type) || initUses(vd);
     });
-    return !uses;
+    return !found;
 }
 
 /// Whether `g` can be compiled ahead to be inlined, leaving aside what it is inlined into

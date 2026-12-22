@@ -67,6 +67,7 @@ __gshared
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
     bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
+    bool fuseScaled;         // an add can scale its second operand (x86-64 lea)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
@@ -183,6 +184,7 @@ void layout()
     }
     bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op) && (fuseIndexOffs || !(i.fl & Foffs)); }
     // the sum of a base and an index that is used with an offset is made once, in a register
+    static bool scales(uint v) { return ins[v].op == Op.shl && isConst(ins[v].b) && constVal(ins[v].b) <= 3; }
     bool anyShl = false;
     foreach (ri; 0 .. rpoList.n)
     {
@@ -192,6 +194,7 @@ void layout()
             auto i = &ins[v];
             if (!(i.fl & Flive)) continue;
             if (i.op == Op.shl) anyShl = true;
+            else if (i.op == Op.add && i.ty == Ty.i64 && scales(i.a) && !scales(i.b)) { const t = i.a; i.a = i.b; i.b = t; }     // (the index is the second operand)
             else if (!fuseIndexOffs && (i.op == Op.load || i.op == Op.store) && i.c != 0 && uses[i.a] > 1) ins[i.a].fl |= Foffs;
         }
     }
@@ -202,7 +205,7 @@ void layout()
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
-            if ((i.fl & Flive) && addrOnly(v) && ins[i.b].op == Op.shl) addrUses[i.b]++;
+            if ((i.fl & Flive) && i.op == Op.add && ins[i.b].op == Op.shl && (addrOnly(v) || (fuseScaled && i.a != i.b && (i.ty == Ty.i64 || i.ty == Ty.i32) && ins[i.b].ty == i.ty && !isVirtual(ins[i.a].op)))) addrUses[i.b]++;
         }
     }
     if (anyShl) foreach (ri; 0 .. rpoList.n)
@@ -211,7 +214,7 @@ void layout()
         foreach (v; blk.first .. blk.last)
         {
             auto j = &ins[v];
-            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && j.ty == Ty.i64) j.fl |= Ffused;
+            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && (j.ty == Ty.i64 || (fuseScaled && j.ty == Ty.i32))) j.fl |= Ffused;
         }
     }
     if (fuseExtIndex)

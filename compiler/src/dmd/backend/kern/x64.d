@@ -152,7 +152,7 @@ uint gp(uint v, uint scratch)
         {   // a scaled index used on its own
             const a = gp(i.a, scratch);
             if (a != scratch) rr(0, 0x89, true, a, scratch);
-            rr(0, 0xC1, true, 4, scratch); b8(cast(uint)constVal(i.b));
+            rr(0, 0xC1, i.ty == Ty.i64, 4, scratch); b8(cast(uint)constVal(i.b));
             return scratch;
         }
         rm(0, 0x8D, true, scratch, addrMem(v, 0, scratch));
@@ -887,6 +887,12 @@ void emitIns(uint v)
             else { movRR(d, a, w); rm(0, opcMR[k], w, d, m); }
             finish(v, d); return;
         }
+        if (i.op == Op.add && ins[i.b].op == Op.shl && (ins[i.b].fl & Ffused))
+        {
+            const a = gp(i.a, RAX), x = gp(ins[i.b].a, R11);
+            rm(0, 0x8D, w, d, Mem(cast(ubyte)a, cast(ubyte)x, cast(ubyte)constVal(ins[i.b].b), 0));
+            finish(v, d); return;
+        }
         const b = gp(i.b, R11), a = gp(i.a, RAX);
         if (d == b && d != a)
         {
@@ -1499,7 +1505,7 @@ public void x64Generate(Symbol* sfunc)
     if (rcx) gpCallerSaved |= 1 << RCX;
     if (rdx) gpCallerSaved |= 1 << RDX;
     gpReloadOk = gpCallerSaved & ~(1 << RDX); fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
-    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseScaled = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
     if (vectorised)     // (only the vectoriser makes v4 values)
