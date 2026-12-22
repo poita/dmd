@@ -1304,32 +1304,90 @@ bool latchDecides(uint h, uint latch, uint k, bool on0)
 {
     const c = resolve(B[h].cond);
     if (c == none || ins[c].op != Op.cmp) return false;
+    const rel = edgeDecides(h, latch, k, c, true);
+    return rel != 0 && (rel > 0) == on0;
+}
+
+/// Returns: 1 if the comparison c, of phis of loop header h and values from outside the loop, is true
+/// for whoever comes to h from `from`, for the k-th operands of the phis, as a branch before has shown,
+/// -1 if it is false, 0 if that is not known. inLoop: `from` is in the loop.
+private int edgeDecides(uint h, uint from, uint k, uint c, bool inLoop)
+{
     uint next(uint v)
     {
-        if (v == none || ins[v].op != Op.phi || blockOf[v] != h) return v;
-        return resolve(phiops[ins[v].a + k]);
+        if (v == none || isVirtual(ins[v].op)) return v;
+        if (ins[v].op == Op.phi && blockOf[v] == h) return resolve(phiops[ins[v].a + k]);
+        return blockOf[v] != h && dominates(blockOf[v], h) ? v : none;      // (another value each time around)
     }
     const ka = next(resolve(ins[c].a)), kb = next(resolve(ins[c].b));
-    if (ka == none || kb == none) return false;
-    CmpKey y = cmpKeyOf(ka, kb, cast(Cond)ins[c].c);
+    if (ka == none || kb == none) return 0;
+    if (isConst(ka) && isConst(kb))
+    {
+        const r = thrCompare(ins[c].ty, cast(Cond)ins[c].c, constVal(ka), constVal(kb));
+        return r ? 1 : -1;
+    }
+    const y = cmpKeyOf(ka, kb, cast(Cond)ins[c].c);
     uint child = h;
     foreach (step; 0 .. 16)
     {
-        const d = step == 0 ? latch : B[child].idom;
-        if (d == child || d == none || d == h) break;
+        const d = step == 0 ? from : B[child].idom;
+        if (d == child && step || d == none) break;
         auto db = &B[d];
-        if (db.term == Term.br && db.s0 != db.s1 && (B[child].npred == 1 || child == h))
+        if (db.term == Term.br && db.s0 != db.s1 && (step == 0 || B[child].npred == 1))
         {
             const dc = resolve(db.cond);
             if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ins[c].ty)
             {
                 const rel = keyRelation(cmpKey(dc), y);
-                if (rel && (child == db.s0 || child == db.s1)) return ((rel > 0) == (child == db.s0)) == on0;
+                if (rel && (child == db.s0 || child == db.s1)) return child == db.s0 ? rel : -rel;
             }
         }
+        if (inLoop && d == h) break;
         child = d;
     }
-    return false;
+    return 0;
+}
+
+/// Returns: 1 if the comparison c, made in a block x of a loop, is true however the loop is entered and
+/// gone around, -1 if it is always false, 0 if that is not known
+private int loopDecides(uint x, uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    const a = resolve(ins[c].a), b = resolve(ins[c].b);
+    const p = ins[a].op == Op.phi ? a : b;
+    if (ins[p].op != Op.phi) return 0;
+    const h = blockOf[p];
+    if (B[h].loop != h || !dominates(h, x)) return 0;
+    int all = 0;
+    uint k = 0;
+    for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+    {
+        const f = edges[e].from;
+        if (!B[f].reach) return 0;
+        const rel = edgeDecides(h, f, k, c, B[f].rpo >= B[h].rpo);
+        if (rel == 0 || (all && rel != all)) return 0;
+        all = rel;
+    }
+    return all;
+}
+
+private bool thrCompare(ubyte ty, Cond c, ulong a, ulong b)
+{
+    static ulong mask(ubyte ty, ulong u) { return ty == Ty.i8 ? u & 0xFF : ty == Ty.i16 ? u & 0xFFFF : ty == Ty.i32 ? u & 0xFFFF_FFFF : u; }
+    static long sext(ubyte ty, ulong u)
+    {
+        switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
+    }
+    a = mask(ty, a); b = mask(ty, b);
+    const sa = sext(ty, a), sb = sext(ty, b);
+    final switch (c)
+    {
+        case Cond.eq: return a == b; case Cond.ne: return a != b;
+        case Cond.lt: return sa < sb; case Cond.le: return sa <= sb;
+        case Cond.gt: return sa > sb; case Cond.ge: return sa >= sb;
+        case Cond.ult: return a < b; case Cond.ule: return a <= b;
+        case Cond.ugt: return a > b; case Cond.uge: return a >= b;
+    }
 }
 
 private struct CmpKey { uint a, b; Cond c; bool bConst; long k; }
@@ -1397,6 +1455,8 @@ bool foldBranches()
                 }
                 child = d;
             }
+            if (known < 0)
+                if (const rel = loopDecides(x, resolve(c))) known = rel > 0;
         }
         if (known < 0) continue;
         const dead = known ? blk.s1 : blk.s0;
@@ -1464,18 +1524,7 @@ private int thrEval(uint y, uint v, uint p, ulong k)
             {
                 ulong a, b;
                 if (!val(resolve(i.a), a, d + 1) || !val(resolve(i.b), b, d + 1)) return false;
-                a = mask(i.ty, a); b = mask(i.ty, b);
-                const sa = sext(i.ty, a), sb = sext(i.ty, b);
-                bool t;
-                final switch (cast(Cond)i.c)
-                {
-                    case Cond.eq: t = a == b; break; case Cond.ne: t = a != b; break;
-                    case Cond.lt: t = sa < sb; break; case Cond.le: t = sa <= sb; break;
-                    case Cond.gt: t = sa > sb; break; case Cond.ge: t = sa >= sb; break;
-                    case Cond.ult: t = a < b; break; case Cond.ule: t = a <= b; break;
-                    case Cond.ugt: t = a > b; break; case Cond.uge: t = a >= b; break;
-                }
-                r = t;
+                r = thrCompare(i.ty, cast(Cond)i.c, a, b);
                 return true;
             }
             default:
