@@ -1113,9 +1113,11 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
         inLoopOnly[v] = loopsOnly || uses[v] < 2 || (i.op == Op.konst && (uses[v] - 1) * cost < threshold);
     }
     if (!any) return;
-    void use(uint v, uint b)
+    // (a memory access right at an address does not need it in a register on x86-64)
+    void use(uint v, uint b, bool direct = false)
     {
         if (ncd[v] == none) return;
+        if (!direct && B[b].loop != none) inLoopOnly[v] |= 2;
         if (ncd[v] == none - 1) { ncd[v] = b; return; }
         uint a = ncd[v];
         while (a != b)
@@ -1142,9 +1144,9 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
                 for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], bi);
                 if (!calls[i.c].sym) use(calls[i.c].target, bi);
                 break;
-            case Op.load: if (!loopsOnly || ins[i.a].op != Op.globaddr) use(i.a, bi); break;
+            case Op.load: use(i.a, bi, true); break;
             case Op.store:
-                if (!loopsOnly || ins[i.a].op != Op.globaddr) use(i.a, bi);
+                use(i.a, bi, true);
                 use(i.b, bi);
                 break;
             case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
@@ -1174,8 +1176,9 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
         // out of the loops it is used in
         bool lifted = false;
         for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
-        if (inLoopOnly[v] && !lifted) continue;
+        if ((inLoopOnly[v] & 1) && !lifted) continue;
         auto i = &ins[v];
+        if (loopsOnly && i.op == Op.globaddr && !(inLoopOnly[v] & 2)) continue;
         i.op = i.op == Op.konst ? Op.kreg : Op.greg;
         i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
         if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;

@@ -222,6 +222,17 @@ ulong hashes(int n)
     return h;
 }
 
+/// A table of which one element is also read before the loop, on another way
+int tableElsewhere(int n, int k)
+{
+    int r;
+    if (k > 2) r = table[3] & 255;
+    else { foreach (i; 0 .. n) r = r * 3 + (table[(i + k) & 15] & 1023); }
+    if (k & 1) r += table[3] & 15;
+    foreach (i; 0 .. n) r ^= table[(r + i) & 15] & 0xFFFF;
+    return r + (table[3] & 7);
+}
+
 // ---- neighbouring stores as vectors
 
 struct Mat4 { float[4][4] m = 0; }
@@ -319,6 +330,7 @@ void main()
     check!(wraps, int.max - 20, 7, 9)(); check!(wraps, int.min + 5, -3, 6)(); check!(wraps, -4, 60, 5)();
     check!(pairs, 1, 1)(); check!(pairs, 2, 2)(); check!(pairs, 2, 3)();
     static foreach (s; ["\u0100"w, "a"w, "ab"w, "ac"w, "zebra"w, ""w, "longer text"w]) check!(stringSwitch, s)();
+    static foreach (k; 0 .. 6) check!(tableElsewhere, 9, k)();
     check!(rows, 0)(); check!(rows, 3)();
     static foreach (at; [0, 1, 2, 3, 4, 5, 8]) check!(overlapping, at)();
     check!(doubles, 1.5, -2.25)();
