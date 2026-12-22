@@ -1434,6 +1434,13 @@ nothrow @nogc:
     bool within(Range o) { return lo >= o.lo && hi <= o.hi; }
 }
 
+/// The constant v as a signed number of type ty (it may be of a wider type, of which only that much is used)
+private long constAs(uint v, ubyte ty)
+{
+    const u = constVal(v);
+    return ty == Ty.i8 ? cast(byte)u : ty == Ty.i16 ? cast(short)u : ty == Ty.i32 ? cast(int)u : cast(long)u;
+}
+
 /// What branches taken by all that come from block `from` to block h (none: that are in `from`) show about v,
 /// from comparisons with constants
 private Range shownRange(uint v, uint h, uint from)
@@ -1456,7 +1463,7 @@ private Range shownRange(uint v, uint h, uint from)
                 if (a == v && isConst(b))
                 {
                     if (child == db.s1) c = condNot(c);
-                    const k = sconstVal(b);
+                    const k = constAs(b, ins[v].ty);
                     switch (c)
                     {
                         case Cond.eq: r.meet(Range(k, k)); break;
@@ -1476,14 +1483,15 @@ private Range shownRange(uint v, uint h, uint from)
     return r;
 }
 
-/// The values v can have in block x
-private Range rangeOf(uint v, uint x, int depth)
+/// The values v, used as a number of type ty, can have in block x
+private Range rangeOf(uint v, ubyte ty, uint x, int depth)
 {
     v = resolve(v);
     auto i = &ins[v];
     auto r = Range.all(i.ty);
-    if (isConst(v)) return Range(sconstVal(v), sconstVal(v));
-    if (depth > 5 || isFloat(i.ty)) return r;
+    if (isConst(v)) return Range(constAs(v, ty), constAs(v, ty));
+    if (i.ty != ty) return Range.all(ty);
+    if (depth > 5 || isFloat(ty)) return r;
     switch (i.op)
     {
         case Op.zext: case Op.sext:
@@ -1491,7 +1499,7 @@ private Range rangeOf(uint v, uint x, int depth)
             const from = i.c == 8 ? Ty.i8 : i.c == 16 ? Ty.i16 : i.c == 32 ? Ty.i32 : Ty.i64;
             if (from == Ty.i64) break;
             const w = Range.all(cast(ubyte)from);
-            auto a = ins[resolve(i.a)].ty == from ? rangeOf(i.a, x, depth + 1) : w;
+            auto a = rangeOf(i.a, cast(ubyte)from, x, depth + 1);
             if (i.op == Op.sext || a.lo >= 0) r.meet(a);
             else r.meet(Range(0, 2 * w.hi + 1));
             break;
@@ -1499,7 +1507,7 @@ private Range rangeOf(uint v, uint x, int depth)
         case Op.and:
         {
             const b = resolve(i.b);
-            if (isConst(b) && sconstVal(b) >= 0) r = Range(0, sconstVal(b));
+            if (isConst(b) && constAs(b, ty) >= 0) r = Range(0, constAs(b, ty));
             break;
         }
         case Op.shr:
@@ -1514,8 +1522,8 @@ private Range rangeOf(uint v, uint x, int depth)
         {
             const b = resolve(i.b);
             if (!isConst(b) || (i.ty != Ty.i32 && i.ty != Ty.i64)) break;
-            const k = sconstVal(b);
-            const a = rangeOf(i.a, x, depth + 1), w = r;
+            const k = constAs(b, ty);
+            const a = rangeOf(i.a, ty, x, depth + 1), w = r;
             if (k >= 0 ? a.hi <= w.hi - k : a.lo >= w.lo - k)
                 r = Range(k < 0 || a.lo <= long.max - k ? a.lo + k : w.lo, k >= 0 || a.hi >= long.min - k ? a.hi + k : w.hi);
             break;
@@ -1531,13 +1539,14 @@ private Range rangeOf(uint v, uint x, int depth)
             {
                 const u = resolve(phiops[at + k]), f = edges[e].from;
                 if (!B[f].reach) return r;
-                auto w = shownRange(u, h, f);
+                if (!isConst(u) && ins[u].ty != ty) return r;
+                auto w = isConst(u) ? Range.all(ty) : shownRange(u, h, f);
                 if (B[f].rpo >= B[h].rpo) inc = u;
-                else { start = u; w.meet(rangeOf(u, f, depth + 1)); up.lo = w.lo; }
+                else { start = u; w.meet(rangeOf(u, ty, f, depth + 1)); up.lo = w.lo; }
                 if (w.hi > up.hi) up.hi = w.hi;
             }
-            if (start == none || inc == none || ins[inc].op != Op.add || resolve(ins[inc].a) != v || !isConst(resolve(ins[inc].b))) break;
-            const step = sconstVal(resolve(ins[inc].b));
+            if (start == none || inc == none || ins[inc].op != Op.add || ins[inc].ty != ty || resolve(ins[inc].a) != v || !isConst(resolve(ins[inc].b))) break;
+            const step = constAs(resolve(ins[inc].b), ty);
             const all = r;
             r.meet(shownRange(v, none, blockOf[inc]));      // (tested before it is counted up)
             if (step <= 0 || (up.hi > all.hi - step && r.hi > all.hi - step)) { r = all; break; }
@@ -1557,9 +1566,9 @@ private int rangeDecides(uint x, uint c)
     if (ins[c].op != Op.cmp) return 0;
     const ty = ins[c].ty;
     if (ty != Ty.i32 && ty != Ty.i64) return 0;
-    const a = rangeOf(ins[c].a, x, 0);
+    const a = rangeOf(ins[c].a, ty, x, 0);
     if (a == Range.all(ty)) return 0;
-    const b = rangeOf(ins[c].b, x, 0);
+    const b = rangeOf(ins[c].b, ty, x, 0);
     auto cond = cast(Cond)ins[c].c;
     if (a.lo >= 0 && b.lo >= 0)
         cond = cond == Cond.ult ? Cond.lt : cond == Cond.ule ? Cond.le : cond == Cond.ugt ? Cond.gt : cond == Cond.uge ? Cond.ge : cond;
