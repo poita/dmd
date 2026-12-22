@@ -1295,6 +1295,8 @@ private bool onlyPassesFrame(FuncDeclaration fd)
         if (auto f = d.isFuncDeclaration())
             return sameContext(f);
         auto vd = d.isVarDeclaration();
+        if (vd && vd.ident == Id.ctfe)
+            return true;
         return !vd || vd.isDataseg() || vd.isField() || (vd.storage_class & STC.manifest) || vd.toParent2() is fd;
     }
 
