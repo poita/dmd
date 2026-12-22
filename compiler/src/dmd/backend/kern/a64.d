@@ -524,7 +524,8 @@ void parallelMoves(uint first)
                     bool busy = false;
                     foreach (j; 0 .. n) if (mv[j].d != NOREG && mv[j].s == (0x8000_0000 | TA)) { busy = true; break; }
                     const t = busy ? V31 : TA;
-                    ldReg(t, sl - 0x100, Ty.f64); stReg(t, d - 0x100, Ty.f64);
+                    if (wideFp && isFloat(fty)) { ldReg(V30, sl - 0x100, fty); stReg(V30, d - 0x100, fty); }
+                    else { ldReg(t, sl - 0x100, Ty.f64); stReg(t, d - 0x100, Ty.f64); }
                 }
             }
             else if (sl >= 0x100) ldReg(d, sl - 0x100, fty);
@@ -541,7 +542,7 @@ void parallelMoves(uint first)
                 if (mv[k].d == NOREG) continue;
                 const sl = srcLoc(mv[k].s);
                 if (sl == NOREG) continue;
-                const tmp = sl < 0x100 && sl >= V0 ? V31 : TA;
+                const tmp = (sl < 0x100 && sl >= V0) || (sl >= 0x100 && wideFp && !(mv[k].s & 0x8000_0000) && isFloatVal(mv[k].s)) ? V31 : TA;
                 if (sl >= 0x100) ldReg(tmp, sl - 0x100, Ty.f64);
                 else if (sl >= V0) fmovRR(tmp, sl);
                 else movRR(tmp, sl);
@@ -954,6 +955,21 @@ void leave()
 void emitVec(uint v)
 {
     auto i = &ins[v];
+    const two = i.ty == Ty.v2;                  // lanes of 64 bits
+    const uint sz = two ? 0x400000 : 0;
+    void bin(uint o, bool sized = true)
+    {
+        const d = dst(v);
+        const a = fp(i.a, V30), b = fp(i.b, V31);
+        w32(o | (sized ? sz : 0) | (R(b) << 16) | (R(a) << 5) | R(d));
+        finish(v, d);
+    }
+    void un(uint o, bool sized = true)
+    {
+        const d = dst(v);
+        w32(o | (sized ? sz : 0) | (R(fp(i.a, V30)) << 5) | R(d));
+        finish(v, d);
+    }
     switch (i.op)
     {
     case Op.load:
@@ -968,43 +984,138 @@ void emitVec(uint v)
         ldst(false, 4, true, s, addrMem(i.a, cast(int)i.c));
         return;
     }
-    case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv:
+    case Op.fadd: bin(0x4E20D400); return;
+    case Op.fsub: bin(0x4EA0D400); return;
+    case Op.fmul: bin(0x6E20DC00); return;
+    case Op.fdiv: bin(0x6E20FC00); return;
+    case Op.add: bin(0x4EA08400); return;
+    case Op.sub: bin(0x6EA08400); return;
+    case Op.mul: bin(0x4EA09C00); return;
+    case Op.and: bin(0x4E201C00, false); return;
+    case Op.or: bin(0x4EA01C00, false); return;
+    case Op.xor: bin(0x6E201C00, false); return;
+    case Op.neg: un(0x6EA0B800); return;
+    case Op.not_: un(0x6E205800, false); return;
+    case Op.shl: un(0x4F005400 | ((two ? 64 : 32) + i.c) << 16, false); return;
+    case Op.shr: un(0x6F000400 | ((two ? 128 : 64) - i.c) << 16, false); return;
+    case Op.sar: un(0x4F000400 | ((two ? 128 : 64) - i.c) << 16, false); return;
+    case Op.sext: un(0x0F20A400, false); return;                        // sxtl vd.2d, vn.2s
+    case Op.zext: un(0x2F20A400, false); return;                        // uxtl
+    case Op.vcmp:
     {
-        static immutable uint[4] opc = [0x4E20D400, 0x4EA0D400, 0x6E20DC00, 0x6E20FC00];
         const d = dst(v);
         const a = fp(i.a, V30), b = fp(i.b, V31);
-        w32(opc[i.op - Op.fadd] | (R(b) << 16) | (R(a) << 5) | R(d));
-        finish(v, d); return;
-    }
-    case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.i2f: case Op.f2i:
-    {
-        uint o;
-        switch (i.op)
+        uint o; bool swap = false, inv = false;
+        final switch (cast(Cond)i.c)
         {
-            case Op.fneg: o = 0x6EA0F800; break;
-            case Op.fabs: o = 0x4EA0F800; break;
-            case Op.fsqrt: o = 0x6EA1F800; break;
-            case Op.i2f: o = 0x4E21D800; break;                         // scvtf
-            default: o = (i.c & 2) ? 0x4E21B800 : 0x4EA1B800; break;    // fcvtms, fcvtzs
+            case Cond.eq: o = 0x6EA08C00; break;
+            case Cond.ne: o = 0x6EA08C00; inv = true; break;
+            case Cond.gt: o = 0x4EA03400; break;
+            case Cond.lt: o = 0x4EA03400; swap = true; break;
+            case Cond.ge: o = 0x4EA03C00; break;
+            case Cond.le: o = 0x4EA03C00; swap = true; break;
+            case Cond.ugt: o = 0x6EA03400; break;
+            case Cond.ult: o = 0x6EA03400; swap = true; break;
+            case Cond.uge: o = 0x6EA03C00; break;
+            case Cond.ule: o = 0x6EA03C00; swap = true; break;
         }
-        const d = dst(v); const a = fp(i.a, V30);
-        w32(o | (R(a) << 5) | R(d));
+        w32(o | sz | (R(swap ? a : b) << 16) | (R(swap ? b : a) << 5) | R(d));
+        if (inv) w32(0x6E205800 | (R(d) << 5) | R(d));                  // mvn
         finish(v, d); return;
     }
+    case Op.vfcmp:
+    {
+        const d = dst(v);
+        const a = fp(i.a, V30), b = fp(i.b, V31);
+        uint o; bool swap = false, inv = (i.c & condNeg) != 0;
+        switch (cast(Cond)(i.c & 15))
+        {
+            case Cond.eq: o = 0x4E20E400; break;
+            case Cond.ne: o = 0x4E20E400; inv = !inv; break;
+            case Cond.gt: o = 0x6EA0E400; break;
+            case Cond.lt: o = 0x6EA0E400; swap = true; break;
+            case Cond.ge: o = 0x6E20E400; break;
+            case Cond.le: o = 0x6E20E400; swap = true; break;
+            default: assert(0);
+        }
+        w32(o | sz | (R(swap ? a : b) << 16) | (R(swap ? b : a) << 5) | R(d));
+        if (inv) w32(0x6E205800 | (R(d) << 5) | R(d));
+        finish(v, d); return;
+    }
+    case Op.sel:
+    {
+        const c = fp(i.c, V30);
+        const d = dst(v);
+        // the mask is overwritten: in the scratch register, which leaves the other for one of the values
+        fmovRR(V30, c);
+        if (regOf[i.a] == NOREG && regOf[i.b] == NOREG)
+        {   // both in the frame: b first, then the lanes of a over it
+            const b = fp(i.b, V31);
+            w32(0x4E601C00 | (R(V30) << 16) | (R(b) << 5) | R(V31));            // bic v31, b, mask
+            const uint t = d != V30 ? d : V30;
+            if (t == V30)
+            {   // (nothing else to spare: the mask is not needed after the and)
+                stSlot(V31, slotOf[v]);
+                w32(0x4E201C00 | (R(V30) << 16) | (R(fp(i.a, V31)) << 5) | R(V30));
+                ldSlot(V31, slotOf[v]);
+            }
+            else w32(0x4E201C00 | (R(V30) << 16) | (R(fp(i.a, d)) << 5) | R(d));
+            w32(0x4EA01C00 | (R(V31) << 16) | (R(t) << 5) | R(d));
+            finish(v, d); return;
+        }
+        const a = fp(i.a, V31), b = fp(i.b, V31);
+        w32(0x6E601C00 | (R(b) << 16) | (R(a) << 5) | R(V30));                  // bsl v30, a, b
+        fmovRR(d, V30);
+        finish(v, d); return;
+    }
+    case Op.fneg: un(0x6EA0F800); return;
+    case Op.fabs: un(0x4EA0F800); return;
+    case Op.fsqrt: un(0x6EA1F800); return;
+    case Op.cvtff: un(two ? 0x0E617800 : 0x0E616800, false); return;    // fcvtl, fcvtn
+    case Op.i2f:
+        if (two && i.c == 32)
+        {   // widened first
+            const d = dst(v); const a = fp(i.a, V30);
+            w32(0x0F20A400 | (R(a) << 5) | R(d));
+            w32(0x4E61D800 | (R(d) << 5) | R(d));
+            finish(v, d); return;
+        }
+        un(0x4E21D800); return;                                         // scvtf
+    case Op.f2i:
+        if (!(i.c & 1))
+        {   // from doubles: to 64 bits, then narrowed with saturation, as the conversion to 32 bits does it
+            const d = dst(v); const a = fp(i.a, V30);
+            w32(((i.c & 2) ? 0x4E61B800 : 0x4EE1B800) | (R(a) << 5) | R(d));
+            w32(0x0EA14800 | (R(d) << 5) | R(d));                       // sqxtn
+            finish(v, d); return;
+        }
+        un((i.c & 2) ? 0x4E21B800 : 0x4EA1B800, false); return;         // fcvtms, fcvtzs
     case Op.vdup:
     {
         const d = dst(v);
         const x = i.a;
         if (isConst(x))
         {
-            const bits = cast(uint)constVal(x);
-            const imm = ins[x].ty == Ty.f32 ? fmovImm8(bits, Ty.f32) : -1;
+            const ulong bits = two ? constVal(x) : cast(uint)constVal(x);
+            const imm = ins[x].ty == Ty.f32 || ins[x].ty == Ty.f64 ? fmovImm8(bits, ins[x].ty) : -1;
             if (bits == 0) w32(0x4F000400 | R(d));                                                     // movi vd.4s, #0
-            else if (imm >= 0) w32(0x4F00F400 | ((imm >> 5) << 16) | ((imm & 31) << 5) | R(d));       // fmov vd.4s, #imm
-            else { movImm(TA, bits); w32(0x4E040C00 | (TA << 5) | R(d)); }                              // dup vd.4s, w
+            else if (!two && bits < 256) w32(0x4F000400 | (cast(uint)(bits >> 5) << 16) | ((cast(uint)bits & 31) << 5) | R(d));   // movi vd.4s, #bits
+            else if (imm >= 0) w32((two ? 0x6F00F400 : 0x4F00F400) | ((imm >> 5) << 16) | ((imm & 31) << 5) | R(d));       // fmov vd.4s, #imm
+            else { movImm(TA, bits); w32((two ? 0x4E080C00 : 0x4E040C00) | (TA << 5) | R(d)); }         // dup vd.4s, w
         }
-        else if (isFloatVal(x)) { const r = fp(x, V30); w32(0x4E040400 | (R(r) << 5) | R(d)); }      // dup vd.4s, vn.s[0]
-        else { const r = gp(x, TA); w32(0x4E040C00 | (r << 5) | R(d)); }
+        else if (isFloatVal(x)) { const r = fp(x, V30); w32((two ? 0x4E080400 : 0x4E040400) | (R(r) << 5) | R(d)); }      // dup vd.4s, vn.s[0]
+        else { const r = gp(x, TA); w32((two ? 0x4E080C00 : 0x4E040C00) | (r << 5) | R(d)); }
+        finish(v, d); return;
+    }
+    case Op.viota:
+    {
+        const a = fp(i.a, V30);
+        movImm(TA, two ? 0 : 0x1_0000_0000);
+        w32(0x9E670000 | (TA << 5) | R(V31));                           // fmov d31, x
+        movImm(TA, two ? 1 : 0x3_0000_0002);
+        w32(0x4E181C00 | (TA << 5) | R(V31));                           // mov v31.d[1], x
+        const d = dst(v);
+        w32(0x4EA08400 | sz | (R(V31) << 16) | (R(a) << 5) | R(d));
         finish(v, d); return;
     }
     default: assert(0);
@@ -1015,7 +1126,18 @@ void emitIns(uint v)
 {
     auto i = &ins[v];
     const ty = i.ty;
-    if (ty == Ty.v4 || i.op == Op.vdup) { emitVec(v); return; }
+    if (isVec(ty) && i.op != Op.phi) { emitVec(v); return; }
+    if (i.op == Op.vlane)
+    {   // lane c of a vector whose lanes are as wide as the result
+        const a = fp(i.a, V30);
+        const d = dst(v);
+        const wide = tyBytes(ty) == 8;
+        const imm5 = wide ? (i.c << 4) | 8 : (i.c << 3) | 4;
+        if (!isFloat(ty)) w32((wide ? 0x4E003C00 : 0x0E003C00) | (imm5 << 16) | (R(a) << 5) | d);       // umov
+        else if (i.c) w32(0x5E000400 | (imm5 << 16) | (R(a) << 5) | R(d));                              // mov sd, vn.s[c]
+        else fmovRR(d, a);
+        finish(v, d); return;
+    }
     const w = ty == Ty.i64;
     const dbl = ty == Ty.f64 ? 0x400000 : 0;
     switch (i.op)
@@ -1704,7 +1826,7 @@ public void a64Generate(Symbol* sfunc)
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
     if (vectorised)     // (only the vectoriser makes v4 values)
-        foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
+        foreach (v; 0 .. ins.n) if (isVec(ins[v].ty) && (ins[v].fl & Flive)) { wideFp = true; break; }
     keepConstants();
     layout();
     callsLeft();

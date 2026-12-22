@@ -63,7 +63,11 @@ enum Op : ubyte
     tlsaddr,            // b,c = Symbol*: address of a thread local through __tls_get_addr
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
-    vdup,               // ty v4: a (a 32 bit value) in every lane
+    // 128 bits (see vec.d); there the operations above are done in each lane (shifts: c = count)
+    vdup,               // ty v4, v2: a in every lane
+    vlane,              // lane c of a
+    viota,              // the lanes of a plus 0, 1, ...
+    vcmp, vfcmp,        // c = Cond (| condNeg): all ones in the lanes where it is true
     // the halves of 64 bits
     fpair,              // x86-64, ty f64: the floats a (low half) and b
     ipair,              // ty i64: the 32 bit integers or floats a (low half) and b
@@ -77,8 +81,10 @@ Cond condNot(Cond c) { static immutable Cond[10] t = [Cond.ne, Cond.eq, Cond.ge,
 Cond condSwap(Cond c) { static immutable Cond[10] t = [Cond.eq, Cond.ne, Cond.gt, Cond.ge, Cond.lt, Cond.le, Cond.ugt, Cond.uge, Cond.ult, Cond.ule]; return t[c]; }
 
 enum Ty : ubyte { i8, i16, i32, i64,
+    v2 = 4,             // 128 bits, 2 lanes of 64
     v4 = 5,             // 128 bits, 4 lanes of 32 (floats or integers, as the operations say); a floating point register
     f32 = 6, f64 = 7, none = 15 }
+bool isVec(ubyte t) { return t == Ty.v4 || t == Ty.v2; }
 bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 
 /// Is the value of instruction v a floating point one? (a comparison has the type of its operands)
@@ -219,11 +225,11 @@ private ubyte opProp(Op op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
-        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair: case Op.vcmp: case Op.vfcmp:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
-        case Op.flow: case Op.fhigh:
+        case Op.flow: case Op.fhigh: case Op.vlane: case Op.viota:
             return PPURE | PHOIST;
         case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
             return PB | PPURE;
@@ -1176,7 +1182,7 @@ const(ubyte)* tableBytes(uint g)
 uint tableLoad(uint v)
 {
     auto i = &ins[v];
-    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
+    if (i.ty == Ty.v4 || i.ty == Ty.v2 || i.ty == Ty.none) return none;
     const p = tableBytes(i.a);
     if (!p) return none;
     const long off = cast(long)cast(int)ins[i.a].a + cast(long)cast(int)i.c;

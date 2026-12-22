@@ -316,7 +316,7 @@ void layout()
         {
             auto l = &ins[v];
             if (!fuseLoads) break;
-            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || l.ty == Ty.v4) continue;   // (v4: SSE memory operands have to be aligned)
+            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || isVec(l.ty)) continue;   // (v4: SSE memory operands have to be aligned)
             uint u = v + 1;
             bool skippable(uint x)
             {
