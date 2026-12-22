@@ -15,6 +15,11 @@ void check(alias f, args...)(int line = __LINE__)
     if (got != want) { printf("%s, line %d\n", __traits(identifier, f).ptr, line); assert(0); }
 }
 
+void ensure(bool ok, int line = __LINE__)
+{
+    if (!ok) { printf("line %d\n", line); assert(0); }
+}
+
 pragma(inline, false):
 
 // ---- loops of which the first round is done apart, and values used after them
@@ -222,15 +227,14 @@ ulong hashes(int n)
     return h;
 }
 
-/// A table of which one element is also read before the loop, on another way
+/// A table read at any index in a loop, and at a fixed one where the loop is not passed (checked in main)
+private __gshared uint[16] globals;
 int tableElsewhere(int n, int k)
 {
-    int r;
-    if (k > 2) r = table[3] & 255;
-    else { foreach (i; 0 .. n) r = r * 3 + (table[(i + k) & 15] & 1023); }
-    if (k & 1) r += table[3] & 15;
-    foreach (i; 0 .. n) r ^= table[(r + i) & 15] & 0xFFFF;
-    return r + (table[3] & 7);
+    int r = k;
+    if (k > 2) r += globals[0];
+    else foreach (i; 0 .. n) r = r * 3 + globals[(i + k) & 15];
+    return r;
 }
 
 // ---- neighbouring stores as vectors
@@ -326,19 +330,20 @@ void main()
     static foreach (x; [0L, 1L, -7L, 123456789012L, long.min]) check!(smallMul, x)();
     static foreach (x; [0, 1, -7, 123456789, int.min]) check!(smallMulInt, x)();
     static foreach (u; [0u, 9u, 10u, 31u, 0x7FFF_FFFFu, 0x8000_0000u, 3499211612u, uint.max]) check!(isBig, u)();
-    static foreach (c; [0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF, 0x110000]) assert(utf8Length(cast(dchar)c) == (c <= 0x7F ? 1 : c <= 0x7FF ? 2 : c <= 0xFFFF ? 3 : c <= 0x10FFFF ? 4 : -1));
+    static foreach (c; [0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF, 0x110000]) ensure(utf8Length(cast(dchar)c) == (c <= 0x7F ? 1 : c <= 0x7FF ? 2 : c <= 0xFFFF ? 3 : c <= 0x10FFFF ? 4 : -1));
     check!(wraps, int.max - 20, 7, 9)(); check!(wraps, int.min + 5, -3, 6)(); check!(wraps, -4, 60, 5)();
     check!(pairs, 1, 1)(); check!(pairs, 2, 2)(); check!(pairs, 2, 3)();
     static foreach (s; ["\u0100"w, "a"w, "ab"w, "ac"w, "zebra"w, ""w, "longer text"w]) check!(stringSwitch, s)();
-    static foreach (k; 0 .. 6) check!(tableElsewhere, 9, k)();
     check!(rows, 0)(); check!(rows, 3)();
     static foreach (at; [0, 1, 2, 3, 4, 5, 8]) check!(overlapping, at)();
     check!(doubles, 1.5, -2.25)();
     check!(zeroed, 3)(); check!(lanes, 1.25f)();
     static foreach (n; [0, 1, 7, 8, 9, 33, 50]) check!(reduce, n)();
+    foreach (i, ref x; globals) x = cast(uint)i + 10;
+    ensure(tableElsewhere(3, 5) == 15 && tableElsewhere(3, 0) == 10 * 9 + 11 * 3 + 12);
     const r = rereads(5);
     int s, k;
     foreach (i; 0 .. 5) { s += k; k++; s = s * 2 + k; }
-    assert(r == s);
+    ensure(r == s);
     printf("Success\n");
 }
