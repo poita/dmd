@@ -93,7 +93,18 @@ private bool carryLoop(uint h)
         uint nl = 0;
         foreach (t; loads[]) if (ins[t].op == Op.load && locOf(t) == l) nl++;
         if (nl == 0 || !readable(h, l)) continue;
-        carry(h, l);
+        // is each stored value what a load of it gives?
+        bool clean = true;
+        foreach (t; stores[])
+        {
+            if (locOf(t) != l) continue;
+            const x = resolve(ins[t].b);
+            if (storedAsLoaded(x, l.ty)) continue;
+            clean = false;
+            if (isFloat(l.ty) || isFloat(ins[x].ty)) ok = false;
+        }
+        if (!ok) continue;
+        carry(h, l, clean);
         any = true;
         if (++made == 6) break;
     }
@@ -140,7 +151,21 @@ bool readable(uint h, Loc l) @nogc
     }
 }
 
-private void carry(uint h, Loc l)
+/// Makes the load v the value x: with its upper bits cleared, as the load does, if they may not be
+private void loadIs(uint v, uint x, bool clean)
+{
+    auto i = &ins[v];
+    if (clean) { i.op = Op.copy; i.a = x; }
+    else
+    {
+        const bits = tyBytes(i.ty) * 8;
+        assert(bits < 64);
+        i.op = Op.zext; i.a = x; i.b = 0; i.c = bits; i.ty = bits == 32 ? Ty.i64 : Ty.i32;
+    }
+    i.fl &= cast(ushort) ~cast(int) Fpinned;
+}
+
+private void carry(uint h, Loc l, bool clean)
 {
     const saveCur = cur;
     const pre = preheader[h];
@@ -180,7 +205,7 @@ private void carry(uint h, Loc l)
         foreach (v; B[b].first .. B[b].last)
         {
             if (blockOf[v] != b) continue;
-            if (ins[v].op == Op.load && locOf(v) == l) { ins[v].op = Op.copy; ins[v].a = val; ins[v].fl &= cast(ushort) ~cast(int) Fpinned; }
+            if (ins[v].op == Op.load && locOf(v) == l) loadIs(v, val, clean);
             else if (ins[v].op == Op.store && locOf(v) == l) val = resolve(ins[v].b);
         }
         outVal[b] = val;
@@ -368,6 +393,8 @@ bool keepFromBefore()
                 }
                 if (first == none) continue;
                 const again = ins[w].op == Op.store ? resolve(ins[w].b) : w;
+                const clean = storedAsLoaded(first, ins[v].ty) && storedAsLoaded(again, ins[v].ty);
+                if (!clean && (isFloat(ins[v].ty) || isFloat(ins[first].ty) || isFloat(ins[again].ty))) continue;
                 const saveCur = cur;
                 cur = h;
                 const at = phiops.n;
@@ -376,7 +403,7 @@ bool keepFromBefore()
                 cur = saveCur;
                 phiNext.setLen(ins.n);
                 phiNext[p] = B[h].phiHead; B[h].phiHead = p;
-                ins[v].op = Op.copy; ins[v].a = p; ins[v].fl &= cast(ushort) ~cast(int) Fpinned;
+                loadIs(v, p, clean);
                 made++;
                 any = true;
             }
