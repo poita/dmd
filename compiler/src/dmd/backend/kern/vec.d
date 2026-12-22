@@ -235,6 +235,9 @@ private bool tryVec(uint h, uint maxCopies)
             x = u;
         }
         if (r.op == Op.nop || nuse[r.next] != 0) return false;
+        // two that end in the same instruction are added to each other (a += b; b = a), not reductions
+        // (uses by phis are not in nuse)
+        foreach (ref o; reds[0 .. nreds]) if (o.next == r.next) return false;
         kind[p] = K.vec; lane[p] = r.ty;
         if (r.op == Op.fadd) { kind[p] = K.ordered; kind[r.next] = K.ordered; }
         reds[nreds++] = r;
