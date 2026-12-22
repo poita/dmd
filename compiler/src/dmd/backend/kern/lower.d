@@ -2905,6 +2905,7 @@ private __gshared
     bool kernWhy, kernAll;
     const(char)* kernName;
     bool kernLog, kernDump, kernNoWordCopy;
+    const(char)* kernDumpName;
     long kernMax = long.max, kernCount;
     ulong statDone, statBailed, statDirect, statDirectBailed;
     bool kernPassTime;              // DMD_KERN_PASSTIME=1: time spent in each pass, printed at exit
@@ -3021,7 +3022,7 @@ bool kernEnabled(bool optimizing)
                 inlLog = getenv("DMD_KERN_INLLOG") !is null;
             }
             kernNoMagic = getenv("DMD_KERN_NOMAGIC") !is null;
-            kernDump = getenv("DMD_KERN_DUMP") !is null;
+            kernDumpName = getenv("DMD_KERN_DUMP");     // 1: every function; else those with this in their name
             kernNoWordCopy = getenv("DMD_KERN_NOWORDCOPY") !is null;
             if (const m = getenv("DMD_KERN_MAX")) { import core.stdc.stdlib : atol; kernMax = atol(m); }
             kernPassTime = getenv("DMD_KERN_PASSTIME") !is null;
@@ -3172,6 +3173,11 @@ void kernDirectFailed()
 private void kernSetup(Symbol* sfunc)
 {
     bailed = false; bailWhy = null;
+    if (kernDumpName)
+    {
+        import core.stdc.string : strstr;
+        kernDump = strcmp(kernDumpName, "1") == 0 || strstr(sfunc.Sident.ptr, kernDumpName) !is null;
+    }
     hfaRetVal.n = 0;
     func_t* f = sfunc.Sfunc;
     const tyf = tybasic(sfunc.ty());

@@ -1284,7 +1284,11 @@ private int condRelation(uint d, uint c)
 {
     auto i = &ins[d], j = &ins[c];
     if (i.op != Op.cmp || j.op != Op.cmp || i.ty != j.ty) return 0;
-    CmpKey x = cmpKey(d), y = cmpKey(c);
+    return keyRelation(cmpKey(d), cmpKey(c));
+}
+
+private int keyRelation(CmpKey x, CmpKey y)
+{
     if (x.a == y.b && x.b == y.a && !y.bConst) { y.a = x.a; y.b = x.b; y.c = condSwap(y.c); }
     if (x.a != y.a) return 0;
     if (x.bConst != y.bConst || (x.bConst ? x.k != y.k : x.b != y.b)) return 0;
@@ -1293,14 +1297,53 @@ private int condRelation(uint d, uint c)
     return 0;
 }
 
+/// Returns: true if whoever comes to loop header h from its latch, for the k-th operands of the phis,
+/// has taken a branch in the loop that decides the test of the header so that the loop goes on (on: by s0)
+bool latchDecides(uint h, uint latch, uint k, bool on0)
+{
+    const c = resolve(B[h].cond);
+    if (c == none || ins[c].op != Op.cmp) return false;
+    uint next(uint v)
+    {
+        if (v == none || ins[v].op != Op.phi || blockOf[v] != h) return v;
+        return resolve(phiops[ins[v].a + k]);
+    }
+    const ka = next(resolve(ins[c].a)), kb = next(resolve(ins[c].b));
+    if (ka == none || kb == none) return false;
+    CmpKey y = cmpKeyOf(ka, kb, cast(Cond)ins[c].c);
+    uint child = h;
+    foreach (step; 0 .. 16)
+    {
+        const d = step == 0 ? latch : B[child].idom;
+        if (d == child || d == none || d == h) break;
+        auto db = &B[d];
+        if (db.term == Term.br && db.s0 != db.s1 && (B[child].npred == 1 || child == h))
+        {
+            const dc = resolve(db.cond);
+            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ins[c].ty)
+            {
+                const rel = keyRelation(cmpKey(dc), y);
+                if (rel && (child == db.s0 || child == db.s1)) return ((rel > 0) == (child == db.s0)) == on0;
+            }
+        }
+        child = d;
+    }
+    return false;
+}
+
 private struct CmpKey { uint a, b; Cond c; bool bConst; long k; }
 
 /// A comparison with a constant on the right; unsigned tests against 0 and 1 that are
 /// really (in)equality with 0 become that
 private CmpKey cmpKey(uint v)
 {
+    return cmpKeyOf(resolve(ins[v].a), resolve(ins[v].b), cast(Cond)ins[v].c);
+}
+
+private CmpKey cmpKeyOf(uint a, uint b, Cond c)
+{
     CmpKey r;
-    r.a = resolve(ins[v].a); r.b = resolve(ins[v].b); r.c = cast(Cond)ins[v].c;
+    r.a = a; r.b = b; r.c = c;
     if (isConst(r.a) && !isConst(r.b)) { const t = r.a; r.a = r.b; r.b = t; r.c = condSwap(r.c); }
     if (isConst(r.b))
     {

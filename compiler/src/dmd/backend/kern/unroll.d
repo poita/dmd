@@ -624,14 +624,17 @@ private bool rotate(uint h)
     const body_ = bodyOn0 ? hb.s0 : hb.s1, exit_ = bodyOn0 ? hb.s1 : hb.s0;
     if (!inLoop[body_] || inLoop[exit_] || body_ == h)
         return false;
-    uint latch = none, from = none, kEntry, kk = 0;
+    uint latch = none, from = none, kEntry, kLatch, kk = 0;
     for (uint e = hb.predHead; e != none; e = edges[e].next, kk++)
     {
-        if (inLoop[edges[e].from]) latch = edges[e].from;
+        if (inLoop[edges[e].from]) { latch = edges[e].from; kLatch = kk; }
         else { from = edges[e].from; kEntry = kk; }
     }
-    // (a latch that branches is the test of a loop that has it at its bottom already)
-    if (latch == none || from == none || latch == h || B[latch].term != Term.jmp || !B[from].reach)
+    if (latch == none || from == none || latch == h || !B[from].reach)
+        return false;
+    // a latch that branches is the test of a loop that has it at its bottom already: only worth it
+    // if the test at the top need not be done again then
+    if (B[latch].term != Term.jmp && (B[latch].term != Term.br || !latchDecides(h, latch, kLatch, bodyOn0)))
         return false;
     if (B[body_].npred != 1)
         return false;
@@ -664,6 +667,7 @@ private bool rotate(uint h)
         else if (inLoop[b]) w = 1;
         else if (exitSingle && ri >= exitRpo && (b == exit_ || whereOf[B[b].idom] == 2)) w = 2;
         else if (b == exit_) w = 3;
+        else if (ri > hb.rpo && B[b].idom != b && B[b].idom != h && whereOf[B[b].idom] == 1) w = 1;     // reached only through the body
         else
         {   // left from inside the body: all ways there come from the body
             w = 1;
