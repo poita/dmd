@@ -1708,110 +1708,18 @@ void emit()
     resolveJumps();
 }
 
-/// Allocate registers and generate the code of the function in SSA form into this module's buffer
-/* A constant that takes several instructions to make, or the address of a global, that is used
- * more than once is made once, in a register, in the block that dominates its uses.
- */
-void keepConstants()
+/// Returns: the number of instructions that make the constant v (see keepConstants)
+private uint constCost(uint v)
 {
-    import core.stdc.stdlib : getenv, atoi;
-    __gshared int threshold = -1;
-    if (threshold < 0) { auto e = getenv("DMD_KERN_KREG"); threshold = e ? atoi(e) : 2; }
-    if (threshold == 0) return;
-    __gshared Vec!uint ncd;
-    __gshared Vec!ubyte inLoopOnly;     // kept only if its uses are in a loop: it is made before the loop
-    ncd.setLen(ins.n); inLoopOnly.setLen(ins.n);
-    bool any = false;
-    foreach (v; 0 .. ins.n)
-    {
-        ncd[v] = none;
-        inLoopOnly[v] = 0;
-        auto i = &ins[v];
-        if (!(i.fl & Flive) || !uses[v]) continue;
-        if (uses[v] < 2)
-        {
-            if (i.op == Op.globaddr || (i.op == Op.konst && constVal(v) > 0xFFFF)) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
-            continue;
-        }
-        if (i.op == Op.globaddr) { ncd[v] = none - 1; any = true; }
-        else if (i.op == Op.konst)
-        {
-            const n0 = code.n;
-            movImm(0, constVal(v));
-            uint cost = cast(uint)(code.n - n0) / 4;
-            code.n = n0;
-            if (i.ty == Ty.f32 || i.ty == Ty.f64) cost = constVal(v) ? cost + 1 : 0;
-            if (cost >= 2 && (uses[v] - 1) * cost >= threshold) { ncd[v] = none - 1; any = true; }
-            else if (cost >= 2) { ncd[v] = none - 1; inLoopOnly[v] = 1; any = true; }
-        }
-    }
-    if (!any) return;
-    void use(uint v, uint b)
-    {
-        if (ncd[v] == none) return;
-        if (ncd[v] == none - 1) { ncd[v] = b; return; }
-        uint a = ncd[v];
-        while (a != b)
-        {
-            if (B[a].rpo > B[b].rpo) a = B[a].idom; else b = B[b].idom;
-        }
-        ncd[v] = a;
-    }
-    void operands(uint v, uint bi)
-    {
-        auto i = &ins[v];
-        if (!(i.fl & Flive)) return;
-        switch (i.op)
-        {
-            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
-            case Op.phi:
-            {
-                uint k = 0;
-                for (uint e = B[bi].predHead; e != none; e = edges[e].next, k++)
-                    if (B[edges[e].from].reach) use(phiops[i.a + k], edges[e].from);
-                break;
-            }
-            case Op.call:
-                for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], bi);
-                if (!calls[i.c].sym) use(calls[i.c].target, bi);
-                break;
-            case Op.load: use(i.a, bi); break;
-            case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
-            default:
-                use(i.a, bi);
-                if (hasB(i.op)) use(i.b, bi);
-                break;
-        }
-    }
-    foreach (ri; 0 .. rpoList.n)
-    {
-        const bi = rpoList[ri];
-        auto blk = &B[bi];
-        for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) operands(p, bi);
-        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) operands(v, bi);
-        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
-        const fwd = hfaForwarded(bi);
-        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) use(blk.cond, bi);
-        if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
-        if (fwd) foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
-    }
-    hoistNext.setLen(ins.n);
-    foreach (v; 0 .. ins.n)
-    {
-        uint target = ncd[v];
-        if (target >= none - 1) continue;
-        // out of the loops it is used in
-        bool lifted = false;
-        for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
-        if (inLoopOnly[v] && !lifted) continue;
-        auto i = &ins[v];
-        i.op = i.op == Op.konst ? Op.kreg : Op.greg;
-        i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
-        if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
-        B[target].hoistTail = v;
-    }
+    if (ins[v].op == Op.globaddr) return 2;
+    const n0 = code.n;
+    movImm(0, constVal(v));
+    const cost = cast(uint)(code.n - n0) / 4;
+    code.n = n0;
+    return isFloat(ins[v].ty) ? (constVal(v) ? cost + 1 : 0) : cost;
 }
 
+/// Allocate registers and generate the code of the function in SSA form into this module's buffer
 public void a64Generate(Symbol* sfunc)
 {
     gpCallerSaved = a64CallerSaved; gpCalleeSaved = a64CalleeSaved;
@@ -1827,18 +1735,14 @@ public void a64Generate(Symbol* sfunc)
     import dmd.backend.kern.vec : vectorised;
     if (vectorised)     // (only the vectoriser makes v4 values)
         foreach (v; 0 .. ins.n) if (isVec(ins[v].ty) && (ins[v].fl & Flive)) { wideFp = true; break; }
-    keepConstants();
+    constsWhole = false;
+    keepConstants(false, &constCost);
     layout();
     callsLeft();
     useTbz = order.n < 1500;        // test-and-branch reaches 32 KB
     liveness();
     regalloc();
-    // the constants that did not get a register are made where they are used
-    foreach (v; 0 .. ins.n)
-    {
-        auto i = &ins[v];
-        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG) i.op = i.op == Op.kreg ? Op.konst : Op.globaddr;
-    }
+    remakeConstants();
     emit();
 }
 

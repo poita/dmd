@@ -67,6 +67,7 @@ __gshared
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
     bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
+    bool constsWhole;        // one instruction makes any constant or address (x86-64)
     bool fuseScaled;         // an add can scale its second operand (x86-64 lea)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
@@ -702,13 +703,13 @@ void regalloc()
      */
     uint keptCost(uint w)
     {
-        uint n = 2;     // (an address: adrp, add)
+        uint n = constsWhole ? 1 : 2;     // (an address: adrp, add)
         if (ins[w].op == Op.kreg)
         {
             const c = ins[w].a | (cast(ulong)ins[w].b << 32);
             uint z = 0, o = 0;
             foreach (k; 0 .. 4) { const h = (c >> (16 * k)) & 0xFFFF; if (h) z++; if (h != 0xFFFF) o++; }
-            n = z < o ? z : o;
+            n = constsWhole ? 1 : z < o ? z : o;
             if (n == 0) n = 1;
             if (ins[w].ty == Ty.f32 || ins[w].ty == Ty.f64) n++;
         }
@@ -1080,5 +1081,114 @@ void writeEhTable(Symbol* sfunc)
             }
         }
         writeDwarfEh(sfunc, eseg, buf, 0, dwehtable, atbuf);
+    }
+}
+
+/* A constant that takes several instructions to make, or the address of a global, that is used
+ * more than once is made once, in a register, in the block that dominates its uses. With loopsOnly
+ * only for uses in a loop, and an address not for memory accessed right there (x86-64).
+ * `costOf` gives the number of instructions one is made by.
+ */
+void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
+{
+    import core.stdc.stdlib : getenv, atoi;
+    __gshared int threshold = -1;
+    if (threshold < 0) { auto e = getenv("DMD_KERN_KREG"); threshold = e ? atoi(e) : 2; }
+    if (threshold == 0) return;
+    __gshared Vec!uint ncd;
+    __gshared Vec!ubyte inLoopOnly;     // kept only if its uses are in a loop: it is made before the loop
+    ncd.setLen(ins.n); inLoopOnly.setLen(ins.n);
+    bool any = false;
+    foreach (v; 0 .. ins.n)
+    {
+        ncd[v] = none;
+        inLoopOnly[v] = 0;
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || !uses[v]) continue;
+        if (i.op != Op.konst && i.op != Op.globaddr) continue;
+        const cost = costOf(v);
+        const once = i.op == Op.globaddr || cost >= 2;
+        if (!cost || (!once && (uses[v] > 1 || constVal(v) <= 0xFFFF))) continue;
+        ncd[v] = none - 1; any = true;
+        inLoopOnly[v] = loopsOnly || uses[v] < 2 || (i.op == Op.konst && (uses[v] - 1) * cost < threshold);
+    }
+    if (!any) return;
+    void use(uint v, uint b)
+    {
+        if (ncd[v] == none) return;
+        if (ncd[v] == none - 1) { ncd[v] = b; return; }
+        uint a = ncd[v];
+        while (a != b)
+        {
+            if (B[a].rpo > B[b].rpo) a = B[a].idom; else b = B[b].idom;
+        }
+        ncd[v] = a;
+    }
+    void operands(uint v, uint bi)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive)) return;
+        switch (i.op)
+        {
+            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.phi:
+            {
+                uint k = 0;
+                for (uint e = B[bi].predHead; e != none; e = edges[e].next, k++)
+                    if (B[edges[e].from].reach) use(phiops[i.a + k], edges[e].from);
+                break;
+            }
+            case Op.call:
+                for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], bi);
+                if (!calls[i.c].sym) use(calls[i.c].target, bi);
+                break;
+            case Op.load: if (!loopsOnly || ins[i.a].op != Op.globaddr) use(i.a, bi); break;
+            case Op.store:
+                if (!loopsOnly || ins[i.a].op != Op.globaddr) use(i.a, bi);
+                use(i.b, bi);
+                break;
+            case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
+            default:
+                use(i.a, bi);
+                if (hasB(i.op)) use(i.b, bi);
+                break;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const bi = rpoList[ri];
+        auto blk = &B[bi];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) operands(p, bi);
+        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) operands(v, bi);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
+        const fwd = hfaForwarded(bi);
+        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) use(blk.cond, bi);
+        if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
+        if (fwd) foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
+    }
+    hoistNext.setLen(ins.n);
+    foreach (v; 0 .. ins.n)
+    {
+        uint target = ncd[v];
+        if (target >= none - 1) continue;
+        // out of the loops it is used in
+        bool lifted = false;
+        for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
+        if (inLoopOnly[v] && !lifted) continue;
+        auto i = &ins[v];
+        i.op = i.op == Op.konst ? Op.kreg : Op.greg;
+        i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
+        if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
+        B[target].hoistTail = v;
+    }
+}
+
+/// The constants that did not get a register are made where they are used
+void remakeConstants()
+{
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG) i.op = i.op == Op.kreg ? Op.konst : Op.globaddr;
     }
 }

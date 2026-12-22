@@ -886,7 +886,15 @@ void emitIns(uint v)
     const w = ty == Ty.i64;
     switch (i.op)
     {
-    case Op.param: case Op.phi: return;
+    case Op.param: case Op.phi: case Op.konst: case Op.globaddr: return;
+    case Op.kreg: { const d = dst(v); movImm(d, constVal(v)); finish(v, d); return; }
+    case Op.greg:
+    {
+        const d = dst(v);
+        rm(0, 0x8D, true, d, Mem(NOREG, NOREG, 0, cast(int)i.a, symOf(*i)));
+        finish(v, d);
+        return;
+    }
     case Op.ehreg:
         if (regOf[v] != NOREG) movRR(regOf[v], cast(ubyte)i.c); else if (slotOf[v] >= 0) rm(0, 0x89, true, cast(ubyte)i.c, slotMem(slotOf[v]));
         return;
@@ -1514,6 +1522,14 @@ void emit()
     resolveJumps();
 }
 
+/// Returns: 2 if it is worth a register in a loop to have the constant v (see keepConstants), else 0
+private uint constCost(uint v)
+{
+    if (ins[v].op == Op.globaddr) return 2;
+    const c = sconstVal(v);
+    return ins[v].ty == Ty.i64 && c != cast(int)c ? 2 : 0;
+}
+
 /// Allocate registers and generate the code of the function in SSA form into this module's buffer
 public void x64Generate(Symbol* sfunc)
 {
@@ -1544,9 +1560,10 @@ public void x64Generate(Symbol* sfunc)
     if (vectorised)     // (only the vectoriser makes v4 values)
         foreach (v; 0 .. ins.n) if (isVec(ins[v].ty) && (ins[v].fl & Flive)) { wideFp = true; fpCallerSaved &= ~(1u << (X13 - 16)); fpReloadOk &= fpCallerSaved; break; }
     import dmd.backend.kern.ssa : SubTime;
-    { auto t = SubTime(4); layout(); callsLeft(); }
+    constsWhole = true;
+    { auto t = SubTime(4); keepConstants(true, &constCost); layout(); callsLeft(); }
     { auto t = SubTime(5); liveness(); }
-    { auto t = SubTime(6); regalloc(); }
+    { auto t = SubTime(6); regalloc(); remakeConstants(); }
     { auto t = SubTime(7); emit(); }
 }
 
