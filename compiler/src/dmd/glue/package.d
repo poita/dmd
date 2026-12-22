@@ -1298,6 +1298,20 @@ private bool onlyPassesFrame(FuncDeclaration fd)
         auto ts = t ? t.isTypeStruct() : null;
         return !ts || sameContext(ts.sym);
     }
+    /// A copy of a value has the context of that value (what makes the value is looked at apart)
+    bool copies(VarDeclaration vd)
+    {
+        auto ei = vd._init ? vd._init.isExpInitializer() : null;
+        auto e = ei ? ei.exp : null;
+        if (auto c = e ? e.isConstructExp() : null) e = c.e2;
+        else if (auto b = e ? e.isBlitExp() : null) e = b.e2;
+        return e && e.isVarExp() && e.type && vd.type && e.type.toBasetype().ty == Tstruct &&
+            e.type.toBasetype().isTypeStruct().sym is vd.type.toBasetype().isTypeStruct().sym && !vd.edtor;
+    }
+    bool varOk(VarDeclaration vd)
+    {
+        return typeOk(vd.type) || (vd.type.toBasetype().ty == Tstruct && copies(vd));
+    }
     bool own(Declaration d)
     {
         if (auto f = d.isFuncDeclaration())
@@ -1327,7 +1341,7 @@ private bool onlyPassesFrame(FuncDeclaration fd)
         {
             if (auto vd = e.declaration.isVarDeclaration())
             {
-                if (vd.isDataseg() || !typeOk(vd.type) || initUses(vd))
+                if (vd.isDataseg() || !varOk(vd) || initUses(vd))
                     stop = true;
             }
             else if (e.declaration.isFuncDeclaration() || e.declaration.isAggregateDeclaration())
@@ -1346,7 +1360,7 @@ private bool onlyPassesFrame(FuncDeclaration fd)
     foreachExpAndVar(fd.fbody, (Expression e) {
         found = found || uses(e);
     }, (VarDeclaration vd) {
-        found = found || vd.isDataseg() || !typeOk(vd.type) || initUses(vd);
+        found = found || vd.isDataseg() || !varOk(vd) || initUses(vd);
     });
     return !found;
 }

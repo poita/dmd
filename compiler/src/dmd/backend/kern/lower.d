@@ -3290,6 +3290,7 @@ private bool kernFinish(Symbol* sfunc)
         passTime(6);
         if (!kernNoFold)
         {
+            useKnownConds();
             bool changed = foldBranches();
             if (changed)
             {   // (a block jumped over may be left with one value for what it tests)
@@ -3334,6 +3335,12 @@ private bool kernFinish(Symbol* sfunc)
                 dce();
                 if (kernDump) ssaDump("vectors in straight line code");
             }
+        }
+        if (useIndexRanges())
+        {
+            foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
+            dce();
+            if (kernDump) ssaDump("indices");
         }
         passTime(11);
         if (kernPassTime)

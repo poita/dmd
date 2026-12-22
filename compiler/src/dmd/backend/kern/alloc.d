@@ -33,7 +33,7 @@ __gshared
     Vec!uint pos;            // per instruction: index in order
     Vec!uint iend;           // per instruction: last position where its value is needed
     Vec!ubyte hint;
-    Vec!uint want, takenUntil;
+    Vec!uint want;
     // the phis that other values want the register of (the first 64 of them): where they are live
     Vec!ubyte candIdx;       // per instruction: its number among them, or 0xFF
     uint ncand;
@@ -70,6 +70,7 @@ __gshared
     bool constsWhole;        // one instruction makes any constant or address (x86-64)
     bool fuseScaled;         // an add can scale its second operand (x86-64 lea)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
+    bool fuseStores;         // ... and what is made of it, stored to where it is from, is made in memory
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
 
@@ -287,19 +288,18 @@ void layout()
         /* a compare whose only use is a select is emitted with it; one with a few such uses is
          * emitted again for each: that is less than making it a value and testing that
          */
-        if (blk.hoistHead != none)
         {
-            uint nsel = 0;
+            blkSels.n = 0;
+            foreach (v; blk.first .. blk.last)
+                if (ins[v].op == Op.sel && (ins[v].fl & Flive) && !(ins[v].fl & Fhoisted) && blockOf[v] == bi) blkSels.push(v);
             for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
-                if (ins[h].op == Op.sel && (ins[h].fl & Flive)) nsel++;
-            if (nsel > 1) for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+                if (ins[h].op == Op.sel && (ins[h].fl & Flive)) blkSels.push(h);
+            if (blkSels.n > 1) foreach (v; blkSels[])
             {
-                if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
-                const c = ins[h].c;
-                if (ins[c].op != Op.cmp || uses[c] < 2 || uses[c] > 3 || (ins[c].fl & Ffused)) continue;
+                const c = resolve(ins[v].c);
+                if (ins[c].op != Op.cmp || uses[c] < 2 || uses[c] > 3 || (ins[c].fl & Ffused) || isVec(ins[v].ty)) continue;
                 uint ns = 0;
-                for (uint k = blk.hoistHead; k != none; k = hoistNext[k])
-                    if (ins[k].op == Op.sel && (ins[k].fl & Flive) && ins[k].c == c && ins[k].a != c && ins[k].b != c) ns++;
+                foreach (k; blkSels[]) if (resolve(ins[k].c) == c && ins[k].a != c && ins[k].b != c) ns++;
                 if (ns == uses[c]) ins[c].fl |= Ffused;
             }
         }
@@ -315,12 +315,36 @@ void layout()
             const c = resolve(ins[v].c);
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi && !(ins[c].fl & Fhoisted)) ins[c].fl |= Ffused;
         }
+        // a load, an operation and a store to the same address: in memory
+        if (fuseStores && blk.memEpoch) foreach (s; blk.first .. blk.last)
+        {
+            auto st = &ins[s];
+            if (st.op != Op.store || !(st.fl & Flive) || (st.fl & Fvolatile) || isFloat(st.ty) || isVec(st.ty) || blockOf[s] != bi) continue;
+            const w = st.b;
+            auto o = &ins[w];
+            if (o.op != Op.add && o.op != Op.sub && o.op != Op.and && o.op != Op.or && o.op != Op.xor) continue;
+            if (o.ty < st.ty || uses[w] != 1 || w < blk.first || w >= s || (o.fl & (Fhoisted | Ffused)) || blockOf[w] != bi || o.a == o.b) continue;
+            bool from(uint l)
+            {
+                auto i = &ins[l];
+                return i.op == Op.load && i.a == st.a && i.c == st.c && i.ty == st.ty && uses[l] == 1 && l >= blk.first && l < w &&
+                    !(i.fl & (Fhoisted | Ffused | Fvolatile)) && blockOf[l] == bi;
+            }
+            if (o.op != Op.sub && !from(o.a) && from(o.b)) { const t = o.a; o.a = o.b; o.b = t; }
+            if (!from(o.a) || (isVirtual(ins[o.b].op) && !isConst(o.b)) || (ins[o.b].fl & Ffused)) continue;
+            bool clear = true;
+            foreach (v; o.a + 1 .. s)
+                if ((ins[v].fl & Flive) && blockOf[v] == bi && (ins[v].op == Op.store || ins[v].op == Op.memcpy || isCallLike(ins[v]))) { clear = false; break; }
+            if (!clear) continue;
+            ins[o.a].fl |= Ffused;
+            o.fl |= Ffused;
+        }
         // a load whose only use is the next instruction becomes that instruction's memory operand
         foreach (v; blk.first .. blk.last)
         {
             auto l = &ins[v];
             if (!fuseLoads) break;
-            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || isVec(l.ty)) continue;   // (v4: SSE memory operands have to be aligned)
+            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & (Fhoisted | Ffused)) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || isVec(l.ty)) continue;   // (v4: SSE memory operands have to be aligned)
             uint u = v + 1;
             bool skippable(uint x)
             {
@@ -333,7 +357,7 @@ void layout()
             while (u < blk.last && skippable(u)) u++;
             if (u >= blk.last) continue;
             auto j = &ins[u];
-            if (j.fl & Fhoisted || (j.op == Op.and && (j.fl & Ffused))) continue;     // (tested later, by the compare)
+            if (j.fl & Fhoisted || ((j.fl & Ffused) && j.op != Op.cmp)) continue;     // (tested later, by the compare; or made in memory)
             const isCmp = j.op == Op.cmp;
             if (isCmp && (j.fl & Ffused))
             {   // emitted with the branch: nothing may come in between
@@ -353,7 +377,8 @@ void layout()
         if (fuseMulAdd) foreach (v; blk.first .. blk.last)
         {
             auto j = &ins[v];
-            if ((j.op != Op.add && j.op != Op.sub) || !(j.fl & Flive) || (j.fl & (Fhoisted | Ffused)) || blockOf[v] != bi) continue;
+            const logical = j.op == Op.and || j.op == Op.or || j.op == Op.xor;
+            if ((j.op != Op.add && j.op != Op.sub && !logical) || !(j.fl & Flive) || (j.fl & (Fhoisted | Ffused)) || blockOf[v] != bi) continue;
             if ((j.ty != Ty.i32 && j.ty != Ty.i64) || isVirtual(ins[j.a].op) || isVirtual(ins[j.b].op)) continue;
             if (j.op == Op.add && addrOnly(v)) continue;
             bool mulOk(uint m)
@@ -363,15 +388,15 @@ void layout()
                     blockOf[m] == bi && m >= blk.first && m < v && ins[k.a].op != Op.frameaddr && ins[k.b].op != Op.frameaddr;
             }
             bool shlOk(uint m)
-            {   // a shift by a constant becomes the shifted operand of the add or subtract
+            {   // a shift by a constant becomes the shifted operand of the instruction
                 auto k = &ins[m];
-                return k.op == Op.shl && k.ty == j.ty && isConst(k.b) && constVal(k.b) < (j.ty == Ty.i64 ? 64 : 32) && (k.fl & Flive) &&
+                return (k.op == Op.shl || k.op == Op.shr || k.op == Op.sar || (logical && (k.op == Op.rol || k.op == Op.ror))) && k.ty == j.ty && isConst(k.b) && constVal(k.b) < (j.ty == Ty.i64 ? 64 : 32) && (k.fl & Flive) &&
                     !(k.fl & (Fhoisted | Ffused)) && uses[m] == 1 && blockOf[m] == bi && m >= blk.first && m < v && !isVirtual(ins[k.a].op);
             }
-            if (j.a != j.b && mulOk(j.b)) ins[j.b].fl |= Ffused;
+            if (!logical && j.a != j.b && mulOk(j.b)) ins[j.b].fl |= Ffused;
             else if (j.op == Op.add && j.a != j.b && mulOk(j.a)) ins[j.a].fl |= Ffused;
             else if (j.a != j.b && shlOk(j.b)) ins[j.b].fl |= Ffused;
-            else if (j.op == Op.add && j.a != j.b && shlOk(j.a)) ins[j.a].fl |= Ffused;
+            else if (j.op != Op.sub && j.a != j.b && shlOk(j.a)) ins[j.a].fl |= Ffused;
         }
         bStart[bi] = order.n;
         for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) place(p);
@@ -392,6 +417,80 @@ void layout()
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) if (ins[h].op != Op.kreg && ins[h].op != Op.greg) place(h);
         bEnd[bi] = order.n;
         order.push(none);       // the terminator's position
+    }
+}
+
+/* Bring loads, and stores, of neighbouring places close together, for the instructions that do two at once
+ * (AArch64). A load moves up behind the load of its neighbour, a store down in front of the store of its
+ * neighbour, past a few instructions that do not touch the same memory.
+ */
+void pairNeighbours()
+{
+    enum reach = 10;
+    /// what the address of the load or store v is relative to, and how far
+    static uint baseOf(uint v, out long off)
+    {
+        const a = ins[v].a;
+        off = cast(int)ins[v].c;
+        if (ins[a].op == Op.frameaddr) { off += cast(int)ins[a].a; return 0x8000_0000 | ins[a].c; }
+        return ins[a].op == Op.globaddr || (ins[a].fl & Ffused) ? none : a;
+    }
+    /// can u, a load or store, not touch what v, a store, or the other way round, does?
+    static bool apart(uint u, uint v)
+    {
+        long ou, ov;
+        const bu = baseOf(u, ou), bv = baseOf(v, ov);
+        return bu != none && bu == bv && (ou + tyBytes(ins[u].ty) <= ov || ov + tyBytes(ins[v].ty) <= ou);
+    }
+    static bool blocks(uint x, bool store, uint v)
+    {   // whether v, a load or a store, may not go past x
+        const op = ins[x].op;
+        if (op == Op.store || (store && op == Op.load)) return !apart(x, v);
+        return op == Op.memcpy || op == Op.trap || op == Op.callhi || isCallLike(ins[x]);
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const bi = rpoList[ri];
+        const e = bEnd[bi];
+        for (uint p = bStart[bi]; p + 2 < e; p++)
+        {
+            const v = order[p];
+            const op = ins[v].op, ty = ins[v].ty;
+            if ((op != Op.load && op != Op.store) || ty == Ty.i8 || ty == Ty.i16 || (ins[v].fl & (Fvolatile | Ffused))) continue;
+            long off;
+            const base = baseOf(v, off);
+            const size = tyBytes(ty);
+            if (base == none || (off & (size - 1))) continue;
+            foreach (q; p + 1 .. p + reach < e ? p + reach : e)
+            {
+                const u = order[q];
+                long o2;
+                if (ins[u].op == op && ins[u].ty == ty && !(ins[u].fl & (Fvolatile | Ffused)) && baseOf(u, o2) == base && (o2 - off == size || off - o2 == size))
+                {
+                    if (op == Op.load)
+                    {   // up, behind v
+                        bool ok = true;
+                        foreach (k; p + 1 .. q) if (blocks(order[k], false, u)) { ok = false; break; }
+                        if (!ok) break;
+                        for (uint k = q; k > p + 1; k--) { order[k] = order[k - 1]; pos[order[k]] = k; }
+                        order[p + 1] = u; pos[u] = p + 1;
+                        p++;
+                    }
+                    else
+                    {   // v down, in front of u, unless that one makes a pair with the store before it already
+                        const w = order[q - 1];
+                        long o3;
+                        if (w != v && ins[w].op == op && ins[w].ty == ty && baseOf(w, o3) == base && (o3 - o2 == size || o2 - o3 == size)) break;
+                        foreach (k; p .. q - 1) { order[k] = order[k + 1]; pos[order[k]] = k; }
+                        order[q - 1] = v; pos[v] = q - 1;
+                        if (q - 1 != p) p--;        // (another one is here now)
+                        else p++;
+                    }
+                    break;
+                }
+                if (op == Op.store ? blocks(u, true, v) : (ins[u].op == Op.memcpy || ins[u].op == Op.trap || isCallLike(ins[u]))) break;
+            }
+        }
     }
 }
 
@@ -441,8 +540,8 @@ void useAt(uint v, uint p, uint useBlk)
 /// want[v]: the phi that v (eventually, through two-address destinations) flows into
 private void computeWant()
 {
-    want.setLen(ins.n); takenUntil.setLen(ins.n);
-    foreach (v; 0 .. ins.n) { want[v] = none; takenUntil[v] = 0; }
+    want.setLen(ins.n);
+    foreach (v; 0 .. ins.n) want[v] = none;
     bool anyWant;
     foreach (p; 0 .. order.n)
     {
@@ -480,6 +579,22 @@ private void computeWant()
         if (candIdx[ph] != 0xFF || ins[ph].op != Op.phi) continue;
         if (ncand == 64) break;
         candIdx[ph] = cast(ubyte)ncand++;
+    }
+    // and those that start with one of them
+    foreach (p; 0 .. order.n)
+    {
+        if (ncand == 64) break;
+        const v = order[p];
+        if (v == none || ins[v].op != Op.phi || candIdx[v] != 0xFF) continue;
+        foreach (k; 0 .. ins[v].b)
+            if (candIdx[phiops[ins[v].a + k]] != 0xFF) { candIdx[v] = cast(ubyte)ncand++; break; }
+    }
+    // and what flows into them
+    foreach (p; 0 .. order.n)
+    {
+        if (ncand == 64) break;
+        const v = order[p];
+        if (v != none && want[v] != none && candIdx[v] == 0xFF && ins[v].op != Op.phi && !(ins[v].fl & Ffused)) candIdx[v] = cast(ubyte)ncand++;
     }
     if (!ncand) return;
     candGen.setLen(B.n); candOut.setLen(B.n); candDef.setLen(B.n); candIn.setLen(B.n);
@@ -596,19 +711,12 @@ void liveness()
 uint bsfU(uint v) { import core.bitop : bsf; return bsf(v); }
 uint popcntU(uint v) { uint n = 0; for (; v; v &= v - 1) n++; return n; }
 
-/// A merge phi may take over loop phi ph's register if nothing is in that register at the ends of its predecessors
-bool phiTakeoverOk(uint v, uint ph, uint p)
+private __gshared
 {
-    for (uint e = B[blockOf[v]].predHead; e != none; e = edges[e].next)
-    {
-        const pr = edges[e].from;
-        if (!B[pr].reach) continue;
-        if (bEnd[pr] > p) return false;                 // v heads a loop itself
-        if (bEnd[pr] < pos[ph]) return false;
-    }
-    return true;
+    Vec!uint rootOf;        // per value with a register: the phi whose register it shares, or itself
+    Vec!uint memberNext;    // the values that share one, as a list from there
+    int noPhiChainInit = -1;
 }
-
 
 __gshared bool noPathLive;      // DMD_KERN_NOPATHLIVE: a phi's register is only taken over behind its last use in the layout
 __gshared bool noFloatWant;     // DMD_KERN_NOFLOATWANT: floating point values do not take over the registers of phis
@@ -644,6 +752,10 @@ void regalloc()
     uint gpFree = gpCallerSaved | gpCalleeSaved, fpFree = fpCallerSaved | fpCalleeSaved;
     usedCallee = 0; usedCalleeF = 0; nSpill = 0;
     homeOf.setLen(ins.n);
+    rootOf.setLen(ins.n); memberNext.setLen(ins.n);
+    foreach (v; 0 .. ins.n) rootOf[v] = none;
+    if (noPhiChainInit < 0) { import core.stdc.stdlib : getenv; noPhiChainInit = getenv("DMD_KERN_NOPHICHAIN") !is null; }
+    const noPhiChain = noPhiChainInit != 0;
     foreach (v; 0 .. ins.n) homeOf[v] = -1;
     reloadVals.n = 0;
     // (not where a call may unwind to a landing pad, which would have to load them too)
@@ -782,25 +894,56 @@ void regalloc()
             }
         }
         const crossing = (iend[v] > p + 1 && callsBefore[iend[v]] - callsBefore[p + 1] > 0) || coldCross[v];
-        // a value on its way into a loop phi takes over the phi's register once the phi itself is dead:
-        // the phi keeps the register reserved up to its back edges
-        if (want[v] != none && !(i.fl & Ffused))
+        rootOf[v] = v; memberNext[v] = none;
+        /* A value on its way into a loop phi takes over the phi's register, which is reserved up to the phi's back
+         * edges, once the phi itself is dead, and so does a phi that starts with such a phi (the same variable in
+         * an inner loop). All values that share the register are dead where the next one is made.
+         */
+        if (!(i.fl & Ffused))
         {
-            uint ph = want[v];
-            // on the way into a merge phi that is itself on the way into a loop phi
-            for (uint steps = 0; steps < 4 && pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi; steps++) ph = want[ph];
-            // (the phi is not needed any more: at later positions, or where known, on the ways on from here)
-            const dead = ncand && candIdx[ph] != 0xFF && !noPathLive ? deadAfter(ph, p, blockOf[v]) : rend[ph] <= p;
-            if (pos[ph] < p && regOf[ph] != NOREG && (regOf[ph] >= fpBase) == flt && dead && takenUntil[ph] <= p && iend[ph] > p && (iend[v] <= iend[ph] || outlives(v, ph))
-                && (i.op != Op.phi || phiTakeoverOk(v, ph, p))
-                // a value computed in the header itself would overwrite what a use after the loop reads
-                && (blockOf[v] != blockOf[ph] || loopEnd[blockOf[ph]] == none || iend[ph] <= bEnd[rpoList[loopEnd[blockOf[ph]]]]))
+            bool join(uint ph)
             {
-                if (iend[v] > iend[ph]) iend[ph] = iend[v];     // the register stays reserved
-                regOf[v] = regOf[ph]; ins[ph].fl |= Fnospill; takenUntil[ph] = iend[v];
-                if (i.op == Op.phi) rend[v] = iend[v];
-                continue;
+                const r = rootOf[ph];
+                if (r == none || r == v || ins[r].op != Op.phi || regOf[r] == NOREG || (regOf[r] >= fpBase) != flt || iend[r] <= p || pos[r] >= p) return false;
+                if (iend[v] > iend[r] && !outlives(v, r)) return false;
+                const reg = regOf[r];
+                if (coldCross[v] && !(reg >= fpBase ? (fpCalleeSaved >> (reg - fpBase)) & 1 : (gpCalleeSaved >> reg) & 1)) return false;
+                uint n = 0;
+                for (uint m = r; m != none; m = memberNext[m])
+                {
+                    if (++n > 32) return false;
+                    // (where it is known: on the ways on from here, else at later positions)
+                    if (ncand && candIdx[m] != 0xFF && !noPathLive) { if (!deadAfter(m, p, blockOf[v])) return false; }
+                    else if (ins[m].op != Op.phi) { if (iend[m] > p) return false; }
+                    else
+                    {
+                        if (rend[m] > p) return false;
+                        // a value computed in the header itself would overwrite what a use after the loop reads
+                        const h = blockOf[m];
+                        if (blockOf[v] == h && loopEnd[h] != none && iend[m] > bEnd[rpoList[loopEnd[h]]]) return false;
+                    }
+                    if (blockOf[m] == blockOf[v] && ins[m].op == Op.phi && i.op == Op.phi) return false;
+                }
+                memberNext[v] = memberNext[r]; memberNext[r] = v; rootOf[v] = r;
+                if (iend[v] > iend[r]) iend[r] = iend[v];     // the register stays reserved
+                regOf[v] = reg; ins[r].fl |= Fnospill;
+                return true;
             }
+            bool joined = false;
+            if (want[v] != none)
+            {
+                uint ph = want[v];
+                // on the way into a merge phi that is itself on the way into a loop phi
+                for (uint steps = 0; steps < 4 && pos[ph] > p && want[ph] != none && ins[want[ph]].op == Op.phi; steps++) ph = want[ph];
+                joined = pos[ph] < p && join(ph);
+            }
+            if (!joined && i.op == Op.phi && !noPhiChain)
+                foreach (k; 0 .. i.b)
+                {
+                    const o = phiops[i.a + k];
+                    if (!isVirtual(ins[o].op) && pos[o] < p && regOf[o] != NOREG && join(o)) { joined = true; break; }
+                }
+            if (joined) continue;
         }
         if (flt)
         {
@@ -1041,8 +1184,126 @@ void findTrampolines()
     trampolines.setLen(B.n);
     foreach (b; 0 .. B.n) trampolines[b] = 0;
     foreach (ri; 0 .. rpoList.n) { const b = rpoList[ri]; trampolines[b] = isTrampoline2(b); }
+    // where each leads: backwards, as most jump on to a later block. One of those that only lead around stays.
+    trampTo.setLen(B.n);
+    foreach (b; 0 .. B.n) trampTo[b] = none;
+    foreach_reverse (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        if (!trampolines[b] || trampTo[b] != none) continue;
+        uint t = b, n = 0;
+        while (trampolines[t] && trampTo[t] == none && n++ <= rpoList.n) t = B[t].s0;
+        if (trampolines[t] && trampTo[t] == none) trampolines[t] = 0;
+        else if (trampolines[t]) t = trampTo[t];
+        for (uint x = b; trampolines[x] && trampTo[x] == none; x = B[x].s0) trampTo[x] = t;
+    }
 }
-uint thread(uint b) { uint n = 0; while (isTrampoline(b) && n++ < 64) b = B[b].s0; return b; }
+private __gshared Vec!uint trampTo;     // per trampoline: where it leads
+
+__gshared Vec!uint emitOrder;       // the reachable blocks in the order of the code
+/* The code follows the layout the registers were allocated for, but a loop whose last block only jumps back
+ * to the header is turned around so that it ends in one of its exits, where there is one everybody
+ * passes: that leaves one jump less each time around. Call after findTrampolines().
+ */
+void orderBlocks()
+{
+    import core.stdc.stdlib : getenv;
+    __gshared int off = -1;
+    if (off < 0) off = getenv("DMD_KERN_NOTURN") !is null;
+    emitOrder.setLen(rpoList.n);
+    foreach (ri; 0 .. rpoList.n) emitOrder[ri] = rpoList[ri];
+    if (off) return;
+    bool any = false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        if (B[b].term == Term.inv) return;      // (the tables of landing pads are in the order of the layout)
+        if (B[b].loop == b) any = true;
+    }
+    if (!any) return;
+    __gshared Vec!uint tmp;
+    foreach_reverse (ri; 1 .. rpoList.n)        // inner loops first
+    {
+        const h = rpoList[ri];
+        if (B[h].loop != h || isTrampoline(h)) continue;
+        const end = loopEnd[h];
+        uint t = end;
+        while (t > ri && isTrampoline(emitOrder[t])) t--;
+        const T = emitOrder[t];
+        if (t == ri || emitOrder[ri] != h || B[T].term != Term.jmp || thread(B[T].s0) != h) continue;
+        if (B[h].term == Term.br && (ins[B[h].cond].fl & Ffused) && testOnly(h) && !hasPhiMoves(h, B[h].s0) && !hasPhiMoves(h, B[h].s1)) continue;     // (gets a copy of the test)
+        uint after = end + 1;
+        while (after < emitOrder.n && isTrampoline(emitOrder[after])) after++;
+        const next = after < emitOrder.n ? emitOrder[after] : none;
+        bool inside(uint b) { return B[b].rpo >= ri && B[b].rpo <= end; }
+        uint best = none;
+        foreach_reverse (k; ri .. t)
+        {
+            const x = emitOrder[k];
+            auto b = &B[x];
+            if (b.term != Term.br || b.s0 == b.s1 || b.loop != h || isTrampoline(x)) continue;
+            const in0 = inside(b.s0), in1 = inside(b.s1);
+            if (in0 == in1 || !dominates(x, T)) continue;
+            const on = in0 ? b.s0 : b.s1, exit = in0 ? b.s1 : b.s0;
+            uint y = k + 1;
+            while (y < t && isTrampoline(emitOrder[y])) y++;
+            if (thread(on) != emitOrder[y]) continue;
+            if (thread(exit) == next) { best = k; break; }
+            if (best == none) best = k;
+        }
+        if (best == none) continue;
+        tmp.n = 0;
+        foreach (k; best + 1 .. end + 1) tmp.push(emitOrder[k]);
+        foreach (k; ri .. best + 1) tmp.push(emitOrder[k]);
+        foreach (k; 0 .. tmp.n) emitOrder[ri + k] = tmp[k];
+    }
+}
+
+uint thread(uint b) { return isTrampoline(b) ? trampTo[b] : b; }
+
+/// Cases of a switch with successive values that go to the same place
+struct SwRun { long lo, hi; uint tgt; bool moves; }     // moves: the edge to tgt has phi moves
+private __gshared Vec!uint blkSels;      // fuse: the selects of a block
+__gshared Vec!SwRun swRuns;     // of the switch at hand, in the order of their values
+
+/// Find the runs of the switch that ends block bi
+void findRuns(uint bi)
+{
+    auto blk = &B[bi];
+    const ncase = blk.s1 - 1;
+    swRuns.setLen(ncase);
+    foreach (k; 0 .. ncase)
+    {
+        const x = swval[blk.s0 + 1 + k];
+        const t = swsucc[blk.s0 + 1 + k];
+        const m = hasPhiMoves(bi, t);
+        swRuns[k] = SwRun(x, x, m ? t : thread(t), m);
+    }
+    for (uint gap = ncase / 2; gap; gap /= 2)
+        foreach (i; gap .. ncase)
+        {
+            const t = swRuns[i];
+            uint j = i;
+            for (; j >= gap && swRuns[j - gap].lo > t.lo; j -= gap) swRuns[j] = swRuns[j - gap];
+            swRuns[j] = t;
+        }
+    uint n = 0;
+    foreach (k; 0 .. ncase)
+    {
+        const r = swRuns[k];
+        if (n && r.tgt == swRuns[n - 1].tgt && r.moves == swRuns[n - 1].moves && r.lo - 1 == swRuns[n - 1].hi) swRuns[n - 1].hi = r.hi;
+        else swRuns[n++] = r;
+    }
+    swRuns.n = n;
+}
+
+/// Whether a jump through a table is better for these runs than a search
+bool useJumpTable(uint ncase)
+{
+    if (ncase < 6 || swRuns.n < 4) return false;
+    const ulong range = cast(ulong)(swRuns[swRuns.n - 1].hi - swRuns[0].lo) + 1;
+    return range != 0 && range <= 8UL * ncase && range <= 2048;
+}
 
 /// Write the exception handling table of sfunc from ehSites
 void writeEhTable(Symbol* sfunc)
@@ -1107,10 +1368,10 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
         if (!(i.fl & Flive) || !uses[v]) continue;
         if (i.op != Op.konst && i.op != Op.globaddr) continue;
         const cost = costOf(v);
-        const once = i.op == Op.globaddr || cost >= 2;
-        if (!cost || (!once && (uses[v] > 1 || constVal(v) <= 0xFFFF))) continue;
+        if (!cost) continue;
         ncd[v] = none - 1; any = true;
         inLoopOnly[v] = loopsOnly || uses[v] < 2 || (i.op == Op.konst && (uses[v] - 1) * cost < threshold);
+        if (i.op == Op.konst && cost == 1 && (uses[v] > 1 || constVal(v) <= 0xFFFF)) inLoopOnly[v] = 1 | 4;     // (and only for what needs it in a register)
     }
     if (!any) return;
     // (a memory access right at an address does not need it in a register on x86-64)
@@ -1150,6 +1411,9 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
                 use(i.b, bi);
                 break;
             case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
+            case Op.mul: case Op.umulh: case Op.smulh: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv:
+                inLoopOnly[i.a] &= ~4; inLoopOnly[i.b] &= ~4;       // (no immediate operands)
+                goto default;
             default:
                 use(i.a, bi);
                 if (hasB(i.op)) use(i.b, bi);
@@ -1172,7 +1436,7 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
     foreach (v; 0 .. ins.n)
     {
         uint target = ncd[v];
-        if (target >= none - 1) continue;
+        if (target >= none - 1 || (inLoopOnly[v] & 4)) continue;
         // out of the loops it is used in
         bool lifted = false;
         for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
@@ -1186,12 +1450,56 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
     }
 }
 
+/// Is this instruction the address of a frame object that is kept in a register (see keepFrameAddresses)?
+bool isFrameReg(ref Ins i) { return i.op == Op.greg && i.b == none; }
+
+/* The address of a frame object that a loop adds an index to is made once, before the loop. (For AArch64,
+ * which has no addressing mode with the stack pointer, an offset and an index.)
+ */
+void keepFrameAddresses()
+{
+    enum most = 8;
+    uint[3][most] made = void;      // object, offset, register
+    uint[most] where = void;
+    uint n = 0;
+    const n0 = ins.n;
+    foreach (v; 0 .. n0)
+    {
+        if (ins[v].op != Op.add || !(ins[v].fl & Flive)) continue;
+        const bi = blockOf[v];
+        if (B[bi].loop == none) continue;
+        const onB = ins[ins[v].b].op == Op.frameaddr;
+        const f = onB ? ins[v].b : ins[v].a, x = onB ? ins[v].a : ins[v].b;
+        if (ins[f].op != Op.frameaddr || isVirtual(ins[x].op)) continue;
+        uint at = bi;
+        for (uint L = B[at].loop; L != none && preheader[L] != none; L = B[at].loop) at = preheader[L];
+        if (at == bi) continue;
+        uint r = none;
+        foreach (k; 0 .. n) if (made[k][0] == ins[f].c && made[k][1] == ins[f].a && where[k] == at) r = made[k][2];
+        if (r == none)
+        {
+            if (n == most) return;
+            const save = cur;
+            cur = at;
+            r = emitRaw(Op.greg, Ty.i64, ins[f].a, none, ins[f].c, Flive | Fhoisted);
+            cur = save;
+            hoistNext.setLen(ins.n);
+            hoistNext[r] = none;
+            if (B[at].hoistTail == none) B[at].hoistHead = r; else hoistNext[B[at].hoistTail] = r;
+            B[at].hoistTail = r;
+            made[n] = [ins[f].c, ins[f].a, r]; where[n++] = at;
+        }
+        if (onB) ins[v].b = r; else ins[v].a = r;
+    }
+}
+
 /// The constants that did not get a register are made where they are used
 void remakeConstants()
 {
     foreach (v; 0 .. ins.n)
     {
         auto i = &ins[v];
-        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG) i.op = i.op == Op.kreg ? Op.konst : Op.globaddr;
+        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG)
+            i.op = i.op == Op.kreg ? Op.konst : isFrameReg(*i) ? Op.frameaddr : Op.globaddr;
     }
 }
