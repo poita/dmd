@@ -1,5 +1,5 @@
 /**
- * Kernel backend: loop vectoriser (AArch64, 4 lanes of 32 bits).
+ * Kernel backend: loop vectoriser (4 lanes of 32 bits: NEON on AArch64, SSE2 on x86-64).
  *
  * An innermost loop that is an element-wise map vectorises: a counted loop i = i0 .. n step 1,
  * whose memory accesses are 4-byte loads and stores at base + 4*i (+ a constant), base invariant,
