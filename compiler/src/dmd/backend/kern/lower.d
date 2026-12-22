@@ -3246,6 +3246,7 @@ private bool kernFinish(Symbol* sfunc)
     }
     if (!bailed)
     {
+        exposed.n = 0;
         cleanPhis();
         passTime(3);
         if (!kernNoUnroll)
@@ -3322,6 +3323,17 @@ private bool kernFinish(Symbol* sfunc)
             }
         }
         if (a64) forwardHfaReturns();
+        {
+            import dmd.backend.kern.slp : slpStores;
+            import dmd.backend.kern.vec : vectorised;
+            if (slpStores())
+            {
+                vectorised = true;
+                foreach (v; 0 .. ins.n) ins[v].fl &= cast(ushort) ~cast(int) Flive;
+                dce();
+                if (kernDump) ssaDump("vectors in straight line code");
+            }
+        }
         passTime(11);
         if (kernPassTime)
         {

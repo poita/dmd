@@ -87,7 +87,7 @@ private bool carryLoop(uint h)
             if (t == s) continue;
             const o = locOf(t);
             if (o == l) { if (m < n) { ok = false; break; } continue; }       // (looked at already)
-            if (mayAlias(l.base, l.off, sz, o.base, o.off, tyBytes(o.ty))) { ok = false; break; }
+            if (overlap(l.base, l.off, sz, o.base, o.off, tyBytes(o.ty))) { ok = false; break; }
         }
         if (!ok) continue;
         uint nl = 0;
@@ -294,7 +294,7 @@ private bool passedClobber(uint v)
 {
     const base = resolve(ins[v].a);
     foreach (s; passed[])
-        if (mayAlias(base, cast(int)ins[v].c, tyBytes(ins[v].ty), resolve(ins[s].a), cast(int)ins[s].c, tyBytes(ins[s].ty))) return true;
+        if (overlap(base, cast(int)ins[v].c, tyBytes(ins[v].ty), resolve(ins[s].a), cast(int)ins[s].c, tyBytes(ins[s].ty))) return true;
     return false;
 }
 
@@ -433,7 +433,7 @@ void deadStores()
                     const l = locOf(v);
                     const sz = isVec(l.ty) ? 16 : tyBytes(l.ty);
                     uint m = 0;
-                    foreach (q; next[0 .. n]) if (!mayAlias(l.base, l.off, sz, q.base, q.off, q.size)) next[m++] = q;
+                    foreach (q; next[0 .. n]) if (!overlap(l.base, l.off, sz, q.base, q.off, q.size)) next[m++] = q;
                     n = m;
                     break;
                 }

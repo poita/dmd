@@ -20,7 +20,7 @@ module dmd.backend.kern.ssa;
 import core.stdc.stdlib : realloc, calloc;
 import core.stdc.string : memset;
 import dmd.backend.cc : Srcpos;
-import dmd.backend.kern.lower : a64;
+import dmd.backend.kern.lower : a64, frameAnchor, frameObjs, outObj;
 
 nothrow:
 @nogc:
@@ -1199,7 +1199,95 @@ uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i
 /// May the store k write what a load of `size` bytes at base + off reads?
 private bool storeClobbers(uint k, uint base, int off, uint size)
 {
-    return mayAlias(base, off, size, resolve(ins[k].a), cast(int)ins[k].c, tyBytes(ins[k].ty));
+    return overlap(base, off, size, resolve(ins[k].a), cast(int)ins[k].c, tyBytes(ins[k].ty));
+}
+
+/// Per frame object, from [1] on: 1 if its address is used for more than accessing it. [0]: so it may be for each of
+/// them. Empty: not looked at yet
+__gshared Vec!ubyte exposed;
+
+/// As mayAlias, but also tells an object of the frame of which only accesses use the address from what a pointer leads to
+bool overlap(uint base, long off, uint size, uint base2, long off2, uint size2) @nogc
+{
+    if (!mayAlias(base, off, size, base2, off2, size2)) return false;
+    if (base == base2) return true;
+    const r = rootOf(base), s = rootOf(base2);
+    const rf = ins[r].op == Op.frameaddr, sf = ins[s].op == Op.frameaddr;
+    if (rf && sf) return ins[r].c == ins[s].c;
+    if (!rf && !sf) return true;
+    return isExposed(ins[rf ? r : s].c);
+}
+
+private uint rootOf(uint v) @nogc
+{
+    v = resolve(v);
+    while (ins[v].op == Op.add)
+    {
+        const a = resolve(ins[v].a), b = resolve(ins[v].b);
+        if (ins[b].op == Op.frameaddr) return b;
+        if (ins[b].op == Op.add && ins[a].op != Op.frameaddr && rootOf(b) != b && ins[rootOf(b)].op == Op.frameaddr) return rootOf(b);
+        v = a;
+    }
+    return v;
+}
+
+/// Is the address of the frame object used for more than accessing it?
+private bool isExposed(uint obj) @nogc
+{
+    if (exposed.n == 0)
+    {
+        void use(uint v)
+        {
+            v = resolve(v);
+            foreach (n; 0 .. 8)
+            {
+                if (ins[v].op != Op.add) break;
+                const b = resolve(ins[v].b);
+                if (ins[b].op == Op.frameaddr) note(b);
+                v = resolve(ins[v].a);
+            }
+            if (ins[v].op == Op.add) exposed[0] = 1;            // (too long a sum)
+            note(v);
+        }
+        exposed.push(0);
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto b = &B[rpoList[ri]];
+            void one(uint v)
+            {
+                const i = &ins[v];
+                switch (i.op)
+                {
+                    case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap:
+                    case Op.add: case Op.load: case Op.memcpy: case Op.cmp: break;
+                    case Op.store: use(i.b); break;
+                    case Op.phi: foreach (k; 0 .. i.b) use(phiops[i.a + k]); break;
+                    case Op.call:
+                        for (uint k = 0; k < i.b; k += 2) use(args[i.a + k]);
+                        if (!calls[i.c].sym) use(calls[i.c].target);
+                        break;
+                    case Op.sel: use(i.a); use(i.b); break;
+                    default: use(i.a); if (hasB(i.op)) use(i.b); break;
+                }
+            }
+            for (uint p = b.phiHead; p != none; p = phiNext[p]) one(p);
+            for (uint h = b.hoistHead; h != none; h = hoistNext[h]) one(h);
+            foreach (v; b.first .. b.last) if (ins[v].op != Op.phi) one(v);
+            if (b.term == Term.retv) use(b.cond);
+            if (b.term == Term.retv && b.retHi != none) use(b.retHi);
+        }
+    }
+    return exposed[0] || (obj + 1 < exposed.n && exposed[obj + 1]);
+}
+
+private void note(uint v) @nogc
+{
+    if (ins[v].op != Op.frameaddr) return;
+    const obj = ins[v].c;
+    if (obj == outObj) return;
+    if (obj == frameAnchor || obj >= frameObjs.n || frameObjs[obj].pinned) { exposed[0] = 1; return; }       // (it leads to all others)
+    while (exposed.n < obj + 2) exposed.push(0);
+    exposed[obj + 1] = 1;
 }
 
 private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory
