@@ -135,14 +135,20 @@ bool choose_multiplier(int N, ullong d, int prec, ullong* pm, int* pshpost)
 
     int shpost = b;
 
+    /* If d takes all N bits, 2**(N + b) does not fit in 2 * N bits: divide what is
+     * left of it (and of the sum below) after taking off 2 * d, and add 2 to the quotient
+     */
+    const bool full = b == N;
+    assert(!full || prec == N);
+
     bool mhighbit = false;
     if (N == 32)
     {
         // mlow = (2**(N + b)) / d
-        ullong mlow = (1UL << (N + b)) / d;
+        ullong mlow = full ? (0UL - 2 * d) / d + 2 : (1UL << (N + b)) / d;
 
         // uhigh = (2**(N + b) + 2**(N + b - prec)) / d
-        ullong mhigh = ((1UL << (N + b)) + (1UL << (N + b - prec))) / d;
+        ullong mhigh = full ? (0UL - 2 * d + (1UL << N)) / d + 2 : ((1UL << (N + b)) + (1UL << (N + b - prec))) / d;
 
         while (mlow/2 < mhigh/2 && shpost)
         {
@@ -160,22 +166,34 @@ bool choose_multiplier(int N, ullong d, int prec, ullong* pm, int* pshpost)
 
         // mlow = (2**(N + b)) / d
         ullong mlowl = 0;
-        ullong mlowh = 1UL << b;
+        ullong mlowh = full ? 0 : 1UL << b;
+        if (full)
+        {
+            // 2**128 - 2 * d, where 2 * d is 2**64 and a bit
+            mlowl = 0UL - 2 * d;
+            mlowh = ullong.max - 1;
+        }
+        const ullong numh = mlowh, numl = mlowl;
 
         // mlow /= d
         u128Div(mlowh, mlowl, 0, d, &mlowh, &mlowl);
+        void add2(ref ullong h, ref ullong l) { l += 2; if (l < 2) ++h; }
+        if (full)
+            add2(mlowh, mlowl);
 
         // mhigh = (2**(N + b) + 2**(N + b - prec)) / d
-        ullong mhighl = 0;
-        ullong mhighh = 1UL << b;
+        ullong mhighl = numl;
+        ullong mhighh = numh;
         int e = N + b - prec;
         if (e < 64)
             mhighl = 1UL << e;
         else
-            mhighh |= 1UL << (e - 64);
+            mhighh += 1UL << (e - 64);
 
         // mhigh /= d
         u128Div(mhighh, mhighl, 0, d, &mhighh, &mhighl);
+        if (full)
+            add2(mhighh, mhighl);
 
         while (1)
         {
@@ -265,7 +283,7 @@ unittest
         int shpost;
     }
 
-    static immutable S[14] table =
+    static immutable S[18] table =
     [
         { 32, 10,     0, 0, 0xCCCCCCCD, 3 },
         { 32, 13,     0, 0, 0x4EC4EC4F, 2 },
@@ -282,6 +300,12 @@ unittest
         { 64, 17,     0, 0, 0xF0F0F0F0F0F0F0F1, 4 },
         { 64, 100 ,   2, 0, 0x28F5C28F5C28F5C3, 2 },
         { 64, 14_007, 0, 1, 0x2B71840C5ADF02C3, 14 },
+
+        // divisors of all 32 or 64 bits
+        { 32, 0x8000_0001, 0, 0, 0xFFFFFFFF, 31 },
+        { 32, 0xFFFF_FFFF, 0, 0, 0x80000001, 31 },
+        { 64, 0x8000_0000_0000_0001, 0, 0, 0xFFFFFFFFFFFFFFFF, 63 },
+        { 64, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0x8000000000000001, 63 },
     ];
 
     for (int i = 0; i < table.length; i++)
