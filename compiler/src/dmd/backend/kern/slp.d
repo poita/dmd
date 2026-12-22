@@ -329,7 +329,7 @@ private bool emitNodes()
             b = n.kid[1] == none ? 0 : n.kid[1] == n.kid[0] ? a : operand(n.kid[1]);
         }
         assert(b != none && (n.kind != Kind.op || a != none));
-        foreach (v; spare[0 .. nspare]) ins[v] = Ins(Op.nop, Ty.none, cast(ushort)(keep & ~Flive), 0, 0, 0);
+        foreach (v; spare[0 .. nspare]) ins[v] = Ins(Op.nop, Ty.none, n.hoisted ? Fhoisted : 0, 0, 0, 0);
         final switch (n.kind)
         {
             case Kind.store: ins[at] = Ins(Op.store, vty, Flive | Fpinned, resolve(first.a), b, first.c); B[blk].memEpoch -= nl - 1; made++; break;
