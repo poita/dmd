@@ -1420,6 +1420,162 @@ private int webDecides(uint c)
     return all;
 }
 
+/// The values an integer can have, as a signed number
+private struct Range
+{
+    long lo, hi;
+nothrow @nogc:
+    static Range all(ubyte ty)
+    {
+        return ty == Ty.i8 ? Range(byte.min, byte.max) : ty == Ty.i16 ? Range(short.min, short.max) :
+               ty == Ty.i32 ? Range(int.min, int.max) : Range(long.min, long.max);
+    }
+    void meet(Range o) { if (o.lo > lo) lo = o.lo; if (o.hi < hi) hi = o.hi; }
+    bool within(Range o) { return lo >= o.lo && hi <= o.hi; }
+}
+
+/// What branches taken by all that come from block `from` to block h (none: that are in `from`) show about v,
+/// from comparisons with constants
+private Range shownRange(uint v, uint h, uint from)
+{
+    auto r = Range.all(ins[v].ty);
+    uint child = h == none ? from : h;
+    foreach (step; 0 .. 16)
+    {
+        const d = step == 0 && h != none ? from : B[child].idom;
+        if (d == none || (d == child && (step || h == none))) break;
+        auto db = &B[d];
+        if (db.term == Term.br && db.s0 != db.s1 && (child == db.s0 || child == db.s1) && ((step == 0 && h != none) || B[child].npred == 1))
+        {
+            const dc = resolve(db.cond);
+            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ins[v].ty)
+            {
+                uint a = resolve(ins[dc].a), b = resolve(ins[dc].b);
+                auto c = cast(Cond)ins[dc].c;
+                if (isConst(a)) { const t = a; a = b; b = t; c = condSwap(c); }
+                if (a == v && isConst(b))
+                {
+                    if (child == db.s1) c = condNot(c);
+                    const k = sconstVal(b);
+                    switch (c)
+                    {
+                        case Cond.eq: r.meet(Range(k, k)); break;
+                        case Cond.lt: if (k != long.min) r.meet(Range(long.min, k - 1)); break;
+                        case Cond.le: r.meet(Range(long.min, k)); break;
+                        case Cond.gt: if (k != long.max) r.meet(Range(k + 1, long.max)); break;
+                        case Cond.ge: r.meet(Range(k, long.max)); break;
+                        case Cond.ult: if (k > 0) r.meet(Range(0, k - 1)); break;
+                        case Cond.ule: if (k >= 0) r.meet(Range(0, k)); break;
+                        default: break;
+                    }
+                }
+            }
+        }
+        child = d;
+    }
+    return r;
+}
+
+/// The values v can have in block x
+private Range rangeOf(uint v, uint x, int depth)
+{
+    v = resolve(v);
+    auto i = &ins[v];
+    auto r = Range.all(i.ty);
+    if (isConst(v)) return Range(sconstVal(v), sconstVal(v));
+    if (depth > 5 || isFloat(i.ty)) return r;
+    switch (i.op)
+    {
+        case Op.zext: case Op.sext:
+        {
+            const from = i.c == 8 ? Ty.i8 : i.c == 16 ? Ty.i16 : i.c == 32 ? Ty.i32 : Ty.i64;
+            if (from == Ty.i64) break;
+            const w = Range.all(cast(ubyte)from);
+            auto a = ins[resolve(i.a)].ty == from ? rangeOf(i.a, x, depth + 1) : w;
+            if (i.op == Op.sext || a.lo >= 0) r.meet(a);
+            else r.meet(Range(0, 2 * w.hi + 1));
+            break;
+        }
+        case Op.and:
+        {
+            const b = resolve(i.b);
+            if (isConst(b) && sconstVal(b) >= 0) r = Range(0, sconstVal(b));
+            break;
+        }
+        case Op.shr:
+        {
+            const b = resolve(i.b);
+            if (!isConst(b)) break;
+            const n = constVal(b), bits = 8 * tyBytes(i.ty);
+            if (n > 0 && n < bits) r = Range(0, cast(long)((bits == 64 ? ulong.max : (1UL << bits) - 1) >> n));
+            break;
+        }
+        case Op.add:
+        {
+            const b = resolve(i.b);
+            if (!isConst(b) || (i.ty != Ty.i32 && i.ty != Ty.i64)) break;
+            const k = sconstVal(b);
+            const a = rangeOf(i.a, x, depth + 1), w = r;
+            if (k >= 0 ? a.hi <= w.hi - k : a.lo >= w.lo - k)
+                r = Range(k < 0 || a.lo <= long.max - k ? a.lo + k : w.lo, k >= 0 || a.hi >= long.min - k ? a.hi + k : w.hi);
+            break;
+        }
+        case Op.phi:
+        {   // a loop counter that goes up: from what it starts with, as long as it does not wrap around
+            const h = blockOf[v];
+            if (i.b != 2 || B[h].loop != h) break;
+            uint start = none, inc = none, k = 0;
+            Range up = Range(long.min, long.min);
+            const at = i.a;
+            for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+            {
+                const u = resolve(phiops[at + k]), f = edges[e].from;
+                if (!B[f].reach) return r;
+                auto w = shownRange(u, h, f);
+                if (B[f].rpo >= B[h].rpo) inc = u;
+                else { start = u; w.meet(rangeOf(u, f, depth + 1)); up.lo = w.lo; }
+                if (w.hi > up.hi) up.hi = w.hi;
+            }
+            if (start == none || inc == none || ins[inc].op != Op.add || resolve(ins[inc].a) != v || !isConst(resolve(ins[inc].b))) break;
+            const step = sconstVal(resolve(ins[inc].b));
+            const all = r;
+            r.meet(shownRange(v, none, blockOf[inc]));      // (tested before it is counted up)
+            if (step <= 0 || (up.hi > all.hi - step && r.hi > all.hi - step)) { r = all; break; }
+            r = Range(up.lo, up.hi);
+            break;
+        }
+        default: break;
+    }
+    r.meet(shownRange(v, none, x));
+    return r;
+}
+
+/// Returns: 1 if the comparison c, made in block x, is true for all values its operands can have, -1 if it is
+/// false for all, 0 if that is not known
+private int rangeDecides(uint x, uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    const ty = ins[c].ty;
+    if (ty != Ty.i32 && ty != Ty.i64) return 0;
+    const a = rangeOf(ins[c].a, x, 0);
+    if (a == Range.all(ty)) return 0;
+    const b = rangeOf(ins[c].b, x, 0);
+    auto cond = cast(Cond)ins[c].c;
+    if (a.lo >= 0 && b.lo >= 0)
+        cond = cond == Cond.ult ? Cond.lt : cond == Cond.ule ? Cond.le : cond == Cond.ugt ? Cond.gt : cond == Cond.uge ? Cond.ge : cond;
+    static int less(Range p, Range q) { return p.hi < q.lo ? 1 : p.lo >= q.hi ? -1 : 0; }
+    switch (cond)
+    {
+        case Cond.lt: return less(a, b);
+        case Cond.ge: return -less(a, b);
+        case Cond.gt: return less(b, a);
+        case Cond.le: return -less(b, a);
+        case Cond.ne: return a.hi < b.lo || b.hi < a.lo ? 1 : 0;
+        case Cond.eq: return a.hi < b.lo || b.hi < a.lo ? -1 : 0;
+        default: return 0;
+    }
+}
+
 private bool thrCompare(ubyte ty, Cond c, ulong a, ulong b)
 {
     static ulong mask(ubyte ty, ulong u) { return ty == Ty.i8 ? u & 0xFF : ty == Ty.i16 ? u & 0xFFFF : ty == Ty.i32 ? u & 0xFFFF_FFFF : u; }
@@ -1508,6 +1664,7 @@ bool foldBranches()
             {
                 int rel = loopDecides(x, resolve(c));
                 if (rel == 0) rel = webDecides(resolve(c));
+                if (rel == 0) rel = rangeDecides(x, resolve(c));
                 if (rel) known = rel > 0;
             }
         }
