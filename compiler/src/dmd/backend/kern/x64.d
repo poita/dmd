@@ -110,10 +110,12 @@ void movImm(uint d, ulong v)
     if (cast(long)v == cast(int)v) { b8(0x48 | ((d & 8) ? 1 : 0)); b8(0xC7); b8(0xC0 | (d & 7)); b32(cast(uint)v); return; }
     b8(0x48 | ((d & 8) ? 1 : 0)); b8(0xB8 | (d & 7)); b64(v);
 }
-Mem slotMem(int slot) { return Mem(RSP, NOREG, 0, cast(int)(spillBase + slot * 8)); }
+__gshared bool wideFp;          // the function has 128-bit vectors: frame slots are 16 bytes
+Mem slotMem(int slot) { return Mem(RSP, NOREG, 0, cast(int)(spillBase + slot * (wideFp ? 16 : 8))); }
 void fmovRR(uint d, uint s) { if (d != s) rr(0, 0x0F28, false, d - 16, s - 16); }
-void fload(uint d, Mem m, ubyte ty) { rm(ty == Ty.f32 ? 0xF3 : 0xF2, 0x0F10, false, d - 16, m); }
-void fstore(Mem m, uint s, ubyte ty) { rm(ty == Ty.f32 ? 0xF3 : 0xF2, 0x0F11, false, s - 16, m); }
+uint fpfx(ubyte ty) { return ty == Ty.f32 ? 0xF3 : ty == Ty.v4 ? 0 : 0xF2; }      // movss, movups, movsd
+void fload(uint d, Mem m, ubyte ty) { rm(fpfx(ty), 0x0F10, false, d - 16, m); }
+void fstore(Mem m, uint s, ubyte ty) { rm(fpfx(ty), 0x0F11, false, s - 16, m); }
 /// An xmm register from the bits in a general register
 /// A general register from the bits in an xmm register
 void gpFromF(uint d, uint s) { rr(0x66, 0x0F7E, true, s - 16, d); }
@@ -172,7 +174,7 @@ uint fp(uint v, uint scratch)
 void storeHome(uint v)
 {
     const r = regOf[v];
-    if (r >= 16) fstore(slotMem(homeOf[v]), r, Ty.f64);
+    if (r >= 16) fstore(slotMem(homeOf[v]), r, ins[v].ty == Ty.v4 ? Ty.v4 : Ty.f64);
     else rm(0, 0x89, true, r, slotMem(homeOf[v]));
 }
 void afterIns(uint v, uint p)
@@ -185,7 +187,7 @@ void afterIns(uint v, uint p)
         const w = reloadVals[k];
         if (regOf[w] == NOREG || pos[w] >= p || p >= iend[w]) continue;
         const r = regOf[w];
-        if (r >= 16) fload(r, slotMem(homeOf[w]), Ty.f64);
+        if (r >= 16) fload(r, slotMem(homeOf[w]), ins[w].ty == Ty.v4 ? Ty.v4 : Ty.f64);
         else rm(0, 0x8B, true, r, slotMem(homeOf[w]));
     }
 }
@@ -519,10 +521,97 @@ void epilogue()
     b8(0xC3);
 }
 
+/// An instruction on 128-bit vectors of 4 lanes (see vec.d), with SSE2. Nothing says the addresses are aligned.
+void emitVec(uint v)
+{
+    auto i = &ins[v];
+    // 0F opc /r on xmm registers
+    void op2(uint pfx, uint opc, uint d, uint s) { rr(pfx, 0x0F00 | opc, false, d - 16, s - 16); }
+    void splat(uint d, uint s) { op2(0x66, 0x70, d, s); b8(0); }        // pshufd d, s, 0
+    switch (i.op)
+    {
+    case Op.load:
+    {
+        const d = dst(v);
+        fload(d, addrMem(i.a, cast(int)i.c), Ty.v4);
+        finish(v, d); return;
+    }
+    case Op.store:
+    {
+        const s = fp(i.b, X15);
+        fstore(addrMem(i.a, cast(int)i.c), s, Ty.v4);
+        return;
+    }
+    case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv:
+    {
+        static immutable ubyte[4] opc = [0x58, 0x5C, 0x59, 0x5E];
+        const o = opc[i.op - Op.fadd];
+        const d = dst(v);
+        const a = fp(i.a, X14), b = fp(i.b, X15);
+        if (d == b && d != a)
+        {
+            if (i.op == Op.fadd || i.op == Op.fmul) op2(0, o, d, a);
+            else { fmovRR(X14, a); op2(0, o, X14, b); fmovRR(d, X14); }
+        }
+        else { fmovRR(d, a); op2(0, o, d, b); }
+        finish(v, d); return;
+    }
+    case Op.fneg: case Op.fabs:
+    {
+        const d = dst(v); const a = fp(i.a, X14);
+        op2(0x66, 0x76, X15, X15);                                      // pcmpeqd: all ones
+        op2(0x66, 0x72, i.op == Op.fneg ? 16 + 6 : 16 + 2, X15);        // pslld 31: the signs; psrld 1: all but the signs
+        b8(i.op == Op.fneg ? 31 : 1);
+        fmovRR(d, a);
+        op2(0, i.op == Op.fneg ? 0x57 : 0x54, d, X15);                  // xorps, andps
+        finish(v, d); return;
+    }
+    case Op.fsqrt: case Op.i2f:
+    {
+        const d = dst(v); const a = fp(i.a, X14);
+        op2(0, i.op == Op.fsqrt ? 0x51 : 0x5B, d, a);                   // sqrtps, cvtdq2ps
+        finish(v, d); return;
+    }
+    case Op.f2i:
+    {
+        const d = dst(v);
+        if (!(i.c & 2)) { op2(0xF3, 0x5B, d, fp(i.a, X14)); finish(v, d); return; }     // cvttps2dq
+        // round down: where the truncated value is above, add the -1 the comparison gives (not for a NaN)
+        const a = fp(i.a, d);
+        const kept = d != X14;
+        op2(0xF3, 0x5B, X15, a);
+        if (!kept) fstore(slotMem(slotOf[v]), X15, Ty.v4);              // v lives in the frame: only two registers here
+        const f = kept ? X14 : X15;
+        op2(0, 0x5B, f, X15);
+        fmovRR(d, a);
+        op2(0, 0xC2, d, f); b8(1);                                      // cmpltps d, f
+        if (!kept) fload(X15, slotMem(slotOf[v]), Ty.v4);
+        op2(0x66, 0xFE, d, X15);                                        // paddd
+        finish(v, d); return;
+    }
+    case Op.vdup:
+    {
+        const d = dst(v);
+        const x = i.a;
+        if (isConst(x))
+        {
+            const bits = cast(uint)constVal(x);
+            if (bits == 0) { op2(0, 0x57, d, d); finish(v, d); return; }
+            movImm(RAX, bits); fFromGp(d, RAX, Ty.f32); splat(d, d);
+        }
+        else if (isFloatVal(x)) splat(d, fp(x, X14));
+        else { fFromGp(d, gp(x, RAX), Ty.f32); splat(d, d); }
+        finish(v, d); return;
+    }
+    default: assert(0);
+    }
+}
+
 void emitIns(uint v)
 {
     auto i = &ins[v];
     const ty = i.ty;
+    if (ty == Ty.v4) { emitVec(v); return; }
     const w = ty == Ty.i64;
     switch (i.op)
     {
@@ -722,8 +811,18 @@ void emitIns(uint v)
     }
     case Op.f2i:
     {
-        const d = dst(v); const a = fp(i.a, X15);
-        rr(i.c ? 0xF3 : 0xF2, 0x0F2C, w, d, a - 16);
+        const d = dst(v); const a = fp(i.a, X14);
+        const pfx = (i.c & 1) ? 0xF3 : 0xF2;
+        rr(pfx, 0x0F2C, w, d, a - 16);
+        if (i.c & 2)
+        {   // round down: one less if the truncated value is above (not if a is a NaN)
+            rr(0, 0x0F57, false, X15 - 16, X15 - 16);
+            rr(pfx, 0x0F2A, w, X15 - 16, d);
+            rr((i.c & 1) ? 0 : 0x66, 0x0F2E, false, X15 - 16, a - 16);     // ucomis
+            b8(0x0F); b8(0x97); b8(0xC2);                                   // seta dl
+            rr(0, 0x0FB6, false, RDX, RDX);                                 // movzx edx, dl
+            rr(0, 0x29, w, RDX, d);                                         // sub d, rdx
+        }
         finish(v, d); return;
     }
     case Op.f2u:
@@ -855,7 +954,7 @@ void emit()
         if (!fo.size) off += 8;
     }
     spillBase = off;
-    off += nSpill * 8;
+    off += nSpill * (wideFp ? 16 : 8);
     npush = popcntU(usedCallee);
     if (hasCalls || align16)
     {
@@ -1057,6 +1156,10 @@ public void x64Generate(Symbol* sfunc)
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
     gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
     fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
+    wideFp = false;
+    import dmd.backend.kern.vec : vectorised;
+    if (vectorised)     // (only the vectoriser makes v4 values)
+        foreach (v; 0 .. ins.n) if (ins[v].ty == Ty.v4 && (ins[v].fl & Flive)) { wideFp = true; break; }
     import dmd.backend.kern.ssa : SubTime;
     { auto t = SubTime(4); layout(); callsLeft(); }
     { auto t = SubTime(5); liveness(); }
