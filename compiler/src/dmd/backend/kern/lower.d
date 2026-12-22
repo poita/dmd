@@ -3500,7 +3500,7 @@ private uint pObjOf(uint v, ref int off)
     int extra = 0;
     if (i.op == Op.add && i.ty == Ty.i64 && isConst(resolve(i.b)))
     {   // an address inside the object (of a member, kept in a register)
-        const c = sconstVal(resolve(i.b));
+        const c = sconstVal(resolve(i.b), Ty.i64);
         if (c != cast(int)c || c < 0) return none;
         extra = cast(int)c;
         i = &ins[resolve(i.a)];

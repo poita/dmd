@@ -441,7 +441,7 @@ JC emitCmp(uint v, bool forBranch)
     if (narrow && (signed || !zeroExtended(i.a, i.ty))) a = extNarrow(a, i.ty, signed, TA);
     if (isConst(i.b))
     {
-        long c = sconstVal(i.b);
+        long c = sconstVal(i.b, i.ty);
         if (c == 0 && forBranch && useTbz && !narrow && (cond == Cond.lt || cond == Cond.ge))
             return JC(cond == Cond.ge ? 3 : 4, 0, cast(ubyte)a, w, w ? 63 : 31);
         if (narrow && !signed) c &= i.ty == Ty.i8 ? 0xFF : 0xFFFF;
@@ -1192,7 +1192,7 @@ void emitIns(uint v)
         const a = gp(i.a, TA);
         if (isConst(i.b))
         {
-            const c = sconstVal(i.b);
+            const c = sconstVal(i.b, i.ty);
             if (i.op == Op.add || i.op == Op.sub)
             {
                 const ac = i.op == Op.add ? c : -c;

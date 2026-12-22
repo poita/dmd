@@ -313,9 +313,9 @@ JC emitCmp(uint v)
     if (memOp(i.a))
     {   // cmp [mem], imm or reg
         auto m = loadMem(i.a);
-        if (isConst(i.b) && sconstVal(i.b) == cast(int)sconstVal(i.b))
+        if (isConst(i.b) && sconstVal(i.b, i.ty) == cast(int)sconstVal(i.b, i.ty))
         {
-            const c = cast(int)sconstVal(i.b);
+            const c = cast(int)sconstVal(i.b, i.ty);
             if (c >= -128 && c <= 127) rmImm(0, 0x83, w, 7, m, c, 1); else rmImm(0, 0x81, w, 7, m, c, 4);
             return jc;
         }
@@ -340,7 +340,7 @@ JC emitCmp(uint v)
     const pfx = i.ty == Ty.i16 ? 0x66 : 0;
     if (isConst(i.b))
     {
-        const c = sconstVal(i.b);
+        const c = sconstVal(i.b, i.ty);
         if (c == 0 && i.ty >= Ty.i32) { rr(0, 0x85, w, a, a); return jc; }
         if (i.ty == Ty.i8) { rr(0, 0x80, false, 7, a, true); b8(cast(uint)c); return jc; }
         if (c == cast(int)c)
@@ -904,9 +904,9 @@ void emitIns(uint v)
         static immutable ubyte[6] ext = [0, 5, 0, 4, 1, 6];
         const k = i.op - Op.add;
         const d = dst(v);
-        if (isConst(i.b) && sconstVal(i.b) == cast(int)sconstVal(i.b))
+        if (isConst(i.b) && sconstVal(i.b, i.ty) == cast(int)sconstVal(i.b, i.ty))
         {
-            const c = cast(int)sconstVal(i.b);
+            const c = cast(int)sconstVal(i.b, i.ty);
             const a = gp(i.a, RAX);
             if (i.op == Op.add && d != a) { rm(0, 0x8D, w, d, Mem(cast(ubyte)a, NOREG, 0, c)); finish(v, d); return; }
             movRR(d, a, w);
@@ -941,9 +941,9 @@ void emitIns(uint v)
     case Op.mul:
     {
         const d = dst(v);
-        if (isConst(i.b) && sconstVal(i.b) == cast(int)sconstVal(i.b))
+        if (isConst(i.b) && sconstVal(i.b, i.ty) == cast(int)sconstVal(i.b, i.ty))
         {
-            const c = cast(int)sconstVal(i.b);
+            const c = cast(int)sconstVal(i.b, i.ty);
             const a = gp(i.a, RAX);
             if (!mulBySmall(d, a, c, w)) { rr(0, 0x69, w, d, a); b32(c); }
             finish(v, d); return;
@@ -1210,10 +1210,10 @@ void emitIns(uint v)
     {
         const val = i.b;
         if (isFloat(ty) && !(isConst(val) && ty == Ty.f32)) { const s = fp(val, X15); fstore(addrMem(i.a, cast(int)i.c), s, ty); return; }
-        if (isConst(val) && sconstVal(val) == cast(int)sconstVal(val))
+        if (isConst(val) && sconstVal(val, ty) == cast(int)sconstVal(val, ty))
         {
             auto m = addrMem(i.a, cast(int)i.c);
-            const c = cast(uint)sconstVal(val);
+            const c = cast(uint)sconstVal(val, ty);
             if (ty == Ty.i8) rmImm(0, 0xC6, false, 0, m, c, 1);
             else if (ty == Ty.i16) rmImm(0x66, 0xC7, false, 0, m, c, 2);
             else rmImm(0, 0xC7, w, 0, m, c, 4);

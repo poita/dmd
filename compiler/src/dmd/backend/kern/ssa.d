@@ -337,6 +337,14 @@ long sconstVal(uint v)
     switch (ins[v].ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
 }
 
+/// What the constant v is to an operation on the type ty, sign-extended. One of a narrower type is what its register
+/// holds, the upper bits clear: the zero-extension of a value that turned out to be constant may be gone already.
+long sconstVal(uint v, ubyte ty)
+{
+    const u = constVal(v);
+    switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return ins[v].ty == Ty.i32 ? cast(uint)u : cast(long)u; }
+}
+
 private uint bsfU(ulong v) { import core.bitop : bsf; return bsf(v); }
 
 /// Binary integer operation with folding and algebraic simplification
@@ -810,7 +818,7 @@ struct Addr { uint base; int off; }
 Addr splitAddr(uint a)
 {
     const i = &ins[a];
-    if (i.op == Op.add && isConst(i.b)) { const c = sconstVal(i.b); if (c == cast(int)c) return Addr(i.a, cast(int)c); }
+    if (i.op == Op.add && isConst(i.b)) { const c = sconstVal(i.b, i.ty); if (c == cast(int)c) return Addr(i.a, cast(int)c); }
     return Addr(a, 0);
 }
 uint joinAddr(Addr a) { return a.off ? binop(Op.add, Ty.i64, a.base, konst(Ty.i64, cast(ulong)cast(long)a.off)) : a.base; }
@@ -2240,7 +2248,7 @@ private bool floorOf(ubyte ty, uint vt, uint vf, uint c, out uint xr, out uint i
         fi.ty != ins[x].ty || (t.c & 1) != (fi.ty == Ty.f32)) return false;
     auto si = &ins[sv];
     if (si.ty != ty || resolve(si.a) != tv || !isConst(resolve(si.b))) return false;
-    const k = sconstVal(resolve(si.b));
+    const k = sconstVal(resolve(si.b), ty);
     if (!(si.op == Op.sub && k == 1) && !(si.op == Op.add && k == -1)) return false;
     xr = x; isf = t.c & 1;
     return true;
