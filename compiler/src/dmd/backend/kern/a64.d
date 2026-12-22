@@ -1679,7 +1679,7 @@ public void a64Generate(Symbol* sfunc)
     gpReloadOk = a64CallerSaved & ~3u; fpReloadOk = a64FpCallerSaved & ~0xFu;    // (not x0, x1, v0..v3: call results)
     fuseLoads = false;
     fuseIndexOffs = false;
-    fuseTests = true;
+    fuseTests = true; fuseBits = true;
     { import core.stdc.stdlib : getenv; fuseExtIndex = !getenv("DMD_KERN_NOEXTIDX"); }
     { import core.stdc.stdlib : getenv; fuseMulAdd = !getenv("DMD_KERN_NOMADD"); }
     code.n = 0;

@@ -3181,7 +3181,7 @@ private void kernSetup(Symbol* sfunc)
     regLim = a64 ? 64 : 32;
     __gshared int noFloor = -1;
     if (noFloor < 0) noFloor = getenv("DMD_KERN_NOFLOOR") !is null;
-    haveSel = a64; haveSelF = a64; haveFloorConv = !noFloor;
+    haveSel = true; haveSelF = a64; haveFloorConv = !noFloor;
     cgstate.AArch64 = a64;      // the functions shared with the code generator that deal with calling conventions look at it
     if (a64 ? config.objfmt != OBJ_ELF && config.objfmt != OBJ_MACH : !I64 || config.objfmt != OBJ_ELF) bail("target");
     else if (sfunc.ty() & mTYnaked) bail("naked");

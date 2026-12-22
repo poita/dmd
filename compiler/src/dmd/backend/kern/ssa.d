@@ -1905,13 +1905,13 @@ bool ifConvert()
         for (uint steps = 0; ; steps++)
         {
             auto b = &B[a];
-            if (b.term != Term.jmp || b.npred != 1 || hasPhi(a) || (b.hoistHead != none && !haveSelF) || a == x || steps > 3) return none;
+            if (b.term != Term.jmp || b.npred != 1 || hasPhi(a) || (b.hoistHead != none && !haveSel) || a == x || steps > 3) return none;
             // (what an earlier if-conversion put at the end of the block: selects and what they need)
             for (uint h = b.hoistHead; h != none; h = hoistNext[h])
             {
                 const op = ins[h].op;
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
-                const hok = op == Op.sel || op == Op.fcmp || op == Op.cmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul ||
+                const hok = op == Op.sel || op == Op.cmp || (haveSelF && (op == Op.fcmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul)) ||
                     (op >= Op.add && op <= Op.zext && op != Op.mul && op != Op.umulh && op != Op.smulh && op != Op.bsf && op != Op.bsr);
                 if (!hok || ++n > max) return none;
             }
@@ -1922,7 +1922,7 @@ bool ifConvert()
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
                 if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
                 // (and with selects of floating point values, the cheap float operations: an absolute value, a difference)
-                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul || op == Op.fcmp || op == Op.sel);
+                const fok = op == Op.sel || (haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul || op == Op.fcmp));
                 if (!fok && (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr)) return none;
                 if (++n > max) return none;
             }
@@ -2197,6 +2197,15 @@ private void canonical(uint v)
     if (i.op < Op.add || i.op > Op.ror || isFloat(i.ty) || i.ty == Ty.none) return;
     const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
     if (commut && isConst(i.a) && !isConst(i.b)) { const t = i.a; i.a = i.b; i.b = t; }
+    if (i.op == Op.and && i.ty >= Ty.i32 && isConst(i.b))
+    {   // bits the mask leaves are those from before an extension
+        const j = &ins[i.a];
+        if ((j.op == Op.zext || j.op == Op.sext) && j.c < 64 && !isConst(j.a))
+        {
+            const ulong m = i.ty == Ty.i32 ? cast(uint)constVal(i.b) : constVal(i.b);
+            if (m < (1UL << j.c) && (i.ty == Ty.i32 || m <= uint.max)) i.a = resolve(j.a);
+        }
+    }
     if (i.op == Op.mul && isConst(i.b) && !isConst(i.a))
     {
         const bits = 8u << (i.ty & 3);
@@ -2207,6 +2216,45 @@ private void canonical(uint v)
             i = &ins[v];
             i.op = Op.shl; i.b = k;
         }
+    }
+}
+
+/// An upper bound of what the register with the integer value v holds, all of its 64 bits, as far as is known
+private ulong regMax(uint v, uint depth = 0)
+{
+    const i = &ins[v];
+    if (isFloatVal(v) || i.ty == Ty.none) return ulong.max;
+    const ulong tmax = i.ty == Ty.i32 ? uint.max : ulong.max;       // (an operation on 32 bits clears the rest)
+    switch (i.op)
+    {
+        case Op.konst: return i.ty == Ty.i64 || (constVal(v) >> 32) == 0 ? constVal(v) : ulong.max;
+        case Op.load: return i.ty == Ty.i8 ? 0xFF : i.ty == Ty.i16 ? 0xFFFF : tmax;
+        case Op.cmp: case Op.fcmp: return 1;
+        case Op.zext: return i.c < 64 ? (1UL << i.c) - 1 : ulong.max;
+        case Op.sext:
+        {
+            if (i.ty < Ty.i32) return ulong.max;
+            const m = depth < 4 ? regMax(i.a, depth + 1) : ulong.max;
+            return i.c < 64 && m < (1UL << (i.c - 1)) ? m : tmax;
+        }
+        case Op.and:
+        {
+            if (i.ty < Ty.i32) return ulong.max;
+            ulong m = isConst(i.b) ? constVal(i.b) & tmax : tmax;
+            if (depth < 4) { const n = regMax(i.a, depth + 1); if (n < m) m = n; }
+            return m;
+        }
+        case Op.shr:
+        {
+            if (i.ty < Ty.i32 || !isConst(i.b)) return i.ty < Ty.i32 ? ulong.max : tmax;
+            ulong m = tmax;
+            if (depth < 4) { const n = regMax(i.a, depth + 1); if (n < m) m = n; }
+            const k = constVal(i.b) & 0xFF;
+            return k < (i.ty == Ty.i32 ? 32 : 64) ? m >> k : tmax;
+        }
+        case Op.add: case Op.sub: case Op.mul: case Op.or: case Op.xor: case Op.shl: case Op.sar: case Op.neg: case Op.not_:
+            return i.ty == Ty.i32 ? tmax : ulong.max;
+        default: return ulong.max;
     }
 }
 
@@ -2237,6 +2285,7 @@ private uint foldedValue(uint v)
         if (cb)
         {
             const y = constVal(b) & mask;
+            if (op == Op.and && ty >= Ty.i32 && (y & (y + 1)) == 0 && regMax(a) <= y) return a;      // the bits are clear already
             if (y == 0) return op == Op.mul || op == Op.and ? konst(ty, 0) : a;
             if (y == 1 && op == Op.mul) return a;
             if (y == mask && op == Op.and) return a;
@@ -2260,7 +2309,11 @@ private uint foldedValue(uint v)
         return isConst(a) && isConst(b) ? konst(ty, cast(uint)constVal(a) | constVal(b) << 32) : none;
     }
     if (op == Op.sext || op == Op.zext)
-        return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
+    {
+        if (isConst(a)) return ext(op, ty, a, ins[v].c);
+        const c = ins[v].c;
+        return c < 64 && ty >= Ty.i32 && regMax(a) < (1UL << (op == Op.zext ? c : c - 1)) ? a : none;
+    }
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))
     {
         const r = cmpop(cast(Cond)ins[v].c, ty, a, b);

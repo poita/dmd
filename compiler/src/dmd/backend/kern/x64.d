@@ -19,7 +19,8 @@ import dmd.backend.code;
 import dmd.backend.global;
 import dmd.backend.obj;
 import dmd.backend.symbol;
-import dmd.backend.ty : mTYvolatile;
+import dmd.backend.dout : out_readonly_sym;
+import dmd.backend.ty : mTYvolatile, TYfloat, TYdouble;
 import dmd.backend.x86.code_x86 : CF;
 import dmd.backend.x86.cgcod : cgstate;
 import dmd.backend.dwarfdbginf : dwarf_CFA_set_loc, dwarf_CFA_set_reg_offset, dwarf_CFA_offset;
@@ -42,7 +43,8 @@ enum X14 = 30, X15 = 31;
 struct Reloc { uint at; void* sym; int addend; ubyte kind; ubyte trail; }   // kind 0: call, 1: rip-relative data
 /// A jump to resolve: `at` is the position of its 32 bit displacement
 struct Fix { uint at; uint tgt; ubyte kind; }
-enum : ubyte { FixJmp = 1, FixLocal = 2, FixJpSkip = 4, FixShort = 8 }    // jmp not jcc; tgt is a code position, not a block; follows a `jp` over it
+enum : ubyte { FixJmp = 1, FixLocal = 2, FixJpSkip = 4, FixShort = 8, FixRip = 16 }    // jmp not jcc; tgt is a code position, not a block; follows a `jp` over it
+struct SwEntry { uint table, tgt; bool local; }    // table: the first entry of its table
 struct Cfa { uint at; ubyte reg; }  // after the instruction ending at `at`: reg pushed, or (NOREG) the frame allocated
 
 __gshared
@@ -50,6 +52,8 @@ __gshared
     Vec!Fix fixups;
     Vec!uint cutSum;         // resolveJumps: bytes cut before each jump
     Vec!Reloc relocs;
+    Vec!SwEntry swTab;       // entries of the jump tables, which follow the code
+    Vec!uint swOrder;
     Vec!Cfa cfas;
 }
 
@@ -103,9 +107,10 @@ void rmImm(uint pfx, uint opc, bool w, uint reg, Mem m, uint imm, uint nimm)
 }
 
 void movRR(uint d, uint s, bool w = true) { if (d != s) rr(0, 0x89, w, s, d); }
+__gshared bool keepFlags;       // the flags are in use: constants are made without changing them
 void movImm(uint d, ulong v)
 {
-    if (v == 0) { rr(0, 0x31, false, d, d); return; }
+    if (v == 0 && !keepFlags) { rr(0, 0x31, false, d, d); return; }
     if (v <= 0xFFFF_FFFF) { if (d & 8) b8(0x41); b8(0xB8 | (d & 7)); b32(cast(uint)v); return; }
     if (cast(long)v == cast(int)v) { b8(0x48 | ((d & 8) ? 1 : 0)); b8(0xC7); b8(0xC0 | (d & 7)); b32(cast(uint)v); return; }
     b8(0x48 | ((d & 8) ? 1 : 0)); b8(0xB8 | (d & 7)); b64(v);
@@ -163,7 +168,7 @@ uint fp(uint v, uint scratch)
     if (i.op == Op.konst)
     {
         if (constVal(v) == 0) { rr(0, 0x0F57, false, scratch - 16, scratch - 16); return scratch; }
-        movImm(RAX, constVal(v)); fFromGp(scratch, RAX, i.ty); return scratch;
+        fload(scratch, constMem(v), i.ty); return scratch;
     }
     if (regOf[v] != NOREG) return regOf[v];
     fload(scratch, slotMem(slotOf[v]), i.ty);
@@ -209,7 +214,8 @@ Mem addrMem(uint base, int off)
     if (i.op == Op.add && (i.fl & Ffused))
     {
         Mem m; m.disp = off;
-        m.base = cast(ubyte)gp(i.a, RCX);
+        if (ins[i.a].op == Op.frameaddr) { m = frameMem(ins[i.a].c, cast(int)ins[i.a].a + off); assert(m.base == RSP); }
+        else m.base = cast(ubyte)gp(i.a, RCX);
         auto j = &ins[i.b];
         if (j.op == Op.shl && (j.fl & Ffused)) { m.index = cast(ubyte)gp(j.a, RDX); m.scale = cast(ubyte)constVal(j.b); }
         else m.index = cast(ubyte)gp(i.b, RDX);
@@ -219,8 +225,15 @@ Mem addrMem(uint base, int off)
     return Mem(cast(ubyte)gp(base, RCX), NOREG, 0, off);
 }
 
-bool memOp(uint v) { return ins[v].op == Op.load && (ins[v].fl & Ffused); }
-Mem loadMem(uint v) { return addrMem(ins[v].a, cast(int)ins[v].c); }
+/// Can v be the memory operand of the instruction using it: a load made part of it, or a floating point constant?
+bool memOp(uint v) { return (ins[v].op == Op.load && (ins[v].fl & Ffused)) || (ins[v].op == Op.konst && isFloat(ins[v].ty) && constVal(v) != 0); }
+Mem loadMem(uint v) { return ins[v].op == Op.konst ? constMem(v) : addrMem(ins[v].a, cast(int)ins[v].c); }
+/// A floating point constant in memory
+Mem constMem(uint v)
+{
+    ulong x = constVal(v);
+    return Mem(NOREG, NOREG, 0, 0, ins[v].ty == Ty.f32 ? out_readonly_sym(TYfloat, (cast(void*)&x)[0 .. 4]) : out_readonly_sym(TYdouble, (cast(void*)&x)[0 .. 8]));
+}
 bool usesReg(ref Mem m, uint r) { return m.base == r || m.index == r; }
 
 immutable ubyte[10] ccTab = [0x4, 0x5, 0xC, 0xE, 0xF, 0xD, 0x2, 0x6, 0x7, 0x3];
@@ -237,8 +250,9 @@ JC emitCmp(uint v)
     {
         const c = cast(Cond)(i.c & 15);
         const swap = c == Cond.lt || c == Cond.le;
-        const a = fp(swap ? i.b : i.a, X14), b = fp(swap ? i.a : i.b, X15);
-        rr(i.ty == Ty.f64 ? 0x66 : 0, 0x0F2E, false, a - 16, b - 16);       // ucomis
+        const a = fp(swap ? i.b : i.a, X14), y = swap ? i.a : i.b;
+        if (ins[y].op == Op.konst && constVal(y)) rm(i.ty == Ty.f64 ? 0x66 : 0, 0x0F2E, false, a - 16, constMem(y));
+        else rr(i.ty == Ty.f64 ? 0x66 : 0, 0x0F2E, false, a - 16, fp(y, X15) - 16);       // ucomis
         JC j;
         final switch (c)
         {
@@ -262,6 +276,19 @@ JC emitCmp(uint v)
             return jc;
         }
         rm(0, 0x39, w, gp(i.b, R11), m);
+        return jc;
+    }
+    if (ins[i.a].op == Op.and && (ins[i.a].fl & Ffused))
+    {   // (x & y) compared with 0
+        auto n = &ins[i.a];
+        const x = gp(n.a, RAX);
+        if (isConst(n.b))
+        {
+            const y = i.ty == Ty.i64 ? constVal(n.b) : cast(uint)constVal(n.b);
+            if (y <= 0x7F) { rr(0, 0xF6, false, 0, x, true); b8(cast(uint)y); return jc; }          // test r8, imm8 (the sign bit is not looked at)
+            if (y <= 0x7FFF_FFFF || (!w && y <= 0xFFFF_FFFF)) { rr(0, 0xF7, false, 0, x); b32(cast(uint)y); return jc; }
+        }
+        rr(0, 0x85, w, gp(n.b, R11), x);
         return jc;
     }
     if (memOp(i.b)) { const a = gp(i.a, RAX); rm(0, 0x3B, w, a, loadMem(i.b)); return jc; }
@@ -433,11 +460,28 @@ void patchHere()
     npatch = 0;
 }
 
+/// The entries of the jump tables: the distances of the targets from the table
+void writeTables(scope uint delegate(uint) nothrow adj)
+{
+    if (!swTab.n) return;
+    const at0 = code.n - swTab.n * 4;
+    foreach (k; 0 .. swTab.n)
+    {
+        const e = swTab[k];
+        *cast(int*)(code.p + at0 + k * 4) = cast(int)(adj(e.local ? e.tgt : blockLabel[e.tgt]) - (at0 + e.table * 4));
+    }
+}
+
 /// Resolve the jumps, in their short forms where the targets are near
 void resolveJumps()
 {
+    // room for the jump tables
+    if (code.n + swTab.n * 4 + 8 > code.cap) code.grow(code.n + swTab.n * 4 + 8);
+    const tables = code.n;
+    code.n += swTab.n * 4;
     const n = fixups.n;
     if (!n) return;
+    foreach (ref f; fixups[]) if (f.kind & FixRip) f.tgt = tables + f.tgt * 4;
     uint total = 0;
     cutSum.setLen(n + 1);
     foreach (k; 0 .. n)
@@ -448,6 +492,7 @@ void resolveJumps()
         const long d = cast(long)t - (f.at + 4);
         const len = (f.kind & FixJmp) ? 3 : 4;
         // other jumps getting shorter only brings the target nearer
+        if (f.kind & FixRip) continue;
         if (d >= 0 ? d <= 127 : d + len >= -128) { f.kind |= FixShort; total += len; }
     }
     cutSum[n] = total;
@@ -458,6 +503,7 @@ void resolveJumps()
             const f = fixups[k];
             *cast(int*)(code.p + f.at) = cast(int)(((f.kind & FixLocal) ? f.tgt : blockLabel[f.tgt]) - (f.at + 4));
         }
+        writeTables((uint x) => x);
         return;
     }
     // position x after the bytes cut before it are gone
@@ -502,6 +548,54 @@ void resolveJumps()
     }
     memmove(code.p + dst, code.p + src, code.n - src);
     code.n -= total;
+    writeTables(&adj);
+}
+
+/// The switch that ends block bi as a jump through a table, if its cases are dense enough
+bool jumpTable(uint bi, uint next)
+{
+    auto blk = &B[bi];
+    const ncase = blk.s1 - 1;
+    if (ncase < 5) return false;
+    long lo = long.max, hi = long.min;
+    foreach (k; 1 .. ncase + 1) { const x = swval[blk.s0 + k]; if (x < lo) lo = x; if (x > hi) hi = x; }
+    const ulong range = cast(ulong)(hi - lo) + 1;
+    if (range == 0 || range > 4UL * ncase || range > 2048 || lo != cast(int)lo || -lo != cast(int)-lo) return false;
+    const dflt = swsucc[blk.s0];
+    const r = gp(blk.cond, RAX);
+    uint idx = r;
+    if (lo) { rm(0, 0x8D, true, RAX, Mem(cast(ubyte)r, NOREG, 0, cast(int)-lo)); idx = RAX; }
+    if (range <= 128) { rr(0, 0x83, true, 7, idx); b8(cast(uint)(range - 1)); } else { rr(0, 0x81, true, 7, idx); b32(cast(uint)(range - 1)); }
+    b8(0x0F); b8(0x87);                                 // ja default
+    const toDflt = fixups.push(Fix(code.n, thread(dflt), 0)); b32(0);
+    b8(0x4C); b8(0x8D); b8(0x1D); fixups.push(Fix(code.n, swTab.n, FixRip | FixLocal)); b32(0);     // lea r11, [rip + table]
+    b8(0x49); if (idx & 8) { code[code.n - 1] = 0x4B; }
+    b8(0x63); b8(0x04); b8(0x80 | ((idx & 7) << 3) | 3);    // movsxd rax, dword ptr [r11 + idx * 4]
+    rr(0, 0x01, true, R11, RAX);                        // add rax, r11
+    b8(0xFF); b8(0xE0);                                 // jmp rax
+    const table = swTab.n;
+    foreach (k; 0 .. cast(uint)range) swTab.push(SwEntry(table, dflt, false));
+    foreach (k; 1 .. ncase + 1) swTab[table + cast(uint)(swval[blk.s0 + k] - lo)].tgt = swsucc[blk.s0 + k];
+    // the edges with moves go through stubs, one for each target
+    foreach (k; table .. swTab.n)
+    {
+        if (swTab[k].local) continue;
+        const t = swTab[k].tgt;
+        if (!hasPhiMoves(bi, t)) { swTab[k].tgt = thread(t); swTab[k].local = false; continue; }
+        if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
+        const at = code.n;
+        foreach (j; k .. swTab.n) if (!swTab[j].local && swTab[j].tgt == t) { swTab[j].tgt = at; swTab[j].local = true; }
+        if (t == dflt) { fixups[toDflt].tgt = at; fixups[toDflt].kind = FixLocal; }
+        phiMoves(bi, t);
+        jmpTo(t);
+    }
+    if (!(fixups[toDflt].kind & FixLocal) && hasPhiMoves(bi, dflt))
+    {
+        fixups[toDflt].tgt = code.n; fixups[toDflt].kind = FixLocal;
+        phiMoves(bi, dflt);
+        jmpTo(dflt);
+    }
+    return true;
 }
 
 void addSp(uint n, bool sub)
@@ -715,6 +809,31 @@ void emitIns(uint v)
             case 2: b8(0x0F); b8(0x9A); b8(0xC0); b8(0x0F); b8(0x95); b8(0xC2); b8(0x08); b8(0xD0); break;  // setp al; setne dl; or al,dl
         }
         const d = dst(v); rr(0, 0x0FB6, false, d, RAX, true);
+        finish(v, d); return;
+    }
+    case Op.sel:
+    {
+        // the condition first; then the values, which are made without changing the flags
+        JC jc;
+        const c = i.c;
+        if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && (ins[c].fl & Ffused)) jc = emitCmp(c);
+        else { const r = gp(c, RAX); rr(0, 0x85, false, r, r); jc = JC(0, 0x5); }
+        keepFlags = true;
+        const d = dst(v);
+        uint x = i.a, y = i.b;          // d = x, then y where jc does not hold
+        if (jc.kind == 2 || (jc.kind == 0 && !isVirtual(ins[y].op) && regOf[y] == d)) { x = i.b; y = i.a; } else jc = jcNot(jc);
+        uint yr = isVirtual(ins[y].op) || regOf[y] == NOREG ? NOREG : regOf[y];
+        if (yr == d) { movRR(R11, yr, w); yr = R11; }
+        movRR(d, gp(x, d), w);
+        if (yr == NOREG && isVirtual(ins[y].op)) yr = gp(y, R11);
+        void cmov(uint cc)
+        {
+            if (yr != NOREG) rr(0, 0x0F40 | cc, w, d, yr);
+            else rm(0, 0x0F40 | cc, w, d, slotMem(slotOf[y]));
+        }
+        if (jc.kind == 0) cmov(jc.cc);
+        else { cmov(0x5); cmov(0xA); }       // not equal, or unordered
+        keepFlags = false;
         finish(v, d); return;
     }
     case Op.umulh: case Op.smulh:
@@ -995,7 +1114,7 @@ void emit()
     frameAnchorOff = anchor;
     debugLocs();
     lineRecs.n = 0; lastLine = 0; endLine = 0;
-    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; ehSites.n = 0;
+    code.n = 0; relocs.n = 0; fixups.n = 0; moves.n = 0; cfas.n = 0; npatch = 0; swTab.n = 0; ehSites.n = 0;
     if (code.cap < 4096) code.grow(4096);
     for (uint m = usedCallee & 0xFFFF; m; m &= m - 1)
     {
@@ -1107,6 +1226,7 @@ void emit()
             }
             case Term.sw:
             {
+                if (jumpTable(bi, next)) break;
                 // compare chain; edges with phi moves go through stubs
                 const r = gp(blk.cond, RAX);
                 movRR(RAX, r);
@@ -1115,7 +1235,8 @@ void emit()
                 foreach (k; 0 .. ncase)
                 {
                     const cv = swval[blk.s0 + 1 + k];
-                    if (cv == cast(int)cv) { b8(0x48); b8(0x3D); b32(cast(uint)cv); } else { movImm(R11, cv); rr(0, 0x39, true, R11, RAX); }
+                    if (cv == cast(byte)cv) { rr(0, 0x83, true, 7, RAX); b8(cast(uint)cv); }
+                    else if (cv == cast(int)cv) { b8(0x48); b8(0x3D); b32(cast(uint)cv); } else { movImm(R11, cv); rr(0, 0x39, true, R11, RAX); }
                     const t = swsucc[blk.s0 + 1 + k];
                     if (hasPhiMoves(bi, t))
                     {   // jne over the moves and the jump
@@ -1175,7 +1296,7 @@ public void x64Generate(Symbol* sfunc)
 {
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
     gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
-    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
     if (vectorised)     // (only the vectoriser makes v4 values)

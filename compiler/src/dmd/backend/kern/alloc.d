@@ -63,6 +63,7 @@ __gshared
     Vec!int homeOf;          // per instruction: the home slot of a value in such a register, else -1
     Vec!uint reloadVals;     // the values that have one
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
+    bool fuseBits;           // ... and by a branch on one bit of it (AArch64 tbz)
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
     bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
@@ -257,7 +258,7 @@ void layout()
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi) ins[c].fl |= Ffused;
             // a branch on one bit (x & 2^k) tests the bit
             auto a = &ins[c];
-            if (fuseTests && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
+            if (fuseBits && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
                 !(a.fl & (Fhoisted | Ffused)) && !isVirtual(ins[a.a].op))
             {
                 const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
@@ -271,14 +272,33 @@ void layout()
             if (c.op != Op.cmp || !(c.fl & Flive) || (c.fl & Fhoisted) || (c.c != Cond.eq && c.c != Cond.ne) || (c.ty != Ty.i32 && c.ty != Ty.i64)) continue;
             if (!isConst(c.b) || constVal(c.b) != 0) continue;
             auto a = &ins[c.a];
-            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
+            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && (isConst(a.b) || !fuseBits) && !isVirtual(ins[a.a].op) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
             {
                 a.fl |= Ffused;
+                if (!fuseBits) continue;
                 const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
                 if (m && !(m & (m - 1))) fuseBitShift(c.a, bi);
             }
         }
-        // a compare whose only use is a select is emitted with it
+        /* a compare whose only use is a select is emitted with it; one with a few such uses is
+         * emitted again for each: that is less than making it a value and testing that
+         */
+        if (blk.hoistHead != none)
+        {
+            uint nsel = 0;
+            for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+                if (ins[h].op == Op.sel && (ins[h].fl & Flive)) nsel++;
+            if (nsel > 1) for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+            {
+                if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
+                const c = ins[h].c;
+                if (ins[c].op != Op.cmp || uses[c] < 2 || uses[c] > 3 || (ins[c].fl & Ffused)) continue;
+                uint ns = 0;
+                for (uint k = blk.hoistHead; k != none; k = hoistNext[k])
+                    if (ins[k].op == Op.sel && (ins[k].fl & Flive) && ins[k].c == c && ins[k].a != c && ins[k].b != c) ns++;
+                if (ns == uses[c]) ins[c].fl |= Ffused;
+            }
+        }
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
         {
             if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
@@ -309,7 +329,7 @@ void layout()
             while (u < blk.last && skippable(u)) u++;
             if (u >= blk.last) continue;
             auto j = &ins[u];
-            if (j.fl & Fhoisted) continue;
+            if (j.fl & Fhoisted || (j.op == Op.and && (j.fl & Ffused))) continue;     // (tested later, by the compare)
             const isCmp = j.op == Op.cmp;
             if (isCmp && (j.fl & Ffused))
             {   // emitted with the branch: nothing may come in between
