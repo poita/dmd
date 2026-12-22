@@ -72,7 +72,7 @@ Cond condNot(Cond c) { static immutable Cond[10] t = [Cond.ne, Cond.eq, Cond.ge,
 Cond condSwap(Cond c) { static immutable Cond[10] t = [Cond.eq, Cond.ne, Cond.gt, Cond.ge, Cond.lt, Cond.le, Cond.ugt, Cond.uge, Cond.ult, Cond.ule]; return t[c]; }
 
 enum Ty : ubyte { i8, i16, i32, i64,
-    v4 = 5,             // AArch64: 128 bits, 4 lanes of 32 (floats or integers, as the operations say); a floating point register
+    v4 = 5,             // 128 bits, 4 lanes of 32 (floats or integers, as the operations say); a floating point register
     f32 = 6, f64 = 7, none = 15 }
 bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 
@@ -1768,28 +1768,36 @@ __gshared bool haveFloorConv;   // the target converts to an integer rounding to
 private void fuseFloor(uint p)
 {
     auto i = &ins[p];
-    const c = resolve(i.c);
-    auto ci = &ins[c];
-    if (ci.op != Op.fcmp || (i.ty != Ty.i32 && i.ty != Ty.i64)) return;
+    uint x, isf;
+    if (!floorOf(i.ty, i.a, i.b, i.c, x, isf)) return;
+    i.op = Op.f2i; i.a = x; i.b = 0; i.c = isf | 2;
+}
+
+/// Is c ? vt : vf, of type ty, such a fixed up truncation? Of x then, with isf as Op.f2i has it in c
+private bool floorOf(ubyte ty, uint vt, uint vf, uint c, out uint xr, out uint isf)
+{
+    auto ci = &ins[resolve(c)];
+    if (ci.op != Op.fcmp || (ty != Ty.i32 && ty != Ty.i64)) return false;
     uint f, x;
     switch (ci.c & 15)
     {
         case Cond.gt: f = resolve(ci.a); x = resolve(ci.b); break;
         case Cond.lt: x = resolve(ci.a); f = resolve(ci.b); break;
-        default: return;
+        default: return false;
     }
     const neg = (ci.c & condNeg) != 0;
-    const sv = resolve(neg ? i.b : i.a), tv = resolve(neg ? i.a : i.b);
+    const sv = resolve(neg ? vf : vt), tv = resolve(neg ? vt : vf);
     auto t = &ins[tv];
-    if (t.op != Op.f2i || t.ty != i.ty || (t.c & 2) || resolve(t.a) != x) return;
+    if (t.op != Op.f2i || t.ty != ty || (t.c & 2) || resolve(t.a) != x) return false;
     auto fi = &ins[f];
-    if (fi.op != Op.i2f || resolve(fi.a) != tv || fi.c != (i.ty == Ty.i64 ? 64 : 32) ||
-        fi.ty != ins[x].ty || (t.c & 1) != (fi.ty == Ty.f32)) return;
+    if (fi.op != Op.i2f || resolve(fi.a) != tv || fi.c != (ty == Ty.i64 ? 64 : 32) ||
+        fi.ty != ins[x].ty || (t.c & 1) != (fi.ty == Ty.f32)) return false;
     auto si = &ins[sv];
-    if (si.ty != i.ty || resolve(si.a) != tv || !isConst(resolve(si.b))) return;
+    if (si.ty != ty || resolve(si.a) != tv || !isConst(resolve(si.b))) return false;
     const k = sconstVal(resolve(si.b));
-    if (!(si.op == Op.sub && k == 1) && !(si.op == Op.add && k == -1)) return;
-    i.op = Op.f2i; i.a = x; i.b = 0; i.c = (t.c & 1) | 2;
+    if (!(si.op == Op.sub && k == 1) && !(si.op == Op.add && k == -1)) return false;
+    xr = x; isf = t.c & 1;
+    return true;
 }
 
 __gshared bool haveSel;         // the target has a conditional select for integers
@@ -1873,7 +1881,7 @@ private void checkCfg()
 
 bool ifConvert()
 {
-    if (!haveSel) return false;
+    if (!haveSel && !haveFloorConv) return false;       // (without a select, only for the conversions that round down)
     ifcDropped.n = 0;
     bool any = false;
     // an arm: a chain of blocks reached only from x that jump on and hold at most `max` cheap instructions.
@@ -1976,6 +1984,12 @@ bool ifConvert()
         }
         if (!ok || nphi == 0 || nphi > 2) continue;
         const c = xb.cond;
+        if (!haveSel)
+        {
+            uint p = jb.phiHead, x_, isf_;
+            while (ins[p].op != Op.phi) p = phiNext[p];
+            if (nphi != 1 || !floorOf(ins[p].ty, phiops[ins[p].a + kt], phiops[ins[p].a + kf], c, x_, isf_)) continue;
+        }
         if (pt != x) moveTo(t, pt, x);
         if (pf != x) moveTo(f, pf, x);
         for (uint p = jb.phiHead; p != none; p = phiNext[p])
