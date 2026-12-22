@@ -100,19 +100,24 @@ private bool carryLoop(uint h)
     return any;
 }
 
-/// Can the location be read before the loop, whether the loop does or not? It can if the start of the
-/// loop reads or writes there, or both what is before and what is behind it on the same page
+/* Can the location be read before the loop, whether the loop does or not? It can if on every way to
+ * the loop, or at its start, there is an access to it, or to both what is before and what is behind it
+ * on the same page, and no call since, which may have released the memory
+ */
 private bool readable(uint h, Loc l)
 {
+    if (ins[l.base].op == Op.frameaddr) return true;
     bool low = false, high = false;
     const end = cast(long)l.off + tyBytes(l.ty);
-    uint b = h;
-    foreach (steps; 0 .. 12)
+    uint b = h, budget = 40;
+    while (true)
     {
-        foreach (v; B[b].first .. B[b].last)
+        foreach_reverse (v; B[b].first .. B[b].last)
         {
             const op = ins[v].op;
-            if ((op != Op.load && op != Op.store) || blockOf[v] != b) continue;
+            if (blockOf[v] != b) continue;
+            if (op == Op.call) return false;
+            if (op != Op.load && op != Op.store) continue;
             const o = locOf(v);
             if (o.base != l.base || o.off - l.off > 2000 || l.off - o.off > 2000) continue;
             if (o.off <= l.off) low = true;
@@ -120,10 +125,18 @@ private bool readable(uint h, Loc l)
             if (low && high) return true;
         }
         const d = B[b].idom;
-        if (d == b || d == none) break;
+        if (d == b || d == none) return false;
+        // what can run between the two: the loop itself has no calls
+        const to = b == h || loopEnd[b] == none || B[b].loop != b ? B[b].rpo : loopEnd[b] + 1;
+        foreach (ri; B[d].rpo + 1 .. to)
+        {
+            if (budget-- == 0) return false;
+            const m = rpoList[ri];
+            foreach (v; B[m].first .. B[m].last) if (ins[v].op == Op.call) return false;
+        }
+        if (budget-- == 0) return false;
         b = d;
     }
-    return ins[l.base].op == Op.frameaddr;
 }
 
 private void carry(uint h, Loc l)
