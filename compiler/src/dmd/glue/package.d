@@ -1147,7 +1147,7 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
         if (isError(ti) || !ti.needsCodegen())
             return "instance not generated";
     }
-    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
+    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule() && !oneObject(g.getModule()))
         return "other module";   // only on Mach-O is every function a weak definition
     if (!(toSymbol(g).Sfunc.Fflags & Finline))
         return "not Finline";
@@ -1188,6 +1188,14 @@ private bool ownNestedCallees(FuncDeclaration g)
             return !bodyUsesOuterFrame(g);
     }
     return !usesOuterFrame(g);
+}
+
+/// Returns: true if module m is one of those compiled into the one object file being written, so that
+/// it does not matter while which of them a function of m is generated
+private bool oneObject(Module m)
+{
+    import dmd.parallel : inSplitWorker;
+    return m && m.isRoot() && driverParams.oneobj && !driverParams.lib && !inSplitWorker();
 }
 
 private bool inlineNoNested()
