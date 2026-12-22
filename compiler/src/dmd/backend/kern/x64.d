@@ -155,7 +155,7 @@ uint gp(uint v, uint scratch)
             rr(0, 0xC1, true, 4, scratch); b8(cast(uint)constVal(i.b));
             return scratch;
         }
-        rm(0, 0x8D, true, scratch, addrMem(v, 0));
+        rm(0, 0x8D, true, scratch, addrMem(v, 0, scratch));
         return scratch;
     }
     if (regOf[v] != NOREG) return regOf[v];
@@ -206,8 +206,10 @@ void finish(uint v, uint r)
     else rm(0, 0x89, true, r, slotMem(slotOf[v]));
 }
 
-Mem addrMem(uint base, int off)
+/// The memory operand for address `base` + off. What of it is not in a register is loaded into tmp.
+Mem addrMem(uint base, int off, uint tmp = R11)
 {
+    static bool inReg(uint v) { return !isVirtual(ins[v].op) && !(ins[v].fl & Ffused) && regOf[v] != NOREG; }
     auto i = &ins[base];
     if (i.op == Op.frameaddr) return frameMem(i.c, cast(int)i.a + off);
     if (i.op == Op.globaddr) return Mem(NOREG, NOREG, 0, cast(int)i.a + off, symOf(*i));
@@ -215,14 +217,29 @@ Mem addrMem(uint base, int off)
     {
         Mem m; m.disp = off;
         if (ins[i.a].op == Op.frameaddr) { m = frameMem(ins[i.a].c, cast(int)ins[i.a].a + off); assert(m.base == RSP); }
-        else m.base = cast(ubyte)gp(i.a, RCX);
+        else m.base = NOREG;
         auto j = &ins[i.b];
-        if (j.op == Op.shl && (j.fl & Ffused)) { m.index = cast(ubyte)gp(j.a, RDX); m.scale = cast(ubyte)constVal(j.b); }
-        else m.index = cast(ubyte)gp(i.b, RDX);
+        uint x = i.b;
+        if (j.op == Op.shl && (j.fl & Ffused)) { x = j.a; m.scale = cast(ubyte)constVal(j.b); }
+        if (m.base == NOREG)
+        {
+            if (!inReg(i.a) && !inReg(x))
+            {   // both have to be loaded, into the one register: their sum
+                const ab = !isVirtual(ins[i.a].op) && !(ins[i.a].fl & Ffused);
+                const first = ab ? x : i.a, y = ab ? i.a : x;
+                movRR(tmp, gp(first, tmp));
+                if (ab && m.scale) { rr(0, 0xC1, true, 4, tmp); b8(m.scale); }
+                assert(!isVirtual(ins[y].op) && !(ins[y].fl & Ffused));
+                foreach (k; 0 .. ab ? 1 : 1 << m.scale) rm(0, 0x03, true, tmp, slotMem(slotOf[y]));
+                return Mem(cast(ubyte)tmp, NOREG, 0, off);
+            }
+            m.base = cast(ubyte)gp(i.a, tmp);
+        }
+        m.index = cast(ubyte)gp(x, tmp);
         if (m.index == RSP) assert(0);
         return m;
     }
-    return Mem(cast(ubyte)gp(base, RCX), NOREG, 0, off);
+    return Mem(cast(ubyte)gp(base, tmp), NOREG, 0, off);
 }
 
 /// Can v be the memory operand of the instruction using it: a load made part of it, or a floating point constant?
@@ -275,7 +292,7 @@ JC emitCmp(uint v)
             if (c >= -128 && c <= 127) rmImm(0, 0x83, w, 7, m, c, 1); else rmImm(0, 0x81, w, 7, m, c, 4);
             return jc;
         }
-        rm(0, 0x39, w, gp(i.b, R11), m);
+        rm(0, 0x39, w, gp(i.b, RAX), m);
         return jc;
     }
     if (ins[i.a].op == Op.and && (ins[i.a].fl & Ffused))
@@ -938,8 +955,8 @@ void emitIns(uint v)
         final switch (jc.kind)
         {
             case 0: b8(0x0F); b8(0x90 | jc.cc); b8(0xC0); break;                                 // setcc al
-            case 1: b8(0x0F); b8(0x9B); b8(0xC0); b8(0x0F); b8(0x94); b8(0xC2); b8(0x20); b8(0xD0); break;  // setnp al; sete dl; and al,dl
-            case 2: b8(0x0F); b8(0x9A); b8(0xC0); b8(0x0F); b8(0x95); b8(0xC2); b8(0x08); b8(0xD0); break;  // setp al; setne dl; or al,dl
+            case 1: b8(0x0F); b8(0x9B); b8(0xC0); b8(0x41); b8(0x0F); b8(0x94); b8(0xC3); b8(0x44); b8(0x20); b8(0xD8); break;  // setnp al; sete r11b; and al,r11b
+            case 2: b8(0x0F); b8(0x9A); b8(0xC0); b8(0x41); b8(0x0F); b8(0x95); b8(0xC3); b8(0x44); b8(0x08); b8(0xD8); break;  // setp al; setne r11b; or al,r11b
         }
         const d = dst(v); rr(0, 0x0FB6, false, d, RAX, true);
         finish(v, d); return;
@@ -1037,10 +1054,10 @@ void emitIns(uint v)
     case Op.ipair:
     {
         const d = dst(v);
-        if (isFloatVal(i.b)) rr(0x66, 0x0F7E, false, fp(i.b, X15) - 16, RDX); else movRR(RDX, gp(i.b, RDX), false);     // movd
+        if (isFloatVal(i.b)) rr(0x66, 0x0F7E, false, fp(i.b, X15) - 16, R11); else movRR(R11, gp(i.b, R11), false);     // movd
         if (isFloatVal(i.a)) rr(0x66, 0x0F7E, false, fp(i.a, X15) - 16, RAX); else rr(0, 0x89, false, gp(i.a, RAX), RAX);
-        rr(0, 0xC1, true, 4, RDX); b8(32);
-        rr(0, 0x09, true, RDX, RAX);
+        rr(0, 0xC1, true, 4, R11); b8(32);
+        rr(0, 0x09, true, R11, RAX);
         movRR(d, RAX);
         finish(v, d); return;
     }
@@ -1088,10 +1105,10 @@ void emitIns(uint v)
         rr(pfx, 0x0F2A, true, d - 16, RAX);
         b8(0xEB); const j2 = code.n; b8(0);             // jmp L2
         code[j1] = cast(ubyte)(code.n - (j1 + 1));
-        movRR(RDX, RAX);
+        movRR(R11, RAX);
         rr(0, 0xD1, true, 5, RAX);                      // shr rax, 1
-        rr(0, 0x83, false, 4, RDX); b8(1);              // and edx, 1
-        rr(0, 0x09, true, RDX, RAX);                    // or rax, rdx
+        rr(0, 0x83, false, 4, R11); b8(1);              // and r11d, 1
+        rr(0, 0x09, true, R11, RAX);                    // or rax, r11
         rr(pfx, 0x0F2A, true, d - 16, RAX);
         rr(pfx, 0x0F58, false, d - 16, d - 16);         // add d, d
         code[j2] = cast(ubyte)(code.n - (j2 + 1));
@@ -1107,9 +1124,9 @@ void emitIns(uint v)
             rr(0, 0x0F57, false, X15 - 16, X15 - 16);
             rr(pfx, 0x0F2A, w, X15 - 16, d);
             rr((i.c & 1) ? 0 : 0x66, 0x0F2E, false, X15 - 16, a - 16);     // ucomis
-            b8(0x0F); b8(0x97); b8(0xC2);                                   // seta dl
-            rr(0, 0x0FB6, false, RDX, RDX);                                 // movzx edx, dl
-            rr(0, 0x29, w, RDX, d);                                         // sub d, rdx
+            b8(0x41); b8(0x0F); b8(0x97); b8(0xC3);                         // seta r11b
+            rr(0, 0x0FB6, false, R11, R11, true);                           // movzx r11d, r11b
+            rr(0, 0x29, w, R11, d);                                         // sub d, r11
         }
         finish(v, d); return;
     }
@@ -1199,14 +1216,32 @@ void emitIns(uint v)
     }
     case Op.memcpy:
     {
-        const s = gp(i.b, RCX), d = gp(i.a, RDX);
+        // (the address in rax if it is not in a register: what is copied then goes through r11 or the vector register)
+        uint s = gp(i.b, R11);
+        const d = gp(i.a, RAX);
+        const bool viaX = d == RAX;
+        Mem S(uint o) { return Mem(cast(ubyte)s, NOREG, 0, o); }
+        Mem D(uint o) { return Mem(cast(ubyte)d, NOREG, 0, o); }
         uint o = 0;
         // 16 bytes at a time through the scratch vector register: movups
         if (i.c >= 16)
-            for (; o + 16 <= i.c; o += 16) { rm(0, 0x0F10, false, X15 - 16, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x0F11, false, X15 - 16, Mem(cast(ubyte)d, NOREG, 0, o)); }
-        for (; o + 8 <= i.c; o += 8) { rm(0, 0x8B, true, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x89, true, RAX, Mem(cast(ubyte)d, NOREG, 0, o)); }
-        for (; o + 4 <= i.c; o += 4) { rm(0, 0x8B, false, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x89, false, RAX, Mem(cast(ubyte)d, NOREG, 0, o)); }
-        for (; o < i.c; o++) { rm(0, 0x0FB6, false, RAX, Mem(cast(ubyte)s, NOREG, 0, o)); rm(0, 0x88, false, RAX, Mem(cast(ubyte)d, NOREG, 0, o), true); }
+            for (; o + 16 <= i.c; o += 16) { rm(0, 0x0F10, false, X15 - 16, S(o)); rm(0, 0x0F11, false, X15 - 16, D(o)); }
+        for (; o + 8 <= i.c; o += 8)
+        {
+            if (viaX) { fload(X15, S(o), Ty.f64); fstore(D(o), X15, Ty.f64); }
+            else { rm(0, 0x8B, true, RAX, S(o)); rm(0, 0x89, true, RAX, D(o)); }
+        }
+        for (; o + 4 <= i.c; o += 4)
+        {
+            if (viaX) { fload(X15, S(o), Ty.f32); fstore(D(o), X15, Ty.f32); }
+            else { rm(0, 0x8B, false, RAX, S(o)); rm(0, 0x89, false, RAX, D(o)); }
+        }
+        const t = viaX ? R11 : RAX;
+        for (bool again; o < i.c; o++, again = true)
+        {
+            if (again && s == R11 && t == R11) s = gp(i.b, R11);
+            rm(0, 0x0FB6, false, t, S(o)); rm(0, 0x88, false, t, D(o), true);
+        }
         return;
     }
     case Op.trap: b8(0x0F); b8(0x0B); return;
@@ -1444,7 +1479,26 @@ void emit()
 public void x64Generate(Symbol* sfunc)
 {
     gpCallerSaved = x64CallerSaved; gpCalleeSaved = x64CalleeSaved;
-    gpReloadOk = x64CallerSaved; fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
+    // rcx and rdx are left to the instructions that need them, where there are any
+    bool rcx = true, rdx = true;
+    foreach (ref i; ins[])
+    {
+        if (!(i.fl & Flive)) continue;
+        switch (i.op)
+        {
+            case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror:
+                if (!isConst(i.b)) rcx = false;
+                break;
+            case Op.umulh: case Op.smulh: case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod: case Op.callhi: case Op.ehreg:
+                rdx = false;
+                break;
+            default: break;
+        }
+    }
+    foreach (ref b; B[]) if (b.reach && b.term == Term.inv) rdx = false;
+    if (rcx) gpCallerSaved |= 1 << RCX;
+    if (rdx) gpCallerSaved |= 1 << RDX;
+    gpReloadOk = gpCallerSaved & ~(1 << RDX); fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
     fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
