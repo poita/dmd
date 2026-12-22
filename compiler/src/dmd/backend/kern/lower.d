@@ -3275,7 +3275,11 @@ private bool kernFinish(Symbol* sfunc)
         if (!kernNoFold)
         {
             bool changed = foldBranches();
-            if (changed) { analyzeCfg(); cleanPhis(); resolveAll(); }
+            if (changed)
+            {   // (a block jumped over may be left with one value for what it tests)
+                analyzeCfg(); cleanPhis(); resolveAll();
+                if (foldBranches()) { analyzeCfg(); cleanPhis(); resolveAll(); }
+            }
             passTime(7);
             if (!kernNoSel && ifConvert()) { ifConvertedCfg(); resolveAll(); }
             passTime(8);

@@ -1436,7 +1436,7 @@ bool foldBranches()
         const c = blk.cond;
         int known = -1;
         if (isConst(c)) known = constVal(c) != 0;
-        else
+        else if ((known = thrEval(x, resolve(c), none, 0)) < 0)
         {
             uint child = x;
             foreach (step; 0 .. 16)
@@ -1491,13 +1491,15 @@ private int thrEval(uint y, uint v, uint p, ulong k)
     {
         switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
     }
+    // (or in the block before, if that is the only one)
+    const x = B[y].npred == 1 ? edges[B[y].predHead].from : none;
     bool val(uint w, out ulong r, int d)
     {
         if (d > 6) return false;
         if (w == p) { r = mask(ins[p].ty, k); return true; }
         if (isConst(w)) { r = constVal(w); return true; }
         auto i = &ins[w];
-        if (w < B[y].first || w >= B[y].last) return false;
+        if (p != none && (w < B[y].first || w >= B[y].last) && (x == none || w < B[x].first || w >= B[x].last)) return false;
         switch (i.op)
         {
             case Op.zext: case Op.sext:
@@ -1536,14 +1538,19 @@ private int thrEval(uint y, uint v, uint p, ulong k)
     return mask(ins[v].ty, r) != 0;
 }
 
-/// Does block x have only phis and copies, and nothing that the threading must keep?
+private bool thrPure(Op op)
+{
+    return op == Op.cmp || op == Op.zext || op == Op.sext || op == Op.and || op == Op.or || op == Op.xor;
+}
+
+/// Does block x have only phis, copies and what may compute a condition, and nothing that the threading must keep?
 private bool thrPassBlock(uint x)
 {
     auto blk = &B[x];
     if (blk.loop == x || x == entry || blk.hoistHead != none || blk.ghost != none || blk.term != Term.jmp)
         return false;
     foreach (v; blk.first .. blk.last)
-        if (ins[v].op > Op.globaddr) return false;
+        if (ins[v].op > Op.globaddr && !thrPure(ins[v].op)) return false;
     return true;
 }
 
@@ -1576,7 +1583,7 @@ private bool threadBranches()
         {
             const op = ins[v].op;
             if (op <= Op.globaddr) continue;
-            if (op != Op.cmp && op != Op.zext && op != Op.sext && op != Op.and && op != Op.or && op != Op.xor)
+            if (!thrPure(op))
             {
                 ok = false;
                 break;
