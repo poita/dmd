@@ -77,6 +77,16 @@ private void sliceStructs_Gather(ref const symtab_t symtab, SymInfo[] sia, const
                     if (sz == 2 * SLICESIZE && !tyfv(e.Ety) &&
                         tybasic(e.Ety) != TYreal && tybasic(e.Ety) != TYireal)
                     {
+                        if (SLICESIZE == 4 && config.fpxmmregs && tyxmmreg(e.Ety))
+                        {
+                            /* The whole variable as a double in an XMM register,
+                             * which can't be made of a pair of 32 bit registers:
+                             *   struct D { double x; }
+                             */
+                            if (log) printf(" [%d] can't because whole in XMM\n", cast(int)si);
+                            sia[si].canSlice = false;
+                            return;
+                        }
                         // Rewritten as OPpair later
                     }
                     else if (n != NOTSLICE)

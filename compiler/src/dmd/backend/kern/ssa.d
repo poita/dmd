@@ -20,6 +20,7 @@ module dmd.backend.kern.ssa;
 import core.stdc.stdlib : realloc, calloc;
 import core.stdc.string : memset;
 import dmd.backend.cc : Srcpos;
+import dmd.backend.kern.lower : a64, frameAnchor, frameObjs, outObj;
 
 nothrow:
 @nogc:
@@ -62,7 +63,15 @@ enum Op : ubyte
     tlsaddr,            // b,c = Symbol*: address of a thread local through __tls_get_addr
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
-    vdup,               // ty v4: a (a 32 bit value) in every lane
+    // 128 bits (see vec.d); there the operations above are done in each lane (shifts: c = count)
+    vdup,               // ty v4, v2: a in every lane
+    vlane,              // lane c of a
+    viota,              // the lanes of a plus 0, 1, ...
+    vcmp, vfcmp,        // c = Cond (| condNeg): all ones in the lanes where it is true
+    // the halves of 64 bits
+    fpair,              // x86-64, ty f64: the floats a (low half) and b
+    ipair,              // ty i64: the 32 bit integers or floats a (low half) and b
+    flow, fhigh,        // ty f32: the low and high half of a, an i64 or (x86-64) f64
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -72,15 +81,18 @@ Cond condNot(Cond c) { static immutable Cond[10] t = [Cond.ne, Cond.eq, Cond.ge,
 Cond condSwap(Cond c) { static immutable Cond[10] t = [Cond.eq, Cond.ne, Cond.gt, Cond.ge, Cond.lt, Cond.le, Cond.ugt, Cond.uge, Cond.ult, Cond.ule]; return t[c]; }
 
 enum Ty : ubyte { i8, i16, i32, i64,
+    v2 = 4,             // 128 bits, 2 lanes of 64
     v4 = 5,             // 128 bits, 4 lanes of 32 (floats or integers, as the operations say); a floating point register
     f32 = 6, f64 = 7, none = 15 }
+bool isVec(ubyte t) { return t == Ty.v4 || t == Ty.v2; }
 bool isFloat(ubyte t) { return (t & 4) != 0 && t != Ty.none; }
 
 /// Is the value of instruction v a floating point one? (a comparison has the type of its operands)
 bool isFloatVal(uint v) { return isFloat(ins[v].ty) && ins[v].op != Op.fcmp; }
 
 enum : ushort { Flive = 1, Fhoisted = 2, Ffused = 4, Fpinned = 8, Fnospill = 16,
-    Foffs = 32 }       // Foffs: an address that a load or store adds an offset to
+    Foffs = 32,             // an address that a load or store adds an offset to
+    Fvolatile = 64 }        // a store that has to be made
 
 struct Ins { Op op; ubyte ty; ushort fl; uint a, b, c; }   // 16 bytes
 
@@ -214,10 +226,11 @@ private ubyte opProp(Op op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
-        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair: case Op.vcmp: case Op.vfcmp:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
+        case Op.flow: case Op.fhigh: case Op.vlane: case Op.viota:
             return PPURE | PHOIST;
         case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
             return PB | PPURE;
@@ -322,6 +335,14 @@ long sconstVal(uint v)
 {
     const u = constVal(v);
     switch (ins[v].ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
+}
+
+/// What the constant v is to an operation on the type ty, sign-extended. One of a narrower type is what its register
+/// holds, the upper bits clear: the zero-extension of a value that turned out to be constant may be gone already.
+long sconstVal(uint v, ubyte ty)
+{
+    const u = constVal(v);
+    switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return ins[v].ty == Ty.i32 ? cast(uint)u : cast(long)u; }
 }
 
 private uint bsfU(ulong v) { import core.bitop : bsf; return bsf(v); }
@@ -797,7 +818,7 @@ struct Addr { uint base; int off; }
 Addr splitAddr(uint a)
 {
     const i = &ins[a];
-    if (i.op == Op.add && isConst(i.b)) { const c = sconstVal(i.b); if (c == cast(int)c) return Addr(i.a, cast(int)c); }
+    if (i.op == Op.add && isConst(i.b)) { const c = sconstVal(i.b, i.ty); if (c == cast(int)c) return Addr(i.a, cast(int)c); }
     return Addr(a, 0);
 }
 uint joinAddr(Addr a) { return a.off ? binop(Op.add, Ty.i64, a.base, konst(Ty.i64, cast(ulong)cast(long)a.off)) : a.base; }
@@ -848,6 +869,8 @@ void store(ubyte ty, Addr a, uint val)
 {
     const s = emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
     B[cur].memEpoch++;
+    // (room for the second half, should the variable stored to turn out to be two: promoteFrameObjects)
+    if ((ty == Ty.f64 && !a64) || (ty == Ty.i64 && ins[a.base].op == Op.frameaddr)) emitRaw(Op.nop, Ty.none, 0, 0, 0);
     if (storeEpoch.n <= s) { const n0 = storeEpoch.n; storeEpoch.setLen(s + 1); foreach (k; n0 .. s) storeEpoch[k] = none; }
     storeEpoch[s] = B[cur].memEpoch;
     // the stores before it that it cannot have overwritten still forward their values
@@ -1168,7 +1191,7 @@ const(ubyte)* tableBytes(uint g)
 uint tableLoad(uint v)
 {
     auto i = &ins[v];
-    if (i.ty == Ty.v4 || i.ty == Ty.none) return none;
+    if (i.ty == Ty.v4 || i.ty == Ty.v2 || i.ty == Ty.none) return none;
     const p = tableBytes(i.a);
     if (!p) return none;
     const long off = cast(long)cast(int)ins[i.a].a + cast(long)cast(int)i.c;
@@ -1184,7 +1207,95 @@ uint tyBytes(ubyte ty) { return ty == Ty.i8 ? 1 : ty == Ty.i16 ? 2 : (ty == Ty.i
 /// May the store k write what a load of `size` bytes at base + off reads?
 private bool storeClobbers(uint k, uint base, int off, uint size)
 {
-    return mayAlias(base, off, size, resolve(ins[k].a), cast(int)ins[k].c, tyBytes(ins[k].ty));
+    return overlap(base, off, size, resolve(ins[k].a), cast(int)ins[k].c, tyBytes(ins[k].ty));
+}
+
+/// Per frame object, from [1] on: 1 if its address is used for more than accessing it. [0]: so it may be for each of
+/// them. Empty: not looked at yet
+__gshared Vec!ubyte exposed;
+
+/// As mayAlias, but also tells an object of the frame of which only accesses use the address from what a pointer leads to
+bool overlap(uint base, long off, uint size, uint base2, long off2, uint size2) @nogc
+{
+    if (!mayAlias(base, off, size, base2, off2, size2)) return false;
+    if (base == base2) return true;
+    const r = rootOf(base), s = rootOf(base2);
+    const rf = ins[r].op == Op.frameaddr, sf = ins[s].op == Op.frameaddr;
+    if (rf && sf) return ins[r].c == ins[s].c;
+    if (!rf && !sf) return true;
+    return isExposed(ins[rf ? r : s].c);
+}
+
+private uint rootOf(uint v) @nogc
+{
+    v = resolve(v);
+    while (ins[v].op == Op.add)
+    {
+        const a = resolve(ins[v].a), b = resolve(ins[v].b);
+        if (ins[b].op == Op.frameaddr) return b;
+        if (ins[b].op == Op.add && ins[a].op != Op.frameaddr && rootOf(b) != b && ins[rootOf(b)].op == Op.frameaddr) return rootOf(b);
+        v = a;
+    }
+    return v;
+}
+
+/// Is the address of the frame object used for more than accessing it?
+private bool isExposed(uint obj) @nogc
+{
+    if (exposed.n == 0)
+    {
+        void use(uint v)
+        {
+            v = resolve(v);
+            foreach (n; 0 .. 8)
+            {
+                if (ins[v].op != Op.add) break;
+                const b = resolve(ins[v].b);
+                if (ins[b].op == Op.frameaddr) note(b);
+                v = resolve(ins[v].a);
+            }
+            if (ins[v].op == Op.add) exposed[0] = 1;            // (too long a sum)
+            note(v);
+        }
+        exposed.push(0);
+        foreach (ri; 0 .. rpoList.n)
+        {
+            auto b = &B[rpoList[ri]];
+            void one(uint v)
+            {
+                const i = &ins[v];
+                switch (i.op)
+                {
+                    case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap:
+                    case Op.add: case Op.load: case Op.memcpy: case Op.cmp: break;
+                    case Op.store: use(i.b); break;
+                    case Op.phi: foreach (k; 0 .. i.b) use(phiops[i.a + k]); break;
+                    case Op.call:
+                        for (uint k = 0; k < i.b; k += 2) use(args[i.a + k]);
+                        if (!calls[i.c].sym) use(calls[i.c].target);
+                        break;
+                    case Op.sel: use(i.a); use(i.b); break;
+                    default: use(i.a); if (hasB(i.op)) use(i.b); break;
+                }
+            }
+            for (uint p = b.phiHead; p != none; p = phiNext[p]) one(p);
+            for (uint h = b.hoistHead; h != none; h = hoistNext[h]) one(h);
+            foreach (v; b.first .. b.last) if (ins[v].op != Op.phi) one(v);
+            if (b.term == Term.retv) use(b.cond);
+            if (b.term == Term.retv && b.retHi != none) use(b.retHi);
+        }
+    }
+    return exposed[0] || (obj + 1 < exposed.n && exposed[obj + 1]);
+}
+
+private void note(uint v) @nogc
+{
+    if (ins[v].op != Op.frameaddr) return;
+    const obj = ins[v].c;
+    if (obj == outObj) return;
+    if (obj == frameAnchor || obj >= frameObjs.n || frameObjs[obj].pinned) { exposed[0] = 1; return; }       // (it leads to all others)
+    while (exposed.n < obj + 2) exposed.push(0);
+    exposed[obj + 1] = 1;
 }
 
 private __gshared Vec!uint dirtyBefore;     // per rpo index: number of earlier blocks that write memory
@@ -1270,7 +1381,11 @@ private int condRelation(uint d, uint c)
 {
     auto i = &ins[d], j = &ins[c];
     if (i.op != Op.cmp || j.op != Op.cmp || i.ty != j.ty) return 0;
-    CmpKey x = cmpKey(d), y = cmpKey(c);
+    return keyRelation(cmpKey(d), cmpKey(c));
+}
+
+private int keyRelation(CmpKey x, CmpKey y)
+{
     if (x.a == y.b && x.b == y.a && !y.bConst) { y.a = x.a; y.b = x.b; y.c = condSwap(y.c); }
     if (x.a != y.a) return 0;
     if (x.bConst != y.bConst || (x.bConst ? x.k != y.k : x.b != y.b)) return 0;
@@ -1279,14 +1394,337 @@ private int condRelation(uint d, uint c)
     return 0;
 }
 
+/// Returns: true if whoever comes to loop header h from its latch, for the k-th operands of the phis,
+/// has taken a branch in the loop that decides the test of the header so that the loop goes on (on: by s0)
+bool latchDecides(uint h, uint latch, uint k, bool on0)
+{
+    const c = resolve(B[h].cond);
+    if (c == none || ins[c].op != Op.cmp) return false;
+    const rel = edgeDecides(h, latch, k, c, true);
+    return rel != 0 && (rel > 0) == on0;
+}
+
+/// Returns: 1 if the comparison c, of phis of loop header h and values from outside the loop, is true
+/// for whoever comes to h from `from`, for the k-th operands of the phis, as a branch before has shown,
+/// -1 if it is false, 0 if that is not known. inLoop: `from` is in the loop.
+private int edgeDecides(uint h, uint from, uint k, uint c, bool inLoop)
+{
+    uint next(uint v)
+    {
+        if (v == none || isVirtual(ins[v].op)) return v;
+        if (ins[v].op == Op.phi && blockOf[v] == h) return resolve(phiops[ins[v].a + k]);
+        return blockOf[v] != h && dominates(blockOf[v], h) ? v : none;      // (another value each time around)
+    }
+    const ka = next(resolve(ins[c].a)), kb = next(resolve(ins[c].b));
+    if (ka == none || kb == none) return 0;
+    if (isConst(ka) && isConst(kb))
+    {
+        const r = thrCompare(ins[c].ty, cast(Cond)ins[c].c, constVal(ka), constVal(kb));
+        return r ? 1 : -1;
+    }
+    return edgeShows(h, from, cmpKeyOf(ka, kb, cast(Cond)ins[c].c), ins[c].ty, inLoop ? h : none);
+}
+
+/// Returns: 1 if the comparison y is true for whoever goes from block `from` to block h, as a branch
+/// before has shown, -1 if it is false, 0 if that is not known. Looks no further back than block `last`.
+private int edgeShows(uint h, uint from, CmpKey y, ubyte ty, uint last)
+{
+    uint child = h;
+    foreach (step; 0 .. 16)
+    {
+        const d = step == 0 ? from : B[child].idom;
+        if (d == child && step || d == none) break;
+        auto db = &B[d];
+        if (db.term == Term.br && db.s0 != db.s1 && (step == 0 || B[child].npred == 1))
+        {
+            const dc = resolve(db.cond);
+            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ty)
+            {
+                const rel = keyRelation(cmpKey(dc), y);
+                if (rel && (child == db.s0 || child == db.s1)) return child == db.s0 ? rel : -rel;
+            }
+        }
+        if (d == last) break;
+        child = d;
+    }
+    return 0;
+}
+
+/// Returns: 1 if the comparison c, made in a block x of a loop, is true however the loop is entered and
+/// gone around, -1 if it is always false, 0 if that is not known
+private int loopDecides(uint x, uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    const a = resolve(ins[c].a), b = resolve(ins[c].b);
+    const p = ins[a].op == Op.phi ? a : b;
+    if (ins[p].op != Op.phi) return 0;
+    const h = blockOf[p];
+    if (B[h].loop != h || !dominates(h, x)) return 0;
+    int all = 0;
+    uint k = 0;
+    for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+    {
+        const f = edges[e].from;
+        if (!B[f].reach) return 0;
+        const rel = edgeDecides(h, f, k, c, B[f].rpo >= B[h].rpo);
+        if (rel == 0 || (all && rel != all)) return 0;
+        all = rel;
+    }
+    return all;
+}
+
+/// Returns: 1 if the comparison c of a phi with a constant is true for all that the phi gets, over whatever
+/// other phis, -1 if it is always false, 0 if that is not known
+private int webDecides(uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    uint p = resolve(ins[c].a), kc = resolve(ins[c].b);
+    auto cond = cast(Cond)ins[c].c;
+    if (isConst(p)) { const t = p; p = kc; kc = t; cond = condSwap(cond); }
+    if (!isConst(kc) || ins[p].op != Op.phi) return 0;
+    const ty = ins[c].ty;
+    uint[16] web = void;
+    uint n = 1;
+    web[0] = p;
+    int all = 0;
+    for (uint w = 0; w < n; w++)
+    {
+        const q = web[w], b = blockOf[q];
+        uint k = 0;
+    edge:
+        for (uint e = B[b].predHead; e != none; e = edges[e].next, k++)
+        {
+            const u = resolve(phiops[ins[q].a + k]);
+            if (u == none) return 0;
+            int rel = 0;
+            if (isConst(u)) rel = thrCompare(ty, cond, constVal(u), constVal(kc)) ? 1 : -1;
+            else
+            {
+                foreach (x; web[0 .. n]) if (x == u) continue edge;
+                rel = edgeShows(b, edges[e].from, cmpKeyOf(u, kc, cond), ty, none);
+                if (rel == 0)
+                {
+                    if (ins[u].op != Op.phi || n == web.length) return 0;
+                    web[n++] = u;
+                    continue;
+                }
+            }
+            if (all && rel != all) return 0;
+            all = rel;
+        }
+    }
+    return all;
+}
+
+/// The values an integer can have, as a signed number
+private struct Range
+{
+    long lo, hi;
+nothrow @nogc:
+    static Range all(ubyte ty)
+    {
+        return ty == Ty.i8 ? Range(byte.min, byte.max) : ty == Ty.i16 ? Range(short.min, short.max) :
+               ty == Ty.i32 ? Range(int.min, int.max) : Range(long.min, long.max);
+    }
+    void meet(Range o) { if (o.lo > lo) lo = o.lo; if (o.hi < hi) hi = o.hi; }
+    bool within(Range o) { return lo >= o.lo && hi <= o.hi; }
+}
+
+/// The constant v as a signed number of type ty (it may be of a wider type, of which only that much is used)
+private long constAs(uint v, ubyte ty)
+{
+    const u = constVal(v);
+    return ty == Ty.i8 ? cast(byte)u : ty == Ty.i16 ? cast(short)u : ty == Ty.i32 ? cast(int)u : cast(long)u;
+}
+
+/// What branches taken by all that come from block `from` to block h (none: that are in `from`) show about v,
+/// from comparisons with constants
+private Range shownRange(uint v, uint h, uint from)
+{
+    auto r = Range.all(ins[v].ty);
+    uint child = h == none ? from : h;
+    foreach (step; 0 .. 8)
+    {
+        const d = step == 0 && h != none ? from : B[child].idom;
+        if (d == none || (d == child && (step || h == none))) break;
+        auto db = &B[d];
+        if (db.term == Term.br && db.s0 != db.s1 && (child == db.s0 || child == db.s1) && ((step == 0 && h != none) || B[child].npred == 1))
+        {
+            const dc = resolve(db.cond);
+            if (dc != none && ins[dc].op == Op.cmp && ins[dc].ty == ins[v].ty)
+            {
+                uint a = resolve(ins[dc].a), b = resolve(ins[dc].b);
+                auto c = cast(Cond)ins[dc].c;
+                if (isConst(a)) { const t = a; a = b; b = t; c = condSwap(c); }
+                if (a == v && isConst(b))
+                {
+                    if (child == db.s1) c = condNot(c);
+                    const k = constAs(b, ins[v].ty);
+                    switch (c)
+                    {
+                        case Cond.eq: r.meet(Range(k, k)); break;
+                        case Cond.lt: if (k != long.min) r.meet(Range(long.min, k - 1)); break;
+                        case Cond.le: r.meet(Range(long.min, k)); break;
+                        case Cond.gt: if (k != long.max) r.meet(Range(k + 1, long.max)); break;
+                        case Cond.ge: r.meet(Range(k, long.max)); break;
+                        case Cond.ult: if (k > 0) r.meet(Range(0, k - 1)); break;
+                        case Cond.ule: if (k >= 0) r.meet(Range(0, k)); break;
+                        default: break;
+                    }
+                }
+            }
+        }
+        child = d;
+    }
+    return r;
+}
+
+/// Does the operation that makes v tell something about its values (see rangeOf)?
+private bool tellsRange(uint v)
+{
+    switch (ins[v].op)
+    {
+        case Op.zext: case Op.sext: case Op.add: return true;
+        case Op.and: case Op.shr: return isConst(resolve(ins[v].b));
+        case Op.phi: return ins[v].b == 2 && B[blockOf[v]].loop == blockOf[v];
+        default: return false;
+    }
+}
+
+/// The values v, used as a number of type ty, can have in block x
+private Range rangeOf(uint v, ubyte ty, uint x, int depth)
+{
+    v = resolve(v);
+    auto i = &ins[v];
+    auto r = Range.all(i.ty);
+    if (isConst(v)) return Range(constAs(v, ty), constAs(v, ty));
+    if (i.ty != ty) return Range.all(ty);
+    if (depth > 5 || isFloat(ty)) return r;
+    switch (i.op)
+    {
+        case Op.zext: case Op.sext:
+        {
+            const from = i.c == 8 ? Ty.i8 : i.c == 16 ? Ty.i16 : i.c == 32 ? Ty.i32 : Ty.i64;
+            if (from == Ty.i64) break;
+            const w = Range.all(cast(ubyte)from);
+            auto a = rangeOf(i.a, cast(ubyte)from, x, depth + 1);
+            if (i.op == Op.sext || a.lo >= 0) r.meet(a);
+            else r.meet(Range(0, 2 * w.hi + 1));
+            break;
+        }
+        case Op.and:
+        {
+            const b = resolve(i.b);
+            if (isConst(b) && constAs(b, ty) >= 0) r = Range(0, constAs(b, ty));
+            break;
+        }
+        case Op.shr:
+        {
+            const b = resolve(i.b);
+            if (!isConst(b)) break;
+            const n = constVal(b), bits = 8 * tyBytes(i.ty);
+            if (n > 0 && n < bits) r = Range(0, cast(long)((bits == 64 ? ulong.max : (1UL << bits) - 1) >> n));
+            break;
+        }
+        case Op.add:
+        {
+            const b = resolve(i.b);
+            if (!isConst(b) || (i.ty != Ty.i32 && i.ty != Ty.i64)) break;
+            const k = constAs(b, ty);
+            const a = rangeOf(i.a, ty, x, depth + 1), w = r;
+            if (k >= 0 ? a.hi <= w.hi - k : a.lo >= w.lo - k)
+                r = Range(k < 0 || a.lo <= long.max - k ? a.lo + k : w.lo, k >= 0 || a.hi >= long.min - k ? a.hi + k : w.hi);
+            break;
+        }
+        case Op.phi:
+        {   // a loop counter that goes up: from what it starts with, as long as it does not wrap around
+            const h = blockOf[v];
+            if (i.b != 2 || B[h].loop != h) break;
+            uint start = none, inc = none, k = 0;
+            Range up = Range(long.min, long.min);
+            const at = i.a;
+            for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+            {
+                const u = resolve(phiops[at + k]), f = edges[e].from;
+                if (!B[f].reach) return r;
+                if (!isConst(u) && ins[u].ty != ty) return r;
+                auto w = isConst(u) ? Range.all(ty) : shownRange(u, h, f);
+                if (B[f].rpo >= B[h].rpo) inc = u;
+                else { start = u; w.meet(rangeOf(u, ty, f, depth + 1)); up.lo = w.lo; }
+                if (w.hi > up.hi) up.hi = w.hi;
+            }
+            if (start == none || inc == none || ins[inc].op != Op.add || ins[inc].ty != ty || resolve(ins[inc].a) != v || !isConst(resolve(ins[inc].b))) break;
+            const step = constAs(resolve(ins[inc].b), ty);
+            const all = r;
+            r.meet(shownRange(v, none, blockOf[inc]));      // (tested before it is counted up)
+            if (step <= 0 || (up.hi > all.hi - step && r.hi > all.hi - step)) { r = all; break; }
+            r = Range(up.lo, up.hi);
+            break;
+        }
+        default: break;
+    }
+    r.meet(shownRange(v, none, x));
+    return r;
+}
+
+/// Returns: 1 if the comparison c, made in block x, is true for all values its operands can have, -1 if it is
+/// false for all, 0 if that is not known
+private int rangeDecides(uint x, uint c)
+{
+    if (ins[c].op != Op.cmp) return 0;
+    const ty = ins[c].ty;
+    if (ty != Ty.i32 && ty != Ty.i64) return 0;
+    const a = rangeOf(ins[c].a, ty, x, 0);
+    if (a == Range.all(ty)) return 0;
+    const b = rangeOf(ins[c].b, ty, x, 0);
+    auto cond = cast(Cond)ins[c].c;
+    if (a.lo >= 0 && b.lo >= 0)
+        cond = cond == Cond.ult ? Cond.lt : cond == Cond.ule ? Cond.le : cond == Cond.ugt ? Cond.gt : cond == Cond.uge ? Cond.ge : cond;
+    static int less(Range p, Range q) { return p.hi < q.lo ? 1 : p.lo >= q.hi ? -1 : 0; }
+    switch (cond)
+    {
+        case Cond.lt: return less(a, b);
+        case Cond.ge: return -less(a, b);
+        case Cond.gt: return less(b, a);
+        case Cond.le: return -less(b, a);
+        case Cond.ne: return a.hi < b.lo || b.hi < a.lo ? 1 : 0;
+        case Cond.eq: return a.hi < b.lo || b.hi < a.lo ? -1 : 0;
+        default: return 0;
+    }
+}
+
+private bool thrCompare(ubyte ty, Cond c, ulong a, ulong b)
+{
+    static ulong mask(ubyte ty, ulong u) { return ty == Ty.i8 ? u & 0xFF : ty == Ty.i16 ? u & 0xFFFF : ty == Ty.i32 ? u & 0xFFFF_FFFF : u; }
+    static long sext(ubyte ty, ulong u)
+    {
+        switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
+    }
+    a = mask(ty, a); b = mask(ty, b);
+    const sa = sext(ty, a), sb = sext(ty, b);
+    final switch (c)
+    {
+        case Cond.eq: return a == b; case Cond.ne: return a != b;
+        case Cond.lt: return sa < sb; case Cond.le: return sa <= sb;
+        case Cond.gt: return sa > sb; case Cond.ge: return sa >= sb;
+        case Cond.ult: return a < b; case Cond.ule: return a <= b;
+        case Cond.ugt: return a > b; case Cond.uge: return a >= b;
+    }
+}
+
 private struct CmpKey { uint a, b; Cond c; bool bConst; long k; }
 
 /// A comparison with a constant on the right; unsigned tests against 0 and 1 that are
 /// really (in)equality with 0 become that
 private CmpKey cmpKey(uint v)
 {
+    return cmpKeyOf(resolve(ins[v].a), resolve(ins[v].b), cast(Cond)ins[v].c);
+}
+
+private CmpKey cmpKeyOf(uint a, uint b, Cond c)
+{
     CmpKey r;
-    r.a = resolve(ins[v].a); r.b = resolve(ins[v].b); r.c = cast(Cond)ins[v].c;
+    r.a = a; r.b = b; r.c = c;
     if (isConst(r.a) && !isConst(r.b)) { const t = r.a; r.a = r.b; r.b = t; r.c = condSwap(r.c); }
     if (isConst(r.b))
     {
@@ -1320,8 +1758,13 @@ bool foldBranches()
         const c = blk.cond;
         int known = -1;
         if (isConst(c)) known = constVal(c) != 0;
-        else
+        else if ((known = thrEval(x, resolve(c), none, 0)) < 0)
         {
+            // is there a hint at the values of what is compared? (its own operation, or a branch before on the same)
+            const ci = &ins[resolve(c)];
+            const isCmp = ci.op == Op.cmp;
+            const ca = isCmp ? resolve(ci.a) : none, cb = isCmp ? resolve(ci.b) : none;
+            bool hint = isCmp && (tellsRange(ca) || tellsRange(cb));
             uint child = x;
             foreach (step; 0 .. 16)
             {
@@ -1330,7 +1773,13 @@ bool foldBranches()
                 auto db = &B[d];
                 if (db.term == Term.br && db.s0 != db.s1 && B[child].npred == 1)
                 {
-                    const rel = db.cond == c ? 1 : condRelation(resolve(db.cond), c);
+                    const dc = resolve(db.cond);
+                    const rel = db.cond == c ? 1 : condRelation(dc, c);
+                    if (isCmp && !hint && ins[dc].op == Op.cmp)
+                    {
+                        const da = resolve(ins[dc].a), dd = resolve(ins[dc].b);
+                        hint = isConst(dd) ? da == ca || da == cb : isConst(da) && (dd == ca || dd == cb);
+                    }
                     if (rel != 0)
                     {
                         if (child == db.s0) { known = rel > 0; break; }
@@ -1338,6 +1787,13 @@ bool foldBranches()
                     }
                 }
                 child = d;
+            }
+            if (known < 0)
+            {
+                int rel = loopDecides(x, resolve(c));
+                if (rel == 0) rel = webDecides(resolve(c));
+                if (rel == 0 && hint) rel = rangeDecides(x, resolve(c));
+                if (rel) known = rel > 0;
             }
         }
         if (known < 0) continue;
@@ -1347,7 +1803,8 @@ bool foldBranches()
         removeEdge(x, dead);
         any = true;
     }
-    if (!kernNoThread && threadBranches()) any = true;
+    threadedLast = !kernNoThread && threadBranches();
+    if (threadedLast) any = true;
     return any;
 }
 
@@ -1362,6 +1819,7 @@ private __gshared
     Vec!uint thrOwned;      // the blocks whose values are marked in thrOwner
 }
 __gshared bool kernNoThread;
+__gshared bool threadedLast;            // did the last foldBranches() make jumps over blocks?
 
 /* Evaluate the condition v of block y, made of zext/sext/cmp/and/or/xor with constants of phi
  * p, for p = k. Returns: 0, 1, or -1 if it cannot be done.
@@ -1373,13 +1831,15 @@ private int thrEval(uint y, uint v, uint p, ulong k)
     {
         switch (ty) { case Ty.i8: return cast(byte)u; case Ty.i16: return cast(short)u; case Ty.i32: return cast(int)u; default: return cast(long)u; }
     }
+    // (or in the block before, if that is the only one)
+    const x = B[y].npred == 1 ? edges[B[y].predHead].from : none;
     bool val(uint w, out ulong r, int d)
     {
         if (d > 6) return false;
         if (w == p) { r = mask(ins[p].ty, k); return true; }
         if (isConst(w)) { r = constVal(w); return true; }
         auto i = &ins[w];
-        if (w < B[y].first || w >= B[y].last) return false;
+        if (p != none && (w < B[y].first || w >= B[y].last) && (x == none || w < B[x].first || w >= B[x].last)) return false;
         switch (i.op)
         {
             case Op.zext: case Op.sext:
@@ -1406,18 +1866,7 @@ private int thrEval(uint y, uint v, uint p, ulong k)
             {
                 ulong a, b;
                 if (!val(resolve(i.a), a, d + 1) || !val(resolve(i.b), b, d + 1)) return false;
-                a = mask(i.ty, a); b = mask(i.ty, b);
-                const sa = sext(i.ty, a), sb = sext(i.ty, b);
-                bool t;
-                final switch (cast(Cond)i.c)
-                {
-                    case Cond.eq: t = a == b; break; case Cond.ne: t = a != b; break;
-                    case Cond.lt: t = sa < sb; break; case Cond.le: t = sa <= sb; break;
-                    case Cond.gt: t = sa > sb; break; case Cond.ge: t = sa >= sb; break;
-                    case Cond.ult: t = a < b; break; case Cond.ule: t = a <= b; break;
-                    case Cond.ugt: t = a > b; break; case Cond.uge: t = a >= b; break;
-                }
-                r = t;
+                r = thrCompare(i.ty, cast(Cond)i.c, a, b);
                 return true;
             }
             default:
@@ -1429,14 +1878,19 @@ private int thrEval(uint y, uint v, uint p, ulong k)
     return mask(ins[v].ty, r) != 0;
 }
 
-/// Does block x have only phis and copies, and nothing that the threading must keep?
+private bool thrPure(Op op)
+{
+    return op == Op.cmp || op == Op.zext || op == Op.sext || op == Op.and || op == Op.or || op == Op.xor;
+}
+
+/// Does block x have only phis, copies and what may compute a condition, and nothing that the threading must keep?
 private bool thrPassBlock(uint x)
 {
     auto blk = &B[x];
     if (blk.loop == x || x == entry || blk.hoistHead != none || blk.ghost != none || blk.term != Term.jmp)
         return false;
     foreach (v; blk.first .. blk.last)
-        if (ins[v].op > Op.globaddr) return false;
+        if (ins[v].op > Op.globaddr && !thrPure(ins[v].op)) return false;
     return true;
 }
 
@@ -1469,7 +1923,7 @@ private bool threadBranches()
         {
             const op = ins[v].op;
             if (op <= Op.globaddr) continue;
-            if (op != Op.cmp && op != Op.zext && op != Op.sext && op != Op.and && op != Op.or && op != Op.xor)
+            if (!thrPure(op))
             {
                 ok = false;
                 break;
@@ -1794,7 +2248,7 @@ private bool floorOf(ubyte ty, uint vt, uint vf, uint c, out uint xr, out uint i
         fi.ty != ins[x].ty || (t.c & 1) != (fi.ty == Ty.f32)) return false;
     auto si = &ins[sv];
     if (si.ty != ty || resolve(si.a) != tv || !isConst(resolve(si.b))) return false;
-    const k = sconstVal(resolve(si.b));
+    const k = sconstVal(resolve(si.b), ty);
     if (!(si.op == Op.sub && k == 1) && !(si.op == Op.add && k == -1)) return false;
     xr = x; isf = t.c & 1;
     return true;
@@ -1898,13 +2352,13 @@ bool ifConvert()
         for (uint steps = 0; ; steps++)
         {
             auto b = &B[a];
-            if (b.term != Term.jmp || b.npred != 1 || hasPhi(a) || (b.hoistHead != none && !haveSelF) || a == x || steps > 3) return none;
+            if (b.term != Term.jmp || b.npred != 1 || hasPhi(a) || (b.hoistHead != none && !haveSel) || a == x || steps > 3) return none;
             // (what an earlier if-conversion put at the end of the block: selects and what they need)
             for (uint h = b.hoistHead; h != none; h = hoistNext[h])
             {
                 const op = ins[h].op;
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
-                const hok = op == Op.sel || op == Op.fcmp || op == Op.cmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul ||
+                const hok = op == Op.sel || op == Op.cmp || (haveSelF && (op == Op.fcmp || op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul)) ||
                     (op >= Op.add && op <= Op.zext && op != Op.mul && op != Op.umulh && op != Op.smulh && op != Op.bsf && op != Op.bsr);
                 if (!hok || ++n > max) return none;
             }
@@ -1915,7 +2369,7 @@ bool ifConvert()
                 if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
                 if (blockOf[v] != a || (i.fl & Fhoisted)) continue;     // moved out by the loop pass
                 // (and with selects of floating point values, the cheap float operations: an absolute value, a difference)
-                const fok = haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul || op == Op.fcmp || op == Op.sel);
+                const fok = op == Op.sel || (haveSelF && (op == Op.fneg || op == Op.fabs || op == Op.fadd || op == Op.fsub || op == Op.fmul || op == Op.fcmp));
                 if (!fok && (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr)) return none;
                 if (++n > max) return none;
             }
@@ -2042,7 +2496,7 @@ bool storedAsLoaded(uint val, ubyte ty)
 }
 
 /// Put the instructions made since there were n0 of them at the end of block b (as those moved out of loops are)
-private void appendHoisted(uint n0, uint b)
+void appendHoisted(uint n0, uint b)
 {
     hoistNext.setLen(ins.n + 64);
     foreach (v; n0 .. ins.n)
@@ -2057,14 +2511,15 @@ private void appendHoisted(uint n0, uint b)
 __gshared bool kernNoIv;
 
 /* Strength reduction: where a loop counts i up by a constant and uses i * C + x, with x from before
- * the loop, as an address (C not a scale that an addressing mode has), that address becomes a
+ * the loop, as an address (C a constant that is not a scale of an addressing mode, or any value from
+ * before the loop), that address becomes a
  * variable of the loop that is counted up by itself: p = i0 * C + x before the loop, p += C * step
  * where i is counted. Call before gvnLicm, on loops as analyzeCfg found them.
  */
 void reduceStrength()
 {
     if (kernNoIv) return;
-    struct Mul { uint v; ulong c; }
+    struct Mul { uint v; ulong c; uint m; }        // times the constant c, or if there is one the value m
     struct Made { uint m, x, p; }
     Mul[8] muls = void;
     Made[8] made = void;
@@ -2100,9 +2555,14 @@ void reduceStrength()
                         const y = constVal(resolve(i.b));
                         if (i.op == Op.shl ? (y > 3 && y < 32) : (y & (y - 1)) != 0)
                         {
-                            if (nmul < muls.length) muls[nmul++] = Mul(v, i.op == Op.shl ? 1UL << y : y);
+                            if (nmul < muls.length) muls[nmul++] = Mul(v, i.op == Op.shl ? 1UL << y : y, none);
                         }
                         continue;
+                    }
+                    if (i.op == Op.mul && nmul < muls.length)
+                    {
+                        const m = resolve(i.a) == ph ? resolve(i.b) : resolve(i.b) == ph ? resolve(i.a) : none;
+                        if (m != none && !isConst(m) && definedOutside(m, h)) { muls[nmul++] = Mul(v, 0, m); continue; }
                     }
                     if (i.op != Op.add || !nmul) continue;
                     const a = resolve(i.a), bb = resolve(i.b);
@@ -2118,12 +2578,13 @@ void reduceStrength()
                     if (p == none)
                     {
                         if (nmade == made.length) continue;
-                        const c = muls[k].c;
+                        const c = muls[k].c, m = muls[k].m;
                         const saveCur = cur;
                         // its value on entry, made before the loop
                         cur = pre;
                         uint n0 = ins.n;
-                        const e0 = binop(Op.add, Ty.i64, binop(Op.mul, Ty.i64, i0, konst(Ty.i64, c)), x);
+                        const e0 = binop(Op.add, Ty.i64, binop(Op.mul, Ty.i64, i0, m == none ? konst(Ty.i64, c) : m), x);
+                        const by = m == none ? konst(Ty.i64, c * step) : binop(Op.mul, Ty.i64, m, konst(Ty.i64, step));
                         appendHoisted(n0, pre);
                         // the phi, and its value the next time round, made where i is counted
                         cur = h;
@@ -2134,7 +2595,7 @@ void reduceStrength()
                         phiNext[p] = B[h].phiHead; B[h].phiHead = p;
                         cur = incBlk;
                         n0 = ins.n;
-                        const pn = emitRaw(Op.add, Ty.i64, p, konst(Ty.i64, c * step), 0);
+                        const pn = emitRaw(Op.add, Ty.i64, p, by, 0);
                         appendHoisted(n0, incBlk);
                         phiops[first + kEntry] = e0;
                         phiops[first + 1 - kEntry] = pn;
@@ -2161,7 +2622,7 @@ private bool loopKeeps(uint L, uint base, int off, uint size)
     {
         const b = rpoList[ri];
         auto blk = &B[b];
-        if (!blk.memEpoch) continue;
+        if (!blk.memEpoch || blk.term == Term.exit) continue;       // (a failed check does not go on)
         if (blk.last - blk.first > budget) return false;
         budget -= blk.last - blk.first;
         uint stores = 0;
@@ -2190,6 +2651,15 @@ private void canonical(uint v)
     if (i.op < Op.add || i.op > Op.ror || isFloat(i.ty) || i.ty == Ty.none) return;
     const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor;
     if (commut && isConst(i.a) && !isConst(i.b)) { const t = i.a; i.a = i.b; i.b = t; }
+    if (i.op == Op.and && i.ty >= Ty.i32 && isConst(i.b))
+    {   // bits the mask leaves are those from before an extension
+        const j = &ins[i.a];
+        if ((j.op == Op.zext || j.op == Op.sext) && j.c < 64 && !isConst(j.a))
+        {
+            const ulong m = i.ty == Ty.i32 ? cast(uint)constVal(i.b) : constVal(i.b);
+            if (m < (1UL << j.c) && (i.ty == Ty.i32 || m <= uint.max)) i.a = resolve(j.a);
+        }
+    }
     if (i.op == Op.mul && isConst(i.b) && !isConst(i.a))
     {
         const bits = 8u << (i.ty & 3);
@@ -2200,6 +2670,45 @@ private void canonical(uint v)
             i = &ins[v];
             i.op = Op.shl; i.b = k;
         }
+    }
+}
+
+/// An upper bound of what the register with the integer value v holds, all of its 64 bits, as far as is known
+private ulong regMax(uint v, uint depth = 0)
+{
+    const i = &ins[v];
+    if (isFloatVal(v) || i.ty == Ty.none) return ulong.max;
+    const ulong tmax = i.ty == Ty.i32 ? uint.max : ulong.max;       // (an operation on 32 bits clears the rest)
+    switch (i.op)
+    {
+        case Op.konst: return i.ty == Ty.i64 || (constVal(v) >> 32) == 0 ? constVal(v) : ulong.max;
+        case Op.load: return i.ty == Ty.i8 ? 0xFF : i.ty == Ty.i16 ? 0xFFFF : tmax;
+        case Op.cmp: case Op.fcmp: return 1;
+        case Op.zext: return i.c < 64 ? (1UL << i.c) - 1 : ulong.max;
+        case Op.sext:
+        {
+            if (i.ty < Ty.i32) return ulong.max;
+            const m = depth < 4 ? regMax(i.a, depth + 1) : ulong.max;
+            return i.c < 64 && m < (1UL << (i.c - 1)) ? m : tmax;
+        }
+        case Op.and:
+        {
+            if (i.ty < Ty.i32) return ulong.max;
+            ulong m = isConst(i.b) ? constVal(i.b) & tmax : tmax;
+            if (depth < 4) { const n = regMax(i.a, depth + 1); if (n < m) m = n; }
+            return m;
+        }
+        case Op.shr:
+        {
+            if (i.ty < Ty.i32 || !isConst(i.b)) return i.ty < Ty.i32 ? ulong.max : tmax;
+            ulong m = tmax;
+            if (depth < 4) { const n = regMax(i.a, depth + 1); if (n < m) m = n; }
+            const k = constVal(i.b) & 0xFF;
+            return k < (i.ty == Ty.i32 ? 32 : 64) ? m >> k : tmax;
+        }
+        case Op.add: case Op.sub: case Op.mul: case Op.or: case Op.xor: case Op.shl: case Op.sar: case Op.neg: case Op.not_:
+            return i.ty == Ty.i32 ? tmax : ulong.max;
+        default: return ulong.max;
     }
 }
 
@@ -2230,7 +2739,9 @@ private uint foldedValue(uint v)
         if (cb)
         {
             const y = constVal(b) & mask;
+            if (op == Op.and && ty >= Ty.i32 && (y & (y + 1)) == 0 && regMax(a) <= y) return a;      // the bits are clear already
             if (y == 0) return op == Op.mul || op == Op.and ? konst(ty, 0) : a;
+            if (op == Op.shr && y == 32 && ins[a].op == Op.ipair) { const h = resolve(ins[a].b); if (!isFloatVal(h) && regMax(h) <= uint.max) return h; }
             if (y == 1 && op == Op.mul) return a;
             if (y == mask && op == Op.and) return a;
             return none;
@@ -2242,8 +2753,32 @@ private uint foldedValue(uint v)
         return none;
     }
     if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
+    if (op == Op.flow || op == Op.fhigh)
+    {
+        if (ins[a].op == Op.fpair) return resolve(op == Op.flow ? ins[a].a : ins[a].b);
+        if (ins[a].op == Op.ipair) { const h = resolve(op == Op.flow ? ins[a].a : ins[a].b); return isFloatVal(h) ? h : none; }
+        return isConst(a) ? konst(ty, op == Op.flow ? cast(uint)constVal(a) : constVal(a) >> 32) : none;
+    }
+    if (op == Op.ipair)
+    {
+        if (isConst(a) && isConst(b)) return konst(ty, cast(uint)constVal(a) | constVal(b) << 32);
+        const x = &ins[a], y = &ins[b];
+        const src = resolve(x.a);
+        const lo = x.op == Op.flow || (x.op == Op.zext && x.c == 32), hi = y.op == Op.fhigh || (y.op == Op.shr && isConst(resolve(y.b)) && constVal(resolve(y.b)) == 32);
+        return lo && hi && src == resolve(y.a) && ins[src].ty == Ty.i64 ? src : none;
+    }
+    if (op == Op.fpair)
+    {
+        if (ins[a].op == Op.flow && ins[b].op == Op.fhigh && resolve(ins[a].a) == resolve(ins[b].a)) return resolve(ins[a].a);
+        return isConst(a) && isConst(b) ? konst(ty, cast(uint)constVal(a) | constVal(b) << 32) : none;
+    }
     if (op == Op.sext || op == Op.zext)
-        return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
+    {
+        if (isConst(a)) return ext(op, ty, a, ins[v].c);
+        const c = ins[v].c;
+        if (op == Op.zext && c == 32 && ins[a].op == Op.ipair) { const h = resolve(ins[a].a); return !isFloatVal(h) && regMax(h) <= uint.max ? h : none; }
+        return c < 64 && ty >= Ty.i32 && regMax(a) < (1UL << (op == Op.zext ? c : c - 1)) ? a : none;
+    }
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))
     {
         const r = cmpop(cast(Cond)ins[v].c, ty, a, b);
@@ -2372,8 +2907,12 @@ void gvnLicm()
                         break;
                     }
                 }
-                const L = alwaysRun[bi];
-                if (i.op == Op.load && L != none && definedOutside(i.a, L) && loopKeeps(L, i.a, cast(int)i.c, tyBytes(i.ty)))
+                import dmd.backend.kern.mem : Loc, readable;
+                const always = alwaysRun[bi];
+                const L = always != none || kernNoLoadHoist ? always : blk.loop;
+                if (i.op == Op.load && L != none && preheader[L] != none && !(i.fl & Fvolatile) && definedOutside(i.a, L) &&
+                    loopKeeps(L, i.a, cast(int)i.c, tyBytes(i.ty)) &&
+                    (always != none || readable(L, Loc(i.a, cast(int)i.c, i.ty))))
                 {
                     const target = preheader[L];
                     i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;

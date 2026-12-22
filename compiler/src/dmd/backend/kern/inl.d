@@ -92,6 +92,7 @@ __gshared
     private Vec!uint num;           // per instruction of the function: its number in the body, or none
     private Vec!uint vmap;          // per instruction of the body: the value in the function inlined into
     private Vec!uint bmap;
+    private Vec!uint lows;      // parameters that are the first of two floats in a register
     private Vec!uint omap;
     private Vec!uint tmp, tmp2;
     private Vec!uint chain, heads, eoff;
@@ -422,7 +423,7 @@ private bool fits(uint v, ubyte ty)
     if (isFloat(ty)) return isFloatVal(v) && i.ty == ty;
     if (isFloatVal(v)) return false;
     if (i.op == Op.cmp || i.op == Op.fcmp) return true;     // 0 or 1
-    return tyBytes(i.ty) >= tyBytes(ty);
+    return tyBytes(i.ty) >= tyBytes(ty) || i.op == Op.load;     // (a load clears the rest of the register: what extends it is left out)
 }
 
 /**
@@ -523,6 +524,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         if (ins[k].op == Op.callhi && ins[k].a == v) { hi = k; break; }
     // the parameters
     vmap.setLen(sb.nins);
+    lows.n = 0;
     foreach (k; 0 .. sb.nins)
     {
         vmap[k] = none;
@@ -536,6 +538,12 @@ private uint expand(uint v, uint bi, SavedBody* sb)
          * narrow type read as i64 is one stored whole to its frame slot)
          */
         if (a != none && i.ty == Ty.i64 && ins[a].ty < Ty.i64 && !isFloatVal(a)) { vmap[k] = a; continue; }
+        if (a != none && i.ty == Ty.f32 && ins[a].ty == Ty.f64 && isFloatVal(a))
+        {   // two floats in one register, of which the body takes the first
+            lows.push(k);
+            vmap[k] = a;
+            continue;
+        }
         if (a == none || !fits(a, i.ty))
         {
             if (inlLog) printf("INL   param %u: %s (arg %s t%d op %d, param t%d)\n", k, a == none ? "no argument".ptr : "does not fit".ptr, "".ptr, a == none ? -1 : ins[a].ty, a == none ? -1 : ins[a].op, i.ty);
@@ -560,7 +568,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
             if (s.term != Term.retv || calls[cidx].reg1 != sb.retReg1) return none;
             const r = &sb.ins[s.cond];
             if (isFloat(callTy) ? r.ty != callTy || r.op == Op.fcmp
-                                : !(r.op == Op.cmp || r.op == Op.fcmp || (!isFloat(r.ty) && tyBytes(r.ty) >= tyBytes(callTy))))
+                                : !(r.op == Op.cmp || r.op == Op.fcmp || (!isFloat(r.ty) && (r.op == Op.load || tyBytes(r.ty) >= tyBytes(callTy)))))
                 return none;
         }
         if (hi != none)
@@ -569,7 +577,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
             const r = &sb.ins[s.retHi];
             const hty = ins[hi].ty;
             if (isFloat(hty) ? r.ty != hty || r.op == Op.fcmp
-                             : !(r.op == Op.cmp || r.op == Op.fcmp || (!isFloat(r.ty) && tyBytes(r.ty) >= tyBytes(hty))))
+                             : !(r.op == Op.cmp || r.op == Op.fcmp || (!isFloat(r.ty) && (r.op == Op.load || tyBytes(r.ty) >= tyBytes(hty)))))
                 return none;
         }
     }
@@ -632,12 +640,14 @@ private uint expand(uint v, uint bi, SavedBody* sb)
         const nbk = bmap[k];
         startBlock(nbk);
         B[nbk].memEpoch = s.memEpoch;
+        if (k == 0) foreach (p; lows[]) vmap[p] = emitRaw(Op.flow, Ty.f32, vmap[p], 0, 0);
         uint lastPhi = none;
         foreach (j; s.first .. s.first + s.n)
         {
             Ins i = sb.ins[j];
             if (vmap[j] != none) continue;      // parameters
             const w = emitRaw(i.op, i.ty, i.a, i.b, i.c, i.fl);
+            if (i.op == Op.store && ((i.ty == Ty.f64 && !a64) || (i.ty == Ty.i64 && vmap[i.a] != none && ins[vmap[i.a]].op == Op.frameaddr))) emitRaw(Op.nop, Ty.none, 0, 0, 0);     // as store() does
             vmap[j] = w;
             if (i.op == Op.phi)
             {

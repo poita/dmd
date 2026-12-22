@@ -3263,27 +3263,8 @@ static if (0)
             {
                 refseg = s.Sxtrnnum;       // default to name symbol table entry
 
-                if (flags & CF.selfrel)
-                {               // only for function references within code segments
-                    if (!external &&            // local definition found
-                         s.Sseg == seg &&      // within same code segment
-                          (!(config.flags3 & CFG3pic) ||        // not position indp code
-                           s.Sclass == SC.static_)) // or is pic, but declared static
-                    {                   // Can use PC relative
-                        printf("\tdoing PC relative\n");
-                        val = (s.Soffset+val) - (offset+4);
-                    }
-                    else
-                    {
-                        //printf("\tadding relocation\n");
-                        if (s.Sclass == SC.global && config.flags3 & CFG3pie && tyfunc(s.ty()))
-                            relinfo = R_X86_64_PC32;
-                        else
-                            relinfo = R_AARCH64_CALL26;
-                            //relinfo = config.flags3 & CFG3pic ?  R_X86_64_PLT32 : R_X86_64_PC32;
-                        //val = -cast(targ_size_t)4;
-                    }
-                }
+                if (flags & CF.selfrel)     // only for function references within code segments
+                    relinfo = R_AARCH64_CALL26;     // also when s is in this segment: the linker fills in the BL
                 else
                 {       // code to code code to data, data to code, data to data refs
                     if (s.Sclass == SC.static_)

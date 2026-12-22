@@ -35,6 +35,7 @@ shared static this()
     import core.stdc.stdlib : getenv, atoi;
     if (auto e = getenv("DMD_KERN_UNROLLTRIPS")) unrollMaxTrips = atoi(e);
     if (auto e = getenv("DMD_KERN_UNROLLINS")) unrollMaxIns = atoi(e);
+    if (auto e = getenv("DMD_KERN_PEELINS")) peelMaxIns = atoi(e);
     unrollNoDiscount = getenv("DMD_KERN_UNROLLNODISC") !is null;
 }
 private __gshared Vec!ubyte counterOnly;   // per instruction: its value depends on the loop counter and constants alone
@@ -624,14 +625,17 @@ private bool rotate(uint h)
     const body_ = bodyOn0 ? hb.s0 : hb.s1, exit_ = bodyOn0 ? hb.s1 : hb.s0;
     if (!inLoop[body_] || inLoop[exit_] || body_ == h)
         return false;
-    uint latch = none, from = none, kEntry, kk = 0;
+    uint latch = none, from = none, kEntry, kLatch, kk = 0;
     for (uint e = hb.predHead; e != none; e = edges[e].next, kk++)
     {
-        if (inLoop[edges[e].from]) latch = edges[e].from;
+        if (inLoop[edges[e].from]) { latch = edges[e].from; kLatch = kk; }
         else { from = edges[e].from; kEntry = kk; }
     }
-    // (a latch that branches is the test of a loop that has it at its bottom already)
-    if (latch == none || from == none || latch == h || B[latch].term != Term.jmp || !B[from].reach)
+    if (latch == none || from == none || latch == h || !B[from].reach)
+        return false;
+    // a latch that branches is the test of a loop that has it at its bottom already: only worth it
+    // if the test at the top need not be done again then
+    if (B[latch].term != Term.jmp && (B[latch].term != Term.br || !latchDecides(h, latch, kLatch, bodyOn0)))
         return false;
     if (B[body_].npred != 1)
         return false;
@@ -664,6 +668,7 @@ private bool rotate(uint h)
         else if (inLoop[b]) w = 1;
         else if (exitSingle && ri >= exitRpo && (b == exit_ || whereOf[B[b].idom] == 2)) w = 2;
         else if (b == exit_) w = 3;
+        else if (ri > hb.rpo && B[b].idom != b && B[b].idom != h && whereOf[B[b].idom] == 1) w = 1;     // reached only through the body
         else
         {   // left from inside the body: all ways there come from the body
             w = 1;
@@ -872,3 +877,404 @@ bool rotateLoops(bool first)
     return done != 0;
 }
 private __gshared Vec!ubyte rotTried, whereOf;
+
+// ---------------------------------------------------------------- peeling
+
+__gshared uint peelMaxIns = 120;        // DMD_KERN_PEELINS
+private __gshared
+{
+    Vec!uint outVals;       // per block: the value at its end of what is being looked up (see peel)
+    Vec!uint outStack;
+}
+
+/* Does a variable of the loop with header h have the same constant from the first time round on, but
+ * another value when the loop is entered (or still that one), and does the loop branch on it? Then it is known in all
+ * times round but the first if that is done apart. (The ranges that std.algorithm.filter makes note so
+ * that they have looked for their first element.)
+ */
+private bool wantsPeel(uint h)
+{
+    auto hb = &B[h];
+    for (uint p = hb.phiHead; p != none; p = phiNext[p])
+    {
+        if (ins[p].op != Op.phi || isFloat(ins[p].ty)) continue;
+        uint k = 0;
+        ulong before, after;
+        bool haveBefore = false, haveAfter = false, ok = true;
+        uint[8] seen; uint nseen = 0;
+        bool walk(uint v, int depth)
+        {
+            v = resolve(v);
+            if (v == p) return true;
+            if (v == none) return false;
+            if (isConst(v))
+            {
+                if (haveAfter && after != constVal(v)) return false;
+                haveAfter = true; after = constVal(v);
+                return true;
+            }
+            if (ins[v].op != Op.phi || depth > 6 || !inLoop[blockOf[v]]) return false;
+            foreach (s; seen[0 .. nseen]) if (s == v) return true;
+            if (nseen == seen.length) return false;
+            seen[nseen++] = v;
+            foreach (n; 0 .. ins[v].b) if (!walk(phiops[ins[v].a + n], depth + 1)) return false;
+            return true;
+        }
+        for (uint e = hb.predHead; e != none && ok; e = edges[e].next, k++)
+        {
+            const v = resolve(phiops[ins[p].a + k]);
+            if (inLoop[edges[e].from]) { if (!walk(v, 0)) ok = false; }
+            else if (isConst(v)) { haveBefore = true; before = constVal(v); }
+        }
+        if (!ok || !haveAfter || (haveBefore && before == after)) continue;
+        // is it, or what is computed from it and constants, branched on?
+        foreach (k2; 0 .. loopBlocks.n)
+        {
+            auto blk = &B[loopBlocks[k2]];
+            if (blk.term != Term.br) continue;
+            uint c = resolve(blk.cond);
+            foreach (step; 0 .. 5)
+            {
+                if (c == p) return true;
+                const op = ins[c].op;
+                if (op != Op.cmp && op != Op.zext && op != Op.sext && op != Op.and && op != Op.xor) break;
+                if (hasB(op) && !isConst(resolve(ins[c].b))) break;
+                c = resolve(ins[c].a);
+            }
+        }
+    }
+    return false;
+}
+
+/* The loop with header h is done once apart, before what is left of it, if that helps (see wantsPeel).
+ * The loop itself becomes the first time round, a copy of it is the loop.
+ * Returns: whether it did
+ */
+private bool peel(uint h)
+{
+    auto hb = &B[h];
+    // (cheap things first)
+    if (hb.phiHead == none || hb.hoistHead != none || loopEnd[h] == none || loopEnd[h] - hb.rpo >= unrollMaxBlocks) return false;
+    loopBlocks.n = 0;
+    inLoop.setLen(B.n);
+    foreach (b; 0 .. B.n) inLoop[b] = 0;
+    uint count = 0;
+    foreach (ri; hb.rpo .. loopEnd[h] + 1)
+    {
+        const b = rpoList[ri];
+        uint L = B[b].loop;
+        while (L != none && L != h) L = loopParent[L];
+        if (L != h) continue;
+        loopBlocks.push(b);
+        inLoop[b] = 1;
+    }
+    if (!wantsPeel(h)) return false;
+    if (unrollLog) printf("peel: B%u wanted, %u blocks %s\n", h, loopBlocks.n, funcsym_p.Sident.ptr);
+    uint nPreds = 0;
+    for (uint e = hb.predHead; e != none; e = edges[e].next) if (!inLoop[edges[e].from]) nPreds++;
+    if (nPreds != 1) return no(30);
+    foreach (k; 0 .. loopBlocks.n)
+    {
+        const b = loopBlocks[k];
+        auto blk = &B[b];
+        if (blk.hoistHead != none || blk.ghost != none ||
+            (blk.term != Term.jmp && blk.term != Term.br && blk.term != Term.sw)) return no(31);
+        foreach (v; blk.first .. blk.last)
+        {
+            if (blockOf[v] != b || ins[v].op == Op.nop || ins[v].op == Op.copy) continue;
+            if (!copyable(v)) return false;
+            if (!isVirtual(ins[v].op)) count++;
+        }
+        // (two edges to the same block, whose phis would have to tell them apart)
+        foreach (s; 1 .. nsuccs(*blk)) foreach (s2; 0 .. s) if (succ(*blk, s) == succ(*blk, s2)) return no(32);
+    }
+    const nb = loopBlocks.n;
+    if (unrollLog) printf("  count %u\n", count);
+    if (count > peelMaxIns || cast(ulong)(B.n + nb) * nvar > (1 << 24)) return no(33);
+
+    // ---- a copy of the loop
+    const nins = ins.n, oldNb = B.n, saveCur = cur;
+    vmap.setLen(nins);
+    foreach (v; 0 .. nins) vmap[v] = none;
+    bmap.setLen(B.n);
+    foreach (b; 0 .. B.n) bmap[b] = none;
+    foreach (k; 0 .. nb) bmap[loopBlocks[k]] = newBlock();
+    foreach (k; 0 .. nb)
+    {
+        const ob = loopBlocks[k], b = bmap[ob];
+        startBlock(b);
+        B[b].memEpoch = B[ob].memEpoch;
+        B[b].sealed = true;
+        uint lastPhi = none;
+        for (uint p = B[ob].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            const first = phiops.n;
+            foreach (n; 0 .. ins[p].b) phiops.push(none);
+            const w = emitRaw(Op.phi, ins[p].ty, first, ins[p].b, 0);
+            phiNext.setLen(ins.n);
+            phiNext[w] = none;
+            if (lastPhi == none) B[b].phiHead = w; else phiNext[lastPhi] = w;
+            lastPhi = w;
+            vmap[p] = w;
+        }
+        foreach (v; B[ob].first .. B[ob].last)
+            if (blockOf[v] == ob)
+                copyIns(v);
+        endBlock();
+    }
+    // the operands of its phis; its header is entered with what the first time round leaves
+    uint kEntry = 0, nLatch = 0;
+    {
+        uint k = 0;
+        for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+            if (!inLoop[edges[e].from]) kEntry = k; else nLatch++;
+    }
+    foreach (k; 0 .. nb)
+    {
+        const ob = loopBlocks[k];
+        for (uint p = B[ob].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            const w = vmap[p], n0 = ins[p].b;
+            if (ob != h) { foreach (n; 0 .. n0) { const nv = m(phiops[ins[p].a + n]); phiops[ins[w].a + n] = nv; } continue; }
+            // from the latches of the copy, then from those of the first time round
+            const first = phiops.n;
+            foreach (n; 0 .. n0) if (n != kEntry) { const nv = m(phiops[ins[p].a + n]); phiops.push(nv); }
+            foreach (n; 0 .. n0) if (n != kEntry) { const nv = resolve(phiops[ins[p].a + n]); phiops.push(nv); }
+            ins[w].a = first; ins[w].b = 2 * nLatch;
+        }
+    }
+    // the predecessors of the copies, in the order of the originals
+    foreach (k; 0 .. nb)
+    {
+        const ob = loopBlocks[k];
+        predTmp.n = 0;
+        for (uint e = B[ob].predHead; e != none; e = edges[e].next)
+            if (inLoop[edges[e].from]) predTmp.push(edges[e].from);
+        if (ob == h) foreach_reverse (n; 0 .. predTmp.n) addEdge(predTmp[n], bmap[h]);
+        foreach_reverse (n; 0 .. predTmp.n) addEdge(bmap[predTmp[n]], bmap[ob]);
+    }
+    foreach (k; 0 .. nb)
+    {
+        const ob = loopBlocks[k], b = bmap[ob];
+        B[b].term = B[ob].term;
+        uint target(uint t) { return bmap[t] != none ? bmap[t] : t; }
+        switch (B[ob].term)
+        {
+            case Term.jmp: B[b].s0 = target(B[ob].s0); break;
+            case Term.br: B[b].cond = m(B[ob].cond); B[b].s0 = target(B[ob].s0); B[b].s1 = target(B[ob].s1); break;
+            default:
+            {
+                const first = swsucc.n;
+                foreach (n; 0 .. B[ob].s1) { const t = target(swsucc[B[ob].s0 + n]); const sv = swval[B[ob].s0 + n]; swsucc.push(t); swval.push(sv); }
+                B[b].cond = m(B[ob].cond); B[b].s0 = first; B[b].s1 = B[ob].s1;
+                break;
+            }
+        }
+        // edges out of the loop: the phis there get an operand for the new edge
+        foreach (s; 0 .. nsuccs(B[b]))
+        {
+            const t = succ(B[b], s);
+            if (t >= oldNb) continue;
+            uint n = 0, e = B[t].predHead;
+            for (; e != none && edges[e].from != ob; e = edges[e].next) n++;
+            for (uint p = B[t].phiHead; p != none; p = phiNext[p])
+            {
+                if (ins[p].op != Op.phi) continue;
+                const first = phiops.n, cnt = ins[p].b, old = ins[p].a;
+                const nv = m(phiops[old + n]);
+                phiops.push(nv);
+                foreach (q; 0 .. cnt) { const ov = phiops[old + q]; phiops.push(ov); }
+                ins[p].a = first; ins[p].b = cnt + 1;
+            }
+            addEdge(b, t);
+        }
+    }
+    /* what is used after the loop comes from either: phis are made where they meet. (outVals keeps the
+     * values found for one v at a time, outStack the blocks to forget.)
+     */
+    outVals.setLen(B.n);
+    foreach (b; 0 .. B.n) outVals[b] = none;
+    uint lookV = none;
+    uint look(uint b, bool end)
+    {
+        if (end && b >= oldNb) return m(lookV);
+        if (end && inLoop[b]) return lookV;
+        if (outVals[b] != none) return outVals[b];
+        outStack.push(b);
+        if (B[b].npred == 1)
+        {
+            const w = look(edges[B[b].predHead].from, true);
+            outVals[b] = w;
+            return w;
+        }
+        cur = b;
+        const at = phiops.n, n = B[b].npred;
+        foreach (k; 0 .. n) phiops.push(none);
+        const p = emitRaw(Op.phi, ins[lookV].ty, at, n, 0);
+        phiNext.setLen(ins.n);
+        phiNext[p] = B[b].phiHead; B[b].phiHead = p;
+        outVals[b] = p;
+        uint k = 0;
+        for (uint e = B[b].predHead; e != none; e = edges[e].next, k++)
+        {
+            const w = look(edges[e].from, true);
+            phiops[at + k] = w;
+        }
+        return p;
+    }
+    uint valueAt(uint v, uint b, bool end)
+    {
+        const r = resolve(v);
+        if (r == none || r >= nins || isVirtual(ins[r].op) || blockOf[r] >= oldNb || !inLoop[blockOf[r]]) return v;
+        if (r != lookV)
+        {
+            foreach (k; 0 .. outStack.n) outVals[outStack[k]] = none;
+            outStack.n = 0;
+            lookV = r;
+        }
+        return look(b, end);
+    }
+    outStack.n = 0;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        if (inLoop[b]) continue;
+        for (uint p = B[b].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi || p >= nins) continue;
+            uint n = 0;
+            for (uint e = B[b].predHead; e != none; e = edges[e].next, n++)
+            {
+                const f = edges[e].from;
+                if (f >= oldNb || inLoop[f]) continue;
+                const nv = valueAt(phiops[ins[p].a + n], f, true);
+                phiops[ins[p].a + n] = nv;
+            }
+        }
+        foreach (v; B[b].first .. B[b].last)
+        {
+            if (v >= nins || blockOf[v] != b) continue;
+            switch (ins[v].op)
+            {
+                case Op.nop: case Op.konst: case Op.param: case Op.ehreg: case Op.kreg: case Op.greg: case Op.phi:
+                case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap:
+                    break;
+                case Op.call:
+                {
+                    const first = ins[v].a, cnt = ins[v].b, ci = ins[v].c;
+                    for (uint n = 0; n < cnt; n += 2) { const nv = valueAt(args[first + n], b, false); args[first + n] = nv; }
+                    if (!calls[ci].sym) { const nv = valueAt(calls[ci].target, b, false); calls[ci].target = nv; }
+                    break;
+                }
+                default:
+                {
+                    const na = valueAt(ins[v].a, b, false);
+                    ins[v].a = na;
+                    if (hasB(ins[v].op)) { const x = valueAt(ins[v].b, b, false); ins[v].b = x; }
+                    if (ins[v].op == Op.sel) { const x = valueAt(ins[v].c, b, false); ins[v].c = x; }
+                    break;
+                }
+            }
+        }
+        if (B[b].term == Term.br || B[b].term == Term.retv || B[b].term == Term.sw)
+        {
+            const x = valueAt(B[b].cond, b, false);
+            B[b].cond = x;
+            if (B[b].retHi != none) { const y = valueAt(B[b].retHi, b, false); B[b].retHi = y; }
+        }
+    }
+    // the latches of the first time round go on to the loop (last: a phi of the header left with one operand is a
+    // copy, which stands for something else than what is looked for above)
+    foreach (k; 0 .. nb)
+    {
+        const b = loopBlocks[k];
+        bool latch = false;
+        foreach (s; 0 .. nsuccs(B[b])) if (succ(B[b], s) == h) latch = true;
+        if (!latch) continue;
+        removeEdge(b, h);
+        redirect(b, h, bmap[h]);
+    }
+    cur = saveCur;
+    return true;
+}
+
+/// Peels a loop that qualifies (see `peel`), inner loops first.
+/// Returns: whether there was one: the control flow graph has to be analyzed again
+bool peelLoops()
+{
+    foreach_reverse (ri; 0 .. rpoList.n)
+    {
+        const b = rpoList[ri];
+        if (B[b].loop == b && peel(b)) return true;
+    }
+    return false;
+}
+
+/// Phis that only get one constant, or each other, are that constant
+bool foldPhiWebs()
+{
+    bool any = false;
+    uint[16] web;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const h = rpoList[ri];
+        if (B[h].loop != h) continue;
+        for (uint p = B[h].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            uint n = 1, c = none;
+            web[0] = p;
+            bool ok = true;
+            for (uint k = 0; k < n && ok; k++)
+            {
+                const q = web[k];
+                foreach (j; 0 .. ins[q].b)
+                {
+                    const v = resolve(phiops[ins[q].a + j]);
+                    if (isConst(v) && (c == none || c == v || constVal(c) == constVal(v) && ins[c].ty == ins[v].ty)) { c = v; continue; }
+                    if (v == none || ins[v].op != Op.phi) { ok = false; break; }
+                    bool have = false;
+                    foreach (w; web[0 .. n]) if (w == v) have = true;
+                    if (have) continue;
+                    if (n == web.length) { ok = false; break; }
+                    web[n++] = v;
+                }
+            }
+            if (!ok || c == none) continue;
+            foreach (w; web[0 .. n]) { ins[w].op = Op.copy; ins[w].a = c; }
+            any = true;
+        }
+    }
+    return any;
+}
+
+/* A block that only has phis and goes on to a block reached from nowhere else gives them to that block.
+ * (What is left of a loop header whose test became known: the loop then has its next test in its header.)
+ * Returns: whether there was one: the control flow graph has to be analyzed again
+ */
+bool mergeHeads()
+{
+    bool any = false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const x = rpoList[ri];
+        auto xb = &B[x];
+        if (x == entry || xb.term != Term.jmp || xb.loop != x || xb.hoistHead != none || xb.ghost != none) continue;
+        const y = xb.s0;
+        if (y == x || B[y].npred != 1 || B[y].ghost != none) continue;
+        bool ok = true;
+        foreach (v; xb.first .. xb.last)
+            if (blockOf[v] == x && !isVirtual(ins[v].op) && ins[v].op != Op.nop && ins[v].op != Op.copy && ins[v].op != Op.phi) { ok = false; break; }
+        for (uint p = B[y].phiHead; p != none && ok; p = phiNext[p]) if (ins[p].op == Op.phi) ok = false;
+        if (!ok) continue;
+        for (uint e = xb.predHead; e != none; e = edges[e].next) redirect(edges[e].from, x, y);
+        B[y].predHead = xb.predHead; B[y].npred = xb.npred;
+        B[y].phiHead = xb.phiHead;
+        for (uint p = xb.phiHead; p != none; p = phiNext[p]) blockOf[p] = y;
+        xb.predHead = none; xb.npred = 0; xb.phiHead = none; xb.term = Term.exit;
+        any = true;
+    }
+    return any;
+}

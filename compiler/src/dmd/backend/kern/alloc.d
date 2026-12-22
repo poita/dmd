@@ -63,9 +63,12 @@ __gshared
     Vec!int homeOf;          // per instruction: the home slot of a value in such a register, else -1
     Vec!uint reloadVals;     // the values that have one
     Vec!uint callsW;         // per position: calls at earlier positions, weighted by loop depth
+    bool fuseBits;           // ... and by a branch on one bit of it (AArch64 tbz)
     bool fuseTests;          // (x & constant) is tested by the compare with zero using it
     bool fuseMulAdd;         // a product used only by an add or subtract becomes a multiply-add (AArch64 madd/msub)
     bool fuseExtIndex;       // an index sign or zero extended from 32 bits only for addresses is extended by the addressing mode (AArch64)
+    bool constsWhole;        // one instruction makes any constant or address (x86-64)
+    bool fuseScaled;         // an add can scale its second operand (x86-64 lea)
     bool fuseLoads;          // a load can be the memory operand of the instruction using it
     bool fuseIndexOffs = true;   // an address can be a base, an index and an offset at once
 }
@@ -182,6 +185,7 @@ void layout()
     }
     bool addrOnly(uint v) { auto i = &ins[v]; return i.op == Op.add && i.ty == Ty.i64 && addrUses[v] == uses[v] && !isVirtual(ins[i.b].op) && (fuseIndexOffs || !(i.fl & Foffs)); }
     // the sum of a base and an index that is used with an offset is made once, in a register
+    static bool scales(uint v) { return ins[v].op == Op.shl && isConst(ins[v].b) && constVal(ins[v].b) <= 3; }
     bool anyShl = false;
     foreach (ri; 0 .. rpoList.n)
     {
@@ -191,6 +195,7 @@ void layout()
             auto i = &ins[v];
             if (!(i.fl & Flive)) continue;
             if (i.op == Op.shl) anyShl = true;
+            else if (i.op == Op.add && i.ty == Ty.i64 && scales(i.a) && !scales(i.b)) { const t = i.a; i.a = i.b; i.b = t; }     // (the index is the second operand)
             else if (!fuseIndexOffs && (i.op == Op.load || i.op == Op.store) && i.c != 0 && uses[i.a] > 1) ins[i.a].fl |= Foffs;
         }
     }
@@ -201,7 +206,7 @@ void layout()
         foreach (v; blk.first .. blk.last)
         {
             auto i = &ins[v];
-            if ((i.fl & Flive) && addrOnly(v) && ins[i.b].op == Op.shl) addrUses[i.b]++;
+            if ((i.fl & Flive) && i.op == Op.add && ins[i.b].op == Op.shl && (addrOnly(v) || (fuseScaled && i.a != i.b && (i.ty == Ty.i64 || i.ty == Ty.i32) && ins[i.b].ty == i.ty && !isVirtual(ins[i.a].op)))) addrUses[i.b]++;
         }
     }
     if (anyShl) foreach (ri; 0 .. rpoList.n)
@@ -210,7 +215,7 @@ void layout()
         foreach (v; blk.first .. blk.last)
         {
             auto j = &ins[v];
-            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && constVal(j.b) <= 3 && j.ty == Ty.i64) j.fl |= Ffused;
+            if ((j.fl & Flive) && j.op == Op.shl && addrUses[v] == uses[v] && isConst(j.b) && !isConst(resolve(j.a)) && constVal(j.b) <= 3 && (j.ty == Ty.i64 || (fuseScaled && j.ty == Ty.i32))) j.fl |= Ffused;
         }
     }
     if (fuseExtIndex)
@@ -257,7 +262,7 @@ void layout()
             if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && uses[c] == 1 && blockOf[c] == bi) ins[c].fl |= Ffused;
             // a branch on one bit (x & 2^k) tests the bit
             auto a = &ins[c];
-            if (fuseTests && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
+            if (fuseBits && a.op == Op.and && uses[c] == 1 && blockOf[c] == bi && (a.ty == Ty.i32 || a.ty == Ty.i64) && isConst(a.b) &&
                 !(a.fl & (Fhoisted | Ffused)) && !isVirtual(ins[a.a].op))
             {
                 const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
@@ -271,14 +276,33 @@ void layout()
             if (c.op != Op.cmp || !(c.fl & Flive) || (c.fl & Fhoisted) || (c.c != Cond.eq && c.c != Cond.ne) || (c.ty != Ty.i32 && c.ty != Ty.i64)) continue;
             if (!isConst(c.b) || constVal(c.b) != 0) continue;
             auto a = &ins[c.a];
-            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && isConst(a.b) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
+            if (a.op == Op.and && uses[c.a] == 1 && a.ty == c.ty && (isConst(a.b) || !fuseBits) && !isVirtual(ins[a.a].op) && !(a.fl & (Fhoisted | Ffused)) && blockOf[c.a] == bi)
             {
                 a.fl |= Ffused;
+                if (!fuseBits) continue;
                 const ulong m = a.ty == Ty.i64 ? constVal(a.b) : cast(uint)constVal(a.b);
                 if (m && !(m & (m - 1))) fuseBitShift(c.a, bi);
             }
         }
-        // a compare whose only use is a select is emitted with it
+        /* a compare whose only use is a select is emitted with it; one with a few such uses is
+         * emitted again for each: that is less than making it a value and testing that
+         */
+        if (blk.hoistHead != none)
+        {
+            uint nsel = 0;
+            for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+                if (ins[h].op == Op.sel && (ins[h].fl & Flive)) nsel++;
+            if (nsel > 1) for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
+            {
+                if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
+                const c = ins[h].c;
+                if (ins[c].op != Op.cmp || uses[c] < 2 || uses[c] > 3 || (ins[c].fl & Ffused)) continue;
+                uint ns = 0;
+                for (uint k = blk.hoistHead; k != none; k = hoistNext[k])
+                    if (ins[k].op == Op.sel && (ins[k].fl & Flive) && ins[k].c == c && ins[k].a != c && ins[k].b != c) ns++;
+                if (ns == uses[c]) ins[c].fl |= Ffused;
+            }
+        }
         for (uint h = blk.hoistHead; h != none; h = hoistNext[h])
         {
             if (ins[h].op != Op.sel || !(ins[h].fl & Flive)) continue;
@@ -296,7 +320,7 @@ void layout()
         {
             auto l = &ins[v];
             if (!fuseLoads) break;
-            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || l.ty == Ty.v4) continue;   // (v4: SSE memory operands have to be aligned)
+            if (l.op != Op.load || !(l.fl & Flive) || (l.fl & Fhoisted) || uses[v] != 1 || l.ty == Ty.i8 || l.ty == Ty.i16 || isVec(l.ty)) continue;   // (v4: SSE memory operands have to be aligned)
             uint u = v + 1;
             bool skippable(uint x)
             {
@@ -309,7 +333,7 @@ void layout()
             while (u < blk.last && skippable(u)) u++;
             if (u >= blk.last) continue;
             auto j = &ins[u];
-            if (j.fl & Fhoisted) continue;
+            if (j.fl & Fhoisted || (j.op == Op.and && (j.fl & Ffused))) continue;     // (tested later, by the compare)
             const isCmp = j.op == Op.cmp;
             if (isCmp && (j.fl & Ffused))
             {   // emitted with the branch: nothing may come in between
@@ -438,7 +462,7 @@ private void computeWant()
         const v = order[p];
         if (v == none || want[v] == none) continue;
         auto i = &ins[v];
-        const fop = i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp;
+        const fop = (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp) || i.op == Op.fpair || i.op == Op.flow;
         if (((i.op < Op.add || i.op > Op.zext) && !fop) || (i.fl & Ffused)) continue;
         const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor || i.op == Op.fadd || i.op == Op.fmul;
         if (!isVirtual(ins[i.a].op) && want[i.a] == none && ins[i.a].op != Op.phi) want[i.a] = want[v];
@@ -679,13 +703,13 @@ void regalloc()
      */
     uint keptCost(uint w)
     {
-        uint n = 2;     // (an address: adrp, add)
+        uint n = constsWhole ? 1 : 2;     // (an address: adrp, add)
         if (ins[w].op == Op.kreg)
         {
             const c = ins[w].a | (cast(ulong)ins[w].b << 32);
             uint z = 0, o = 0;
             foreach (k; 0 .. 4) { const h = (c >> (16 * k)) & 0xFFFF; if (h) z++; if (h != 0xFFFF) o++; }
-            n = z < o ? z : o;
+            n = constsWhole ? 1 : z < o ? z : o;
             if (n == 0) n = 1;
             if (ins[w].ty == Ty.f32 || ins[w].ty == Ty.f64) n++;
         }
@@ -826,7 +850,7 @@ void regalloc()
             if (i.op == Op.param && i.c >= fpBase && i.c < fpBase + 32 && (fcand >> (i.c - fpBase)) & 1) hint = i.c;
             if (.hint[v] != NOREG && .hint[v] >= fpBase && (fcand >> (.hint[v] - fpBase)) & 1) hint = .hint[v];
             else
-            if (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp && !isVirtual(ins[i.a].op) && regOf[i.a] >= fpBase && regOf[i.a] != NOREG && (fcand >> (regOf[i.a] - fpBase)) & 1) hint = regOf[i.a];
+            if (((i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp) || i.op == Op.fpair || i.op == Op.flow) && !isVirtual(ins[i.a].op) && regOf[i.a] >= fpBase && regOf[i.a] != NOREG && (fcand >> (regOf[i.a] - fpBase)) & 1) hint = regOf[i.a];
             const r = hint != NOREG ? hint : cast(ubyte)(fpBase + ((fcand & fpCallerSaved) ? bsfU(fcand & fpCallerSaved) : bsfU(fcand)));
             fpFree &= ~(1u << (r - fpBase));
             usedCalleeF |= (1u << (r - fpBase)) & fpCalleeSaved;
@@ -1057,5 +1081,117 @@ void writeEhTable(Symbol* sfunc)
             }
         }
         writeDwarfEh(sfunc, eseg, buf, 0, dwehtable, atbuf);
+    }
+}
+
+/* A constant that takes several instructions to make, or the address of a global, that is used
+ * more than once is made once, in a register, in the block that dominates its uses. With loopsOnly
+ * only for uses in a loop, and an address not for memory accessed right there (x86-64).
+ * `costOf` gives the number of instructions one is made by.
+ */
+void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
+{
+    import core.stdc.stdlib : getenv, atoi;
+    __gshared int threshold = -1;
+    if (threshold < 0) { auto e = getenv("DMD_KERN_KREG"); threshold = e ? atoi(e) : 2; }
+    if (threshold == 0) return;
+    __gshared Vec!uint ncd;
+    __gshared Vec!ubyte inLoopOnly;     // kept only if its uses are in a loop: it is made before the loop
+    ncd.setLen(ins.n); inLoopOnly.setLen(ins.n);
+    bool any = false;
+    foreach (v; 0 .. ins.n)
+    {
+        ncd[v] = none;
+        inLoopOnly[v] = 0;
+        auto i = &ins[v];
+        if (!(i.fl & Flive) || !uses[v]) continue;
+        if (i.op != Op.konst && i.op != Op.globaddr) continue;
+        const cost = costOf(v);
+        const once = i.op == Op.globaddr || cost >= 2;
+        if (!cost || (!once && (uses[v] > 1 || constVal(v) <= 0xFFFF))) continue;
+        ncd[v] = none - 1; any = true;
+        inLoopOnly[v] = loopsOnly || uses[v] < 2 || (i.op == Op.konst && (uses[v] - 1) * cost < threshold);
+    }
+    if (!any) return;
+    // (a memory access right at an address does not need it in a register on x86-64)
+    void use(uint v, uint b, bool direct = false)
+    {
+        if (ncd[v] == none) return;
+        if (!direct && B[b].loop != none) inLoopOnly[v] |= 2;
+        if (ncd[v] == none - 1) { ncd[v] = b; return; }
+        uint a = ncd[v];
+        while (a != b)
+        {
+            if (B[a].rpo > B[b].rpo) a = B[a].idom; else b = B[b].idom;
+        }
+        ncd[v] = a;
+    }
+    void operands(uint v, uint bi)
+    {
+        auto i = &ins[v];
+        if (!(i.fl & Flive)) return;
+        switch (i.op)
+        {
+            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.phi:
+            {
+                uint k = 0;
+                for (uint e = B[bi].predHead; e != none; e = edges[e].next, k++)
+                    if (B[edges[e].from].reach) use(phiops[i.a + k], edges[e].from);
+                break;
+            }
+            case Op.call:
+                for (uint k = 0; k < i.b; k += 2) use(args[i.a + k], bi);
+                if (!calls[i.c].sym) use(calls[i.c].target, bi);
+                break;
+            case Op.load: use(i.a, bi, true); break;
+            case Op.store:
+                use(i.a, bi, true);
+                use(i.b, bi);
+                break;
+            case Op.sel: use(i.a, bi); use(i.b, bi); use(i.c, bi); break;
+            default:
+                use(i.a, bi);
+                if (hasB(i.op)) use(i.b, bi);
+                break;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const bi = rpoList[ri];
+        auto blk = &B[bi];
+        for (uint p = blk.phiHead; p != none; p = phiNext[p]) if (ins[p].op == Op.phi) operands(p, bi);
+        foreach (v; blk.first .. blk.last) if (!(ins[v].fl & Fhoisted) && ins[v].op != Op.phi) operands(v, bi);
+        for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) operands(h, bi);
+        const fwd = hfaForwarded(bi);
+        if (blk.term == Term.br || (blk.term == Term.retv && !fwd) || blk.term == Term.sw) use(blk.cond, bi);
+        if (blk.term == Term.retv && blk.retHi != none) use(blk.retHi, bi);
+        if (fwd) foreach (k; 0 .. blk.retHfaN) use(hfaRetVal[bi * 4 + k], bi);
+    }
+    hoistNext.setLen(ins.n);
+    foreach (v; 0 .. ins.n)
+    {
+        uint target = ncd[v];
+        if (target >= none - 1) continue;
+        // out of the loops it is used in
+        bool lifted = false;
+        for (uint L = B[target].loop; L != none && preheader[L] != none; L = B[target].loop) { target = preheader[L]; lifted = true; }
+        if ((inLoopOnly[v] & 1) && !lifted) continue;
+        auto i = &ins[v];
+        if (loopsOnly && i.op == Op.globaddr && !(inLoopOnly[v] & 2)) continue;
+        i.op = i.op == Op.konst ? Op.kreg : Op.greg;
+        i.fl |= Fhoisted; blockOf[v] = target; hoistNext[v] = none;
+        if (B[target].hoistTail == none) B[target].hoistHead = v; else hoistNext[B[target].hoistTail] = v;
+        B[target].hoistTail = v;
+    }
+}
+
+/// The constants that did not get a register are made where they are used
+void remakeConstants()
+{
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if ((i.op == Op.kreg || i.op == Op.greg) && (i.fl & Flive) && regOf[v] == NOREG) i.op = i.op == Op.kreg ? Op.konst : Op.globaddr;
     }
 }

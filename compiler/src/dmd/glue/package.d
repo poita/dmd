@@ -1137,7 +1137,7 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
     if (!g.fbody) return "no body";
     if (g.hasSemantic3Errors || g.skipCodegen || g.isNaked) return "errors, skipped or naked";
     if (g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone) return "semantic not done";
-    if (kernelInlines() ? reachesOuterFrame(g) : frameRoot(g) !is g) return "reaches an outer frame";
+    if (kernelInlines() ? usesOuterFrame(g) : frameRoot(g) !is g) return "uses an outer frame";
     if (!ownNestedCallees(g)) return "nested callees of another function";
     if (inNonRootFunction(g)) return "in a non-root function";
     if (registersWithModule(g)) return "registers with the module";
@@ -1147,7 +1147,7 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
         if (isError(ti) || !ti.needsCodegen())
             return "instance not generated";
     }
-    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule())
+    else if (target.os != Target.OS.OSX && g.getModule() !is f.getModule() && !oneObject(g.getModule()))
         return "other module";   // only on Mach-O is every function a weak definition
     if (!(toSymbol(g).Sfunc.Fflags & Finline))
         return "not Finline";
@@ -1166,14 +1166,14 @@ private const(char)* backendInlinable2(FuncDeclaration g, FuncDeclaration f)
 }
 
 /* Whether the function literals and nested functions the front end inlined into `g` are all
- * nested in `g` itself: their bodies then refer to no frame but that of `g`, which becomes
- * part of the caller's when `g` is inlined
+ * nested in `g` itself, or what is inlined refers to no variable outside `g`: their bodies then
+ * refer to no frame but that of `g`, which becomes part of the caller's when `g` is inlined
  */
 private bool ownNestedCallees(FuncDeclaration g)
 {
     if (!g.inlinedNestedCallees)
         return true;
-    if (!kernelInlines() || reachesOuterFrame(g))
+    if (!kernelInlines())
         return false;
     foreach (h; *g.inlinedNestedCallees)
     {
@@ -1185,9 +1185,17 @@ private bool ownNestedCallees(FuncDeclaration g)
                 break;
             }
         if (!own)
-            return false;
+            return !bodyUsesOuterFrame(g);
     }
-    return true;
+    return !usesOuterFrame(g);
+}
+
+/// Returns: true if module m is one of those compiled into the one object file being written, so that
+/// it does not matter while which of them a function of m is generated
+private bool oneObject(Module m)
+{
+    import dmd.parallel : inSplitWorker;
+    return m && m.isRoot() && driverParams.oneobj && !driverParams.lib && !inSplitWorker();
 }
 
 private bool inlineNoNested()
@@ -1233,6 +1241,116 @@ private bool reachesOuterFrame(FuncDeclaration fd)
     return false;
 }
 
+/* Whether the code of `fd` depends on where the frame of a function it is nested in has its
+ * variables, which is known only once that function is compiled. A function which reaches the
+ * frame, but at most hands on the pointer to it, does not: most members of the ranges made
+ * with a function literal are so.
+ */
+private bool usesOuterFrame(FuncDeclaration fd)
+{
+    return reachesOuterFrame(fd) && bodyUsesOuterFrame(fd);
+}
+
+private bool bodyUsesOuterFrame(FuncDeclaration fd)
+{
+    if (auto p = cast(void*)fd in outerFrameUses)
+        return *p;
+    return outerFrameUses[cast(void*)fd] = !onlyPassesFrame(fd);
+}
+
+/// For each function examined: `bodyUsesOuterFrame`
+private __gshared bool[void*] outerFrameUses;
+
+private bool onlyPassesFrame(FuncDeclaration fd)
+{
+    import dmd.visitor : StoppableVisitor;
+    import dmd.visitor.foreachvar : foreachExpAndVar;
+    import dmd.visitor.postorder : walkPostorder;
+
+    // the function whose frame it is: the parent of `fd`, or of the aggregate `fd` is a member of
+    // (if there is none, code inlined into `fd` by the front end may still refer to one)
+    Dsymbol outer = null;
+    if (reachesOuterFrame(fd))
+    {
+        outer = fd.toParent2();
+        if (!fd.isNested())
+        {
+            auto ad = fd.isThis();
+            if (!ad || ad.vthis2)
+                return false;
+            outer = ad.toParent2();
+        }
+        if (fd.hasDualContext || !outer || !outer.isFuncDeclaration() || outer.isUnitTestDeclaration())
+            return false;
+    }
+
+    /// The context of `s` is the frame of `outer`, or it has none
+    bool sameContext(Dsymbol s)
+    {
+        if (auto f = s.isFuncDeclaration())
+            return !f.isNested() || (f.toParent2() is outer && !f.hasDualContext);
+        auto ad = s.isAggregateDeclaration();
+        return !ad || !ad.isNested() || (ad.toParent2() is outer && !ad.vthis2);
+    }
+    bool typeOk(Type t)
+    {
+        t = t ? t.baseElemOf() : null;
+        auto ts = t ? t.isTypeStruct() : null;
+        return !ts || sameContext(ts.sym);
+    }
+    bool own(Declaration d)
+    {
+        if (auto f = d.isFuncDeclaration())
+            return sameContext(f);
+        auto vd = d.isVarDeclaration();
+        if (vd && vd.ident == Id.ctfe)
+            return true;
+        return !vd || vd.isDataseg() || vd.isField() || (vd.storage_class & STC.manifest) || vd.toParent2() is fd;
+    }
+
+    extern (C++) final class Uses : StoppableVisitor
+    {
+        alias visit = typeof(super).visit;
+        extern (D) bool delegate(VarDeclaration) initUses;
+        extern (D) this() scope {}
+        override void visit(Expression e) {}
+        override void visit(SymbolExp e) { if (!own(e.var)) stop = true; }
+        override void visit(ThisExp e) { if (e.var && e.var !is fd.vthis) stop = true; }
+        // (a variable of the outer function, seen from a member the front end inlined)
+        override void visit(DotVarExp e) { if (!own(e.var)) stop = true; }
+        override void visit(CallExp e) { if (e.f && !sameContext(e.f)) stop = true; }
+        override void visit(DelegateExp e) { if (!sameContext(e.func)) stop = true; }
+        override void visit(FuncExp e) { stop = true; }
+        override void visit(NewExp e) { stop = true; }
+        override void visit(StructLiteralExp e) { if (!sameContext(e.sd)) stop = true; }
+        override void visit(DeclarationExp e)
+        {
+            if (auto vd = e.declaration.isVarDeclaration())
+            {
+                if (vd.isDataseg() || !typeOk(vd.type) || initUses(vd))
+                    stop = true;
+            }
+            else if (e.declaration.isFuncDeclaration() || e.declaration.isAggregateDeclaration())
+                stop = true;
+        }
+    }
+    scope Uses u = new Uses();
+    bool uses(Expression e) { return e && walkPostorder(e, u); }
+    bool initUses(VarDeclaration vd)
+    {
+        auto ei = vd._init ? vd._init.isExpInitializer() : null;
+        return (ei && uses(ei.exp)) || uses(vd.edtor);
+    }
+    u.initUses = &initUses;
+    bool found = false;
+    foreachExpAndVar(fd.fbody, (Expression e) {
+        found = found || uses(e);
+    }, (VarDeclaration vd) {
+        found = found || vd.isDataseg() || !typeOk(vd.type) || initUses(vd);
+    });
+    return !found;
+}
+
 /// Whether `g` can be compiled ahead to be inlined, leaving aside what it is inlined into
 private bool inlineCandidate(FuncDeclaration g)
 {
@@ -1240,7 +1358,7 @@ private bool inlineCandidate(FuncDeclaration g)
 
     if (!g.fbody || g.hasSemantic3Errors || g.skipCodegen || g.isNaked ||
         g.semanticRun < PASS.semantic3done || g.semanticRun == PASS.semanticdone ||
-        reachesOuterFrame(g) || !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
+        usesOuterFrame(g) || !ownNestedCallees(g) || inNonRootFunction(g) || registersWithModule(g) ||
         g.isUnitTestDeclaration())
         return false;
     if (auto ti = g.isInstantiated())
@@ -1673,6 +1791,9 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         return;
     }
 
+    if (fd !is generatedForInlining && waitForFrame(fd))
+        return;
+
     Symbol* s = toSymbol(fd); // may set skipCodegen
     func_t* f = s.Sfunc;
     if (fd.skipCodegen) // test it again, as toSymbol() might have set it
@@ -1700,6 +1821,8 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
 
     // start code generation
     fd.semanticRun = PASS.obj;
+    framesNotReady[cast(void*)fd] = true;
+    scope (exit) frameReady(fd);
     findUnusedNested(fd);
 
     if (global.params.v.verbose)
@@ -2328,6 +2451,7 @@ void FuncDeclaration_toObjFile(FuncDeclaration fd, bool multiobj)
         }
     }
 
+    framesNotReady.remove(cast(void*)fd);
     foreach (sd; *irs.deferToObj)
     {
         toObjFile(sd, false);
@@ -3143,6 +3267,39 @@ private void genModuleInfo(Module m, Symbol* msictor,
 
 
 /* ================================================================== */
+
+/* A function compiled ahead to be inlined into `f` may declare functions nested in `f`, or members of
+ * aggregates nested in it: these reach the frame of `f`, so they wait until `f` itself is generated
+ */
+private bool waitForFrame(FuncDeclaration fd)
+{
+    if (!framesNotReady.length)
+        return false;
+    for (Dsymbol p = fd.toParent2(); p; p = p.toParent2())
+        if (auto f = p.isFuncDeclaration())
+            if (cast(void*)f in framesNotReady)
+            {
+                waitingForFrame[cast(void*)f] ~= fd;
+                return true;
+            }
+    return false;
+}
+
+private void frameReady(FuncDeclaration f)
+{
+    framesNotReady.remove(cast(void*)f);
+    if (auto p = cast(void*)f in waitingForFrame)
+    {
+        auto list = *p;
+        waitingForFrame.remove(cast(void*)f);
+        foreach (fd; list)
+            if (fd.semanticRun < PASS.obj)
+                toObjFile(fd, false);
+    }
+}
+
+private __gshared bool[void*] framesNotReady;                   // functions being generated
+private __gshared FuncDeclaration[][void*] waitingForFrame;     // functions put off, by the one they wait for
 
 private UnitTestDeclaration needsDeferredNested(FuncDeclaration fd)
 {
