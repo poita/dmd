@@ -1209,6 +1209,24 @@ void emitIns(uint v)
         w32((i.op == Op.fneg ? 0x1E214000 : i.op == Op.fabs ? 0x1E20C000 : 0x1E21C000) | dbl | (R(a) << 5) | R(d));
         finish(v, d); return;
     }
+    case Op.flow: case Op.fhigh:
+    {   // the low or high half of an integer as a float
+        const d = dst(v); uint a = gp(i.a, TA);
+        if (i.op == Op.fhigh) { w32(0xD360FC00 | (a << 5) | TA); a = TA; }      // lsr ta, a, #32
+        w32(0x1E270000 | (a << 5) | R(d));                                      // fmov sd, wa
+        finish(v, d); return;
+    }
+    case Op.ipair:
+    {
+        const d = dst(v);
+        uint a, b;
+        if (isFloatVal(i.b)) { b = TB; w32(0x1E260000 | (R(fp(i.b, V31)) << 5) | TB); } else b = gp(i.b, TB);
+        if (isFloatVal(i.a)) { a = TA; w32(0x1E260000 | (R(fp(i.a, V30)) << 5) | TA); }     // fmov wa, sa
+        else { a = gp(i.a, TA); }
+        w32(0x2A0003E0 | (a << 16) | TA);                                       // mov wta, wa
+        w32(0xAA008000 | (b << 16) | (TA << 5) | d);                            // orr d, ta, b, lsl #32
+        finish(v, d); return;
+    }
     case Op.cvtff:
     {
         const d = dst(v); const a = fp(i.a, V30);

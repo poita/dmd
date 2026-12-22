@@ -625,8 +625,7 @@ private void classifyInit()
             const keep = config.fulltypes && !(config.flags4 & CFG4optimized) &&
                 (!(s.Sident.ptr[0] == '_' && (s.Sident.ptr[1] == '_' || s.Sident.ptr[1] == 'T')) ||
                  strcmp(s.Sident.ptr, "__closptr") == 0);   // which locates the variables of a closure
-            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.parameter ||
-                (cls == SC.fastpar && (a64 || ti.kind != K.agg));       // (x86-64: floats come two in a register)
+            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.parameter;
             if ((s.ty() & mTYvolatile) || keep) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
@@ -3428,7 +3427,7 @@ private void forwardHfaReturns()
  * no other store, copy or call in between): aggregates are copied a word at a time. A word
  * copied between a promoted object and memory becomes loads or stores of the slots it holds.
  */
-private struct PSlot { uint obj, off; ubyte ty; bool stored; uint next; }
+private struct PSlot { uint obj, off; ubyte ty; bool stored, soft; uint next; }
 private struct PCopy { uint dobj, doff, sobj, soff, size, ld, st; }    // ld, st: a word copy, else none
 private __gshared
 {
@@ -3466,59 +3465,72 @@ private uint pObjOf(uint v, ref int off)
 
 private bool pCand(uint o) { return o != none && o < pState.n && pState[o] != 0; }
 
+private __gshared uint pEdits;         // changes of the slots, to see whether a round changed anything
+
 /* Note an access of ty at off of obj; false if obj cannot be promoted. An integer slot may also be
- * read in part, from its low bytes, as long as no store writes that part only
+ * read in part, from its low bytes, as long as no store writes that part only.
+ *
+ * Eight bytes that are also accessed as two halves (a struct of small fields that is passed or
+ * copied as a word; x86-64: two floats in a register) are two slots of four bytes. A half that is
+ * only known from the access of the whole is `soft`: an integer unless a float is accessed there.
  */
-private bool pAccess(uint obj, long off, ubyte ty, bool store)
+private bool pAccess(uint obj, long off, ubyte ty, bool store, bool soft = false)
 {
     // (x86-64: the last float of an aggregate may be read or written as the low half of a double)
     if (ty == Ty.f64 && !a64 && off >= 0 && off + 4 == frameObjs[obj].size) return pAccess(obj, off, Ty.f32, store);
     if (off < 0 || off + slotSize(ty) > frameObjs[obj].size) return false;
     uint* link = &pHead[obj];
-    if (!a64)
-    {   // a double that is also accessed as two floats, or the other way around, is two floats
-        uint prev = none;
-        while (*link != none && pSlots[*link].off < off) { prev = *link; link = &pSlots[*link].next; }
-        const at = *link != none && pSlots[*link].off == off ? *link : none;
-        if (ty == Ty.f32)
+    uint prev = none;
+    while (*link != none && pSlots[*link].off < off) { prev = *link; link = &pSlots[*link].next; }
+    const at = *link != none && pSlots[*link].off == off ? *link : none;
+    if (slotSize(ty) == 4)
+    {
+        const s = at != none ? at : prev;
+        const sty = s != none ? pSlots[s].ty : Ty.none;
+        if (((sty == Ty.f64 && !a64) || (sty == Ty.i64 && !kernNoHalves)) && off - pSlots[s].off < 8 && !(at != none && ty == Ty.i32 && sty == Ty.i64 && !store))
         {
-            const s = at != none ? at : prev;
-            if (s != none && pSlots[s].ty == Ty.f64 && off - pSlots[s].off <= 4)
-            {
-                if ((off - pSlots[s].off) & 3) return false;
-                if (pCount[obj] >= 32) return false;
-                pCount[obj]++;
-                pSlots[s].ty = Ty.f32;
-                const hi = pSlots.push(PSlot(obj, pSlots[s].off + 4, Ty.f32, pSlots[s].stored, pSlots[s].next));
-                pSlots[s].next = hi;
-                pSlots[pSlots[s].off == off ? s : hi].stored |= store;
-                return true;
-            }
-        }
-        else if (ty == Ty.f64)
-        {
-            const next = at != none ? pSlots[at].next : *link;
-            if ((at != none && pSlots[at].ty == Ty.f32) || (at == none && next != none && pSlots[next].off == off + 4 && pSlots[next].ty == Ty.f32))
-                return pAccess(obj, off, Ty.f32, store) && pAccess(obj, off + 4, Ty.f32, store);
+            if ((off - pSlots[s].off) & 3 || (sty == Ty.f64 && ty != Ty.f32) || pCount[obj] >= 32) return false;
+            pCount[obj]++; pEdits++;
+            const ubyte half = sty == Ty.f64 ? Ty.f32 : Ty.i32;
+            const hi = pSlots.push(PSlot(obj, pSlots[s].off + 4, half, pSlots[s].stored, half == Ty.i32, pSlots[s].next));
+            pSlots[s].ty = half; pSlots[s].soft = half == Ty.i32; pSlots[s].next = hi;
+            return pAccess(obj, off, ty, store, soft);
         }
     }
-    else
-        while (*link != none && pSlots[*link].off < off) link = &pSlots[*link].next;
-    if (*link != none && pSlots[*link].off == off)
+    else if ((ty == Ty.f64 && !a64) || (ty == Ty.i64 && !kernNoHalves))
     {
-        auto sl = &pSlots[*link];
-        if (sl.ty == ty) { sl.stored |= store; return true; }
+        const next = at != none ? pSlots[at].next : *link;
+        const nextHalf = next != none && pSlots[next].off < off + 8;
+        bool four(uint s) { return s != none && slotSize(pSlots[s].ty) == 4; }
+        if (ty == Ty.f64 ? (at != none && pSlots[at].ty == Ty.f32) || (at == none && nextHalf)
+                         : nextHalf || (four(at) && pSlots[at].stored))
+        {
+            const ubyte half = ty == Ty.f64 ? Ty.f32 : Ty.i32;
+            return pAccess(obj, off, half, store, half == Ty.i32) && pAccess(obj, off + 4, half, store, half == Ty.i32);
+        }
+    }
+    if (at != none)
+    {
+        auto sl = &pSlots[at];
+        if (sl.ty == ty) { sl.stored |= store; sl.soft &= soft; return true; }
+        if (slotSize(ty) == 4 && slotSize(sl.ty) == 4 && (sl.soft || soft))
+        {
+            if (sl.soft && !soft) { sl.ty = ty; sl.soft = false; pEdits++; }
+            sl.stored |= store;
+            return true;
+        }
         if (isFloat(sl.ty) || isFloat(ty)) return false;
-        if (slotSize(ty) < slotSize(sl.ty)) return !store;     // a part read
+        if (slotSize(ty) < slotSize(sl.ty)) { sl.soft = false; return !store; }     // a part read
         if (sl.stored) return false;
-        sl.ty = ty; sl.stored = store;      // what was read in part so far is a part of this
+        sl.ty = ty; sl.stored = store; sl.soft = soft; pEdits++;     // what was read in part so far is a part of this
         return true;
     }
     if (pCount[obj] >= 32) return false;
-    pCount[obj]++;
-    *link = pSlots.push(PSlot(obj, cast(uint)off, ty, store, *link));
+    pCount[obj]++; pEdits++;
+    *link = pSlots.push(PSlot(obj, cast(uint)off, ty, store, soft, *link));
     return true;
 }
+private __gshared bool kernNoHalves;     // DMD_KERN_NOHALVES=1: words are not split
 
 private uint pFind(uint obj, uint off)
 {
@@ -3580,6 +3592,7 @@ bool promoteFrameObjects()
         const m = getenv("DMD_KERN_PROMOTEMAX");
         pMax = m ? atoi(m) : -1;
         promoteWhy = getenv("DMD_KERN_PROMOTEWHY") !is null;
+        kernNoHalves = getenv("DMD_KERN_NOHALVES") !is null;
         promoteLog = getenv("DMD_KERN_PROMOTELOG") !is null;
     }
     foreach (ri; 0 .. rpoList.n)
@@ -3694,7 +3707,7 @@ bool promoteFrameObjects()
                 {
                     if (isFloat(i.ty) != isFloatVal(val) || (isFloat(i.ty) && ins[val].ty != i.ty) ||
                         !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pKill(o, 3106);
-                    else if (i.ty == Ty.f64 && !a64) pWide.push(v);
+                    else if (slotSize(i.ty) == 8) pWide.push(v);
                 }
                 continue;
             }
@@ -3817,7 +3830,7 @@ bool promoteFrameObjects()
                                 const sl = pSlots[t0[k]];
                                 if (sl.off <= off && off < sl.off + slotSize(sl.ty)) has = true;
                             }
-                            if (!has && !pAccess(c.sobj, off, Ty.i32, false)) done = false;
+                            if (!has && !pAccess(c.sobj, off, Ty.i32, false, true)) done = false;
                         }
                         pKill(o, 3195);
                         if (done) pState[o] = 1;    // (looked at again with the new slots)
@@ -3841,21 +3854,21 @@ bool promoteFrameObjects()
                 foreach (k; 0 .. n)
                 {
                     const sl = pSlots[t0[k]];
-                    const n0 = pCount[to];
-                    if (!pAccess(to, sl.off - foff + toff, sl.ty, true)) { pKill(from, 3215); pKill(to, 3215); changed = true; break; }
-                    if (pCount[to] != n0) changed = true;
+                    const n0 = pEdits;
+                    if (!pAccess(to, sl.off - foff + toff, sl.ty, true, sl.soft)) { pKill(from, 3215); pKill(to, 3215); changed = true; break; }
+                    if (pEdits != n0) changed = true;
                 }
                 if (!pState[from]) break;
             }
         }
-        // a double stored that is two floats takes two instructions
+        // a word or double stored to two slots takes two instructions
         foreach (v; pWide[])
         {
             int off;
             const o = pObjOf(resolve(ins[v].a), off);
             if (!pCand(o) || (v + 1 < ins.n && blockOf[v + 1] == blockOf[v] && ins[v + 1].op == Op.nop)) continue;
             const s = pFind(o, off + cast(int)ins[v].c);
-            if (s == none || pSlots[s].ty != Ty.f64) { pKill(o, 3240); changed = true; }
+            if (s == none || slotSize(pSlots[s].ty) != 8) { pKill(o, 3240); changed = true; }
         }
         // slots of an object must not overlap
         foreach (k; 0 .. nobj)
@@ -3996,6 +4009,13 @@ bool promoteFrameObjects()
                     i.op = Op.fpair; i.a = x; i.b = y; i.c = 0; i.fl = 0;
                     continue;
                 }
+                if (ins[v].ty == Ty.i64 && slotSize(pSlots[sl].ty) == 4)
+                {   // two halves
+                    const y = readVar(var(o, pSlots[sl].off + 4), b);
+                    auto i = &ins[v];
+                    i.op = Op.ipair; i.a = x; i.b = y; i.c = 0; i.fl = 0;
+                    continue;
+                }
                 auto i = &ins[v];
                 if (pSlots[sl].ty != i.ty)
                 {   // the low bytes of the slot, as a load of them gives them
@@ -4059,6 +4079,22 @@ bool promoteFrameObjects()
                     if (k2 == none) continue;
                     ins[v + 1] = Ins(Op.fhigh, Ty.f32, 0, val, 0, 0);
                     writeVar(k2, b, v + 1);
+                    continue;
+                }
+                if (ins[v].ty == Ty.i64 && slotSize(varTy[k]) == 4)
+                {
+                    const k2 = var(o, off + cast(int)ins[v].c + 4);
+                    const f1 = isFloat(varTy[k]), f2 = isFloat(varTy[k2]);
+                    if (ins[val].op == Op.ipair && isFloatVal(resolve(ins[val].a)) == f1 && isFloatVal(resolve(ins[val].b)) == f2)
+                    {
+                        writeVar(k, b, resolve(ins[val].a)); writeVar(k2, b, resolve(ins[val].b));
+                        kill(v);
+                        continue;
+                    }
+                    const c32 = konst(Ty.i64, 32);
+                    ins[v] = f1 ? Ins(Op.flow, Ty.f32, 0, val, 0, 0) : Ins(Op.zext, Ty.i64, 0, val, 0, 32);
+                    ins[v + 1] = f2 ? Ins(Op.fhigh, Ty.f32, 0, val, 0, 0) : Ins(Op.shr, Ty.i64, 0, val, c32, 0);
+                    writeVar(k, b, v); writeVar(k2, b, v + 1);
                     continue;
                 }
                 writeVar(k, b, asLoaded(v, val, ins[v].ty));

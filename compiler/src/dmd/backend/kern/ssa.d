@@ -64,9 +64,10 @@ enum Op : ubyte
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
     vdup,               // ty v4: a (a 32 bit value) in every lane
-    // x86-64: two floats as the double that passes or copies them
-    fpair,              // ty f64: the floats a (low half) and b
-    flow, fhigh,        // ty f32: the low and high half of the f64 a
+    // the halves of 64 bits
+    fpair,              // x86-64, ty f64: the floats a (low half) and b
+    ipair,              // ty i64: the 32 bit integers or floats a (low half) and b
+    flow, fhigh,        // ty f32: the low and high half of a, an i64 or (x86-64) f64
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -218,7 +219,7 @@ private ubyte opProp(Op op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
-        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
@@ -853,8 +854,8 @@ void store(ubyte ty, Addr a, uint val)
 {
     const s = emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
     B[cur].memEpoch++;
-    // (room for the second half, should the variable stored to turn out to be two floats: promoteFrameObjects)
-    if (ty == Ty.f64 && !a64) emitRaw(Op.nop, Ty.none, 0, 0, 0);
+    // (room for the second half, should the variable stored to turn out to be two: promoteFrameObjects)
+    if ((ty == Ty.f64 && !a64) || (ty == Ty.i64 && ins[a.base].op == Op.frameaddr)) emitRaw(Op.nop, Ty.none, 0, 0, 0);
     if (storeEpoch.n <= s) { const n0 = storeEpoch.n; storeEpoch.setLen(s + 1); foreach (k; n0 .. s) storeEpoch[k] = none; }
     storeEpoch[s] = B[cur].memEpoch;
     // the stores before it that it cannot have overwritten still forward their values
@@ -2287,6 +2288,7 @@ private uint foldedValue(uint v)
             const y = constVal(b) & mask;
             if (op == Op.and && ty >= Ty.i32 && (y & (y + 1)) == 0 && regMax(a) <= y) return a;      // the bits are clear already
             if (y == 0) return op == Op.mul || op == Op.and ? konst(ty, 0) : a;
+            if (op == Op.shr && y == 32 && ins[a].op == Op.ipair) { const h = resolve(ins[a].b); if (!isFloatVal(h) && regMax(h) <= uint.max) return h; }
             if (y == 1 && op == Op.mul) return a;
             if (y == mask && op == Op.and) return a;
             return none;
@@ -2301,7 +2303,16 @@ private uint foldedValue(uint v)
     if (op == Op.flow || op == Op.fhigh)
     {
         if (ins[a].op == Op.fpair) return resolve(op == Op.flow ? ins[a].a : ins[a].b);
+        if (ins[a].op == Op.ipair) { const h = resolve(op == Op.flow ? ins[a].a : ins[a].b); return isFloatVal(h) ? h : none; }
         return isConst(a) ? konst(ty, op == Op.flow ? cast(uint)constVal(a) : constVal(a) >> 32) : none;
+    }
+    if (op == Op.ipair)
+    {
+        if (isConst(a) && isConst(b)) return konst(ty, cast(uint)constVal(a) | constVal(b) << 32);
+        const x = &ins[a], y = &ins[b];
+        const src = resolve(x.a);
+        const lo = x.op == Op.flow || (x.op == Op.zext && x.c == 32), hi = y.op == Op.fhigh || (y.op == Op.shr && isConst(resolve(y.b)) && constVal(resolve(y.b)) == 32);
+        return lo && hi && src == resolve(y.a) && ins[src].ty == Ty.i64 ? src : none;
     }
     if (op == Op.fpair)
     {
@@ -2312,6 +2323,7 @@ private uint foldedValue(uint v)
     {
         if (isConst(a)) return ext(op, ty, a, ins[v].c);
         const c = ins[v].c;
+        if (op == Op.zext && c == 32 && ins[a].op == Op.ipair) { const h = resolve(ins[a].a); return !isFloatVal(h) && regMax(h) <= uint.max ? h : none; }
         return c < 64 && ty >= Ty.i32 && regMax(a) < (1UL << (op == Op.zext ? c : c - 1)) ? a : none;
     }
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))

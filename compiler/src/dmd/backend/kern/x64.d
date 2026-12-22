@@ -898,11 +898,27 @@ void emitIns(uint v)
     case Op.flow:
     {
         const d = dst(v);
-        fmovRR(d, fp(i.a, X14));
+        if (isFloatVal(i.a)) fmovRR(d, fp(i.a, X14)); else fFromGp(d, gp(i.a, RAX), Ty.f32);
+        finish(v, d); return;
+    }
+    case Op.ipair:
+    {
+        const d = dst(v);
+        if (isFloatVal(i.b)) rr(0x66, 0x0F7E, false, fp(i.b, X15) - 16, RDX); else movRR(RDX, gp(i.b, RDX), false);     // movd
+        if (isFloatVal(i.a)) rr(0x66, 0x0F7E, false, fp(i.a, X15) - 16, RAX); else rr(0, 0x89, false, gp(i.a, RAX), RAX);
+        rr(0, 0xC1, true, 4, RDX); b8(32);
+        rr(0, 0x09, true, RDX, RAX);
+        movRR(d, RAX);
         finish(v, d); return;
     }
     case Op.fhigh:
     {
+        if (!isFloatVal(i.a))
+        {
+            const x = dst(v);
+            movRR(RAX, gp(i.a, RAX)); rr(0, 0xC1, true, 5, RAX); b8(32); fFromGp(x, RAX, Ty.f32);
+            finish(v, x); return;
+        }
         const d = dst(v); const a = fp(i.a, X15);
         rr(0x66, 0x0F70, false, d - 16, a - 16); b8(0x55);                      // pshufd d, a, 1,1,1,1
         finish(v, d); return;
