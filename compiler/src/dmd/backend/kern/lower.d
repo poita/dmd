@@ -3282,7 +3282,7 @@ private bool kernFinish(Symbol* sfunc)
         }
         __gshared int noMem = -1;
         if (noMem < 0) noMem = getenv("DMD_KERN_NOMEM") !is null;
-        if (!noMem) { import dmd.backend.kern.mem : carryLoads; if (carryLoads()) cleanPhis(); }
+        if (!noMem) { import dmd.backend.kern.mem : carryLoads, keepFromBefore; if (carryLoads()) cleanPhis(); if (keepFromBefore()) cleanPhis(); }
         reduceStrength();
         gvnLicm();
         foreach (ri; 0 .. rpoList.n) resolveHoisted(B[rpoList[ri]]);     // operands that became copies

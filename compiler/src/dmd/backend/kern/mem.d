@@ -132,6 +132,7 @@ private bool readable(uint h, Loc l)
         {
             if (budget-- == 0) return false;
             const m = rpoList[ri];
+            if (B[m].term == Term.exit) continue;       // (a failed check)
             foreach (v; B[m].first .. B[m].last) if (ins[v].op == Op.call) return false;
         }
         if (budget-- == 0) return false;
@@ -195,6 +196,207 @@ private void carry(uint h, Loc l)
         }
     }
     cur = saveCur;
+}
+
+// ---------------------------------------------------------------- values from the time before
+
+private __gshared
+{
+    Vec!uint passed;        // stores met by findBefore
+}
+
+private bool folds(uint x, uint h, uint k, out long c, int depth = 0)
+{
+    x = resolve(x);
+    if (ins[x].op == Op.phi && blockOf[x] == h) x = resolve(phiops[ins[x].a + k]);
+    if (isConst(x)) { c = constVal(x); return true; }
+    long a, b;
+    if (depth > 4 || ins[x].ty != Ty.i64 || (ins[x].op != Op.add && ins[x].op != Op.shl) ||
+        !folds(ins[x].a, h, k, a, depth + 1) || !folds(ins[x].b, h, k, b, depth + 1)) return false;
+    c = ins[x].op == Op.add ? a + b : a << (b & 63);
+    return true;
+}
+
+/// Is y, computed in the loop with header h or before it, what x is once its phis of h have their k-th operands?
+/// (k == none: is it the same value?)
+private bool matches(uint x, uint y, uint h, uint k, int depth = 0)
+{
+    x = resolve(x); y = resolve(y);
+    if (k != none && ins[x].op == Op.phi && blockOf[x] == h) return matches(phiops[ins[x].a + k], y, h, none, depth);
+    if (k == none && x == y) return true;
+    if (k != none)
+    {   // (what folds once the phi is a constant: row[j] when j starts from 0)
+        long c;
+        if (folds(x, h, k, c)) return isConst(y) && constVal(y) == c;
+        if (ins[x].op == Op.add && folds(ins[x].b, h, k, c) && c == 0) return matches(ins[x].a, y, h, k, depth + 1);
+    }
+    if (isConst(x)) return isConst(y) && constVal(x) == constVal(y);
+    if (ins[x].op == Op.add || ins[x].op == Op.shl || ins[x].op == Op.sub || ins[x].op == Op.mul || ins[x].op == Op.zext || ins[x].op == Op.sext)
+    {
+        if (ins[x].op == ins[y].op && ins[x].ty == ins[y].ty && depth < 5 && matches(ins[x].a, ins[y].a, h, k, depth + 1) &&
+            (hasB(ins[x].op) ? matches(ins[x].b, ins[y].b, h, k, depth + 1) : ins[x].c == ins[y].c))
+            return true;
+    }
+    if (x != y) return false;
+    return isVirtual(ins[x].op) || B[blockOf[x]].rpo < B[h].rpo && dominates(blockOf[x], h);
+}
+
+/// Goes back from the end of block b (or from instruction `at` in it) to block last, over all that may have run
+/// in between. Returns: the load or store of what `load` reads next time (see matches), or none. With load == none:
+/// last if there is no call, else none. The stores passed are in `passed`.
+private uint findBefore(uint b, uint at, uint last, uint load, uint h, uint k)
+{
+    passed.n = 0;
+    uint budget = 24;
+    while (true)
+    {
+        for (uint v = at == none ? B[b].last : at; v-- > B[b].first; )
+        {
+            const op = ins[v].op;
+            if (blockOf[v] != b) continue;
+            if (op == Op.call || op == Op.memcpy) return none;
+            if (op != Op.store && op != Op.load) continue;
+            if (load != none && ins[v].ty == ins[load].ty && ins[v].c == ins[load].c && v != load && matches(ins[load].a, ins[v].a, h, k)) return v;
+            if (op == Op.store) { if (passed.n == 16) return none; passed.push(v); }
+        }
+        at = none;
+        if (b == last) return load == none ? last : none;
+        const d = B[b].idom;
+        if (d == b || d == none || B[b].memEpoch != countStores(b)) return none;
+        const to = B[b].loop == b && b != h && loopEnd[b] != none ? loopEnd[b] + 1 : B[b].rpo;
+        foreach (ri; B[d].rpo + 1 .. to)
+        {
+            if (budget-- == 0) return none;
+            const m = rpoList[ri];
+            if (B[m].term == Term.exit) continue;       // (a failed check)
+            foreach (v; B[m].first .. B[m].last)
+            {
+                const op = ins[v].op;
+                if (op == Op.call || op == Op.memcpy) return none;
+                if (op == Op.store) { if (passed.n == 16) return none; passed.push(v); }
+            }
+            if (B[m].memEpoch != countStores(m)) return none;
+        }
+        if (budget-- == 0) return none;
+        b = d;
+    }
+}
+
+/// (a block with more epochs than stores has an access that must stay as it is)
+private uint countStores(uint b)
+{
+    uint n = 0;
+    if (B[b].memEpoch) foreach (v; B[b].first .. B[b].last) if (blockOf[v] == b && ins[v].op == Op.store) n++;
+    return n;
+}
+
+private bool passedClobber(uint v)
+{
+    const base = resolve(ins[v].a);
+    foreach (s; passed[])
+        if (mayAlias(base, cast(int)ins[v].c, tyBytes(ins[v].ty), resolve(ins[s].a), cast(int)ins[s].c, tyBytes(ins[s].ty))) return true;
+    return false;
+}
+
+/* A loop that loads what it stored (or loaded) the time before, at a place that moves along
+ *      row[j + 1] = f(row[j]);
+ * keeps the value in a register, where the first value is known when the loop is entered, or can be loaded
+ * there as the loop does it first thing. A value that was loaded before is kept only where the loop has other
+ * ways out than its test: it might be done four at a time otherwise.
+ * Returns: whether there was one
+ */
+bool keepFromBefore()
+{
+    bool any = false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const h = rpoList[ri];
+        if (B[h].loop != h || B[h].npred != 2 || loopEnd[h] == none || loopEnd[h] - ri > 24 || B[h].phiHead == none) continue;
+        uint kLatch = none, kEntry = none, latch, from, k = 0;
+        for (uint e = B[h].predHead; e != none; e = edges[e].next, k++)
+        {
+            const f = edges[e].from;
+            if (!B[f].reach) continue;
+            if (B[f].rpo >= ri) { kLatch = k; latch = f; } else { kEntry = k; from = f; }
+        }
+        if (kLatch == none || kEntry == none || !dominates(h, latch)) continue;
+        uint made = 0, exits = 0;
+        foreach (r2; ri .. loopEnd[h] + 1)
+        {
+            const b = rpoList[r2];
+            foreach (s; 0 .. nsuccs(B[b]))
+            {
+                const t = succ(B[b], s);
+                if ((B[t].rpo < ri || B[t].rpo > loopEnd[h]) && B[t].term != Term.exit) exits++;
+            }
+        }
+        foreach (r2; ri .. loopEnd[h] + 1)
+        {
+            const b = rpoList[r2];
+            if (B[b].loop != h || !dominates(b, latch)) continue;
+            foreach (v; B[b].first .. B[b].last)
+            {
+                if (made == 4 || ins[v].op != Op.load || blockOf[v] != b || isVec(ins[v].ty) || (ins[v].fl & Fvolatile)) continue;
+                // (does the address move with a phi of the loop?)
+                if (matches(ins[v].a, ins[v].a, h, none) && matches(ins[v].a, ins[v].a, h, kLatch)) continue;
+                const w = findBefore(latch, none, h, v, h, kLatch);
+                if (w == none || (ins[w].op == Op.load && exits < 2) || (ins[w].fl & Fvolatile) || passedClobber(w)) continue;
+                if (findBefore(b, v, h, none, h, none) == none || passedClobber(v)) continue;
+                uint first = none;
+                const e = findBefore(from, none, none, v, h, kEntry);
+                if (e != none && !(ins[e].fl & Fvolatile) && !passedClobber(e)) first = ins[e].op == Op.store ? resolve(ins[e].b) : e;
+                else if (b == h && B[from].term == Term.jmp)
+                {
+                    const saveCur = cur;
+                    cur = from;
+                    const n0 = ins.n;
+                    uint make(uint x)
+                    {
+                        x = resolve(x);
+                        if (ins[x].op == Op.phi && blockOf[x] == h) return resolve(phiops[ins[x].a + kEntry]);
+                        if (isVirtual(ins[x].op) || blockOf[x] != h && dominates(blockOf[x], from)) return x;
+                        const i = ins[x];
+                        if (i.op == Op.zext || i.op == Op.sext) return ext(i.op, i.ty, make(i.a), i.c);
+                        const a = make(i.a);
+                        return binop(i.op, i.ty, a, make(i.b));
+                    }
+                    if (!canMake(ins[v].a, h, from, 0)) { cur = saveCur; continue; }
+                    const addr = make(ins[v].a);
+                    first = emitRaw(Op.load, ins[v].ty, addr, B[from].memEpoch, ins[v].c, Fpinned);
+                    appendHoisted(n0, from);
+                    cur = saveCur;
+                }
+                if (first == none) continue;
+                const again = ins[w].op == Op.store ? resolve(ins[w].b) : w;
+                const saveCur = cur;
+                cur = h;
+                const at = phiops.n;
+                foreach (n; 0 .. 2) phiops.push(n == kEntry ? first : again);
+                const p = emitRaw(Op.phi, ins[v].ty, at, 2, 0);
+                cur = saveCur;
+                phiNext.setLen(ins.n);
+                phiNext[p] = B[h].phiHead; B[h].phiHead = p;
+                ins[v].op = Op.copy; ins[v].a = p; ins[v].fl &= cast(ushort) ~cast(int) Fpinned;
+                made++;
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+private bool canMake(uint x, uint h, uint from, int depth)
+{
+    x = resolve(x);
+    if (ins[x].op == Op.phi && blockOf[x] == h || isVirtual(ins[x].op)) return true;
+    if (blockOf[x] != h && dominates(blockOf[x], from)) return true;
+    if (depth > 5) return false;
+    switch (ins[x].op)
+    {
+        case Op.add: case Op.sub: case Op.shl: case Op.mul: return canMake(ins[x].a, h, from, depth + 1) && canMake(ins[x].b, h, from, depth + 1);
+        case Op.zext: case Op.sext: return canMake(ins[x].a, h, from, depth + 1);
+        default: return false;
+    }
 }
 
 /// Removes stores to what is stored to again before anything can read it, within a block
