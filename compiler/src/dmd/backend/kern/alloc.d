@@ -438,7 +438,7 @@ private void computeWant()
         const v = order[p];
         if (v == none || want[v] == none) continue;
         auto i = &ins[v];
-        const fop = i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp;
+        const fop = (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp) || i.op == Op.fpair || i.op == Op.flow;
         if (((i.op < Op.add || i.op > Op.zext) && !fop) || (i.fl & Ffused)) continue;
         const commut = i.op == Op.add || i.op == Op.mul || i.op == Op.and || i.op == Op.or || i.op == Op.xor || i.op == Op.fadd || i.op == Op.fmul;
         if (!isVirtual(ins[i.a].op) && want[i.a] == none && ins[i.a].op != Op.phi) want[i.a] = want[v];
@@ -826,7 +826,7 @@ void regalloc()
             if (i.op == Op.param && i.c >= fpBase && i.c < fpBase + 32 && (fcand >> (i.c - fpBase)) & 1) hint = i.c;
             if (.hint[v] != NOREG && .hint[v] >= fpBase && (fcand >> (.hint[v] - fpBase)) & 1) hint = .hint[v];
             else
-            if (i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp && !isVirtual(ins[i.a].op) && regOf[i.a] >= fpBase && regOf[i.a] != NOREG && (fcand >> (regOf[i.a] - fpBase)) & 1) hint = regOf[i.a];
+            if (((i.op >= Op.fadd && i.op <= Op.fsqrt && i.op != Op.fcmp) || i.op == Op.fpair || i.op == Op.flow) && !isVirtual(ins[i.a].op) && regOf[i.a] >= fpBase && regOf[i.a] != NOREG && (fcand >> (regOf[i.a] - fpBase)) & 1) hint = regOf[i.a];
             const r = hint != NOREG ? hint : cast(ubyte)(fpBase + ((fcand & fpCallerSaved) ? bsfU(fcand & fpCallerSaved) : bsfU(fcand)));
             fpFree &= ~(1u << (r - fpBase));
             usedCalleeF |= (1u << (r - fpBase)) & fpCalleeSaved;

@@ -768,6 +768,26 @@ void emitIns(uint v)
         rr(0, i.op == Op.fneg ? 0x0F57 : 0x0F54, false, d - 16, X15 - 16);     // xorps / andps
         finish(v, d); return;
     }
+    case Op.fpair:
+    {
+        const d = dst(v);
+        const a = fp(i.a, X14), b = fp(i.b, X15);
+        if (d == b && d != a) { fmovRR(X14, a); rr(0, 0x0F14, false, X14 - 16, b - 16); fmovRR(d, X14); }
+        else { fmovRR(d, a); rr(0, 0x0F14, false, d - 16, b - 16); }           // unpcklps
+        finish(v, d); return;
+    }
+    case Op.flow:
+    {
+        const d = dst(v);
+        fmovRR(d, fp(i.a, X14));
+        finish(v, d); return;
+    }
+    case Op.fhigh:
+    {
+        const d = dst(v); const a = fp(i.a, X15);
+        rr(0x66, 0x0F70, false, d - 16, a - 16); b8(0x55);                      // pshufd d, a, 1,1,1,1
+        finish(v, d); return;
+    }
     case Op.fsqrt:
     {
         const d = dst(v); const a = fp(i.a, X15);

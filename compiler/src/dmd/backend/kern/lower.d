@@ -241,6 +241,8 @@ private TI tinfoScalar(tym_t ety, type* et = null)
     {
         if (tyb == TYfloat || tyb == TYifloat) return TI(K.flt, Ty.f32, 4);
         if (tyb == TYdouble || tyb == TYidouble || tyb == TYdouble_alias) return TI(K.flt, Ty.f64, 8);
+        // (what cgelem makes of an aggregate in two floating point registers; nothing here computes with complex numbers)
+        if (tyb == TYcdouble && config.target_cpu != TARGET_AArch64) return TI(K.agg, Ty.i64, 16);
         return TI(K.bad, Ty.none, 0);
     }
     switch (sz)
@@ -282,6 +284,19 @@ TI tinfo(elem* e)
                 break;
         }
     }
+    if (tyb == TYcdouble && !a64)
+    {   /* x86-64: cgelem gives an aggregate that goes in two floating point registers this type,
+         * whatever it is made of
+         */
+        type* t = e.ET;
+        if (!t && e.Eoper == OPvar && e.Voffset == 0) t = e.Vsym.Stype;
+        if (!t && (e.Eoper == OPeq || e.Eoper == OPstreq || e.Eoper == OPcomma))
+        {
+            const ti = e.Eoper == OPcomma ? tinfo(e.E2) : tinfo(e.E1);
+            if (ti.kind == K.agg) return ti;
+        }
+        if (t && tyaggregate(t.Tty)) return TI(K.agg, Ty.i64, cast(uint)type_size(t));
+    }
     return tinfo(e.Ety, e.ET);
 }
 
@@ -291,6 +306,22 @@ private bool isStackClass(SC c)
 {
     return c == SC.auto_ || c == SC.register || c == SC.fastpar || c == SC.parameter || c == SC.regpar ||
            c == SC.shadowreg || c == SC.bprel || c == SC.pseudo || c == SC.stack;
+}
+
+/// x86-64: whether the first 8 bytes of an aggregate go in a floating point register
+private bool sseAggregate(type* t)
+{
+    import dmd.backend.x86.cod1 : argtypes;
+    if (tybasic(t.Tty) == TYcdouble) return true;
+    if (tybasic(t.Tty) == TYstruct)
+    {
+        const st = t.Ttag.Sstruct;
+        return st.Sarg1type && tyfloating(st.Sarg1type.Tty) != 0;
+    }
+    if (tybasic(t.Tty) != TYarray) return false;
+    type* t1, t2;
+    argtypes(t, t1, t2);
+    return t1 && tyfloating(t1.Tty);
 }
 
 uint localIndex(Symbol* s)
@@ -594,10 +625,15 @@ private void classifyInit()
             const keep = config.fulltypes && !(config.flags4 & CFG4optimized) &&
                 (!(s.Sident.ptr[0] == '_' && (s.Sident.ptr[1] == '_' || s.Sident.ptr[1] == 'T')) ||
                  strcmp(s.Sident.ptr, "__closptr") == 0);   // which locates the variables of a closure
-            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.fastpar || cls == SC.parameter;
+            fo.pinned = (s.ty() & mTYvolatile) || keep || cls == SC.parameter ||
+                (cls == SC.fastpar && (a64 || ti.kind != K.agg));       // (x86-64: floats come two in a register)
             if ((s.ty() & mTYvolatile) || keep) fo.state = 0;
             else if (ti.kind == K.int_ || ti.kind == K.flt) { fo.state = 1; fo.ty = ti.ty; }
             else if (ti.kind == K.pair) fo.state = 2;
+            else if (ti.kind == K.agg && !a64 && fo.size <= 16 && sseAggregate(s.Stype))
+            {   // what goes in floating point registers is left to promoteFrameObjects(), which knows halves of them
+                fo.agg = true; fo.noFields = true; fo.state = 0;
+            }
             else if (ti.kind == K.agg && !kernNoSroa)
             {   // a small aggregate that is only used whole, or as one or two words
                 fo.agg = true;
@@ -833,6 +869,9 @@ void aggStore(uint dst, V v, uint size)
     }
     const n1 = size < 8 ? size : 8;
     const n2 = size > 8 ? size - 8 : 0;
+    // the low float of a double is all there is to store of it
+    if (n1 == 4 && v.lo != none && ins[v.lo].ty == Ty.f64) v.lo = pure_(Op.flow, Ty.f32, v.lo, 0, 0);
+    if (n2 == 4 && v.hi != none && ins[v.hi].ty == Ty.f64) v.hi = pure_(Op.flow, Ty.f32, v.hi, 0, 0);
     bool exact(uint n, uint x) { return isFloat(ins[x].ty) ? n == (ins[x].ty == Ty.f32 ? 4 : 8) : (n == 1 || n == 2 || n == 4 || n == 8); }
     if (v.lo == none || !exact(n1, v.lo) || (v.hi != none && !exact(n2, v.hi)) || (n2 && v.hi == none))
     {
@@ -2277,6 +2316,12 @@ private V lower(elem* e, bool unused = false)
     }
     case OPpair: case OPrpair:
     {
+        if (tinfo(e).kind == K.agg && tinfo(e.E1).kind == K.flt && tinfo(e.E2).kind == K.flt && tysize(e.E1.Ety) == 8)
+        {   // an aggregate in two floating point registers
+            const x = val(lower(e.E1).lo), y = val(lower(e.E2).lo);
+            if (op == OPpair) { r.lo = x; r.hi = y; } else { r.hi = x; r.lo = y; }
+            return r;
+        }
         if (tinfo(e).kind != K.pair || tinfo(e.E1).kind != K.int_ || tinfo(e.E2).kind != K.int_ ||
             tysize(e.E1.Ety) != 8 || tysize(e.E2.Ety) != 8) { bail("pair type"); return r; }
         const a = val(lower(e.E1).lo), b = val(lower(e.E2).lo);
@@ -3394,6 +3439,7 @@ private __gshared
     Vec!PCopy pCopies;
     Vec!bool pFilled;
     Vec!uint pUses;         // per instruction: number of uses
+    Vec!uint pWide;         // the stores of doubles
     Vec!uint pPair;         // per instruction: the load of a word copy: the index in pCopies
 }
 
@@ -3425,9 +3471,39 @@ private bool pCand(uint o) { return o != none && o < pState.n && pState[o] != 0;
  */
 private bool pAccess(uint obj, long off, ubyte ty, bool store)
 {
+    // (x86-64: the last float of an aggregate may be read or written as the low half of a double)
+    if (ty == Ty.f64 && !a64 && off >= 0 && off + 4 == frameObjs[obj].size) return pAccess(obj, off, Ty.f32, store);
     if (off < 0 || off + slotSize(ty) > frameObjs[obj].size) return false;
     uint* link = &pHead[obj];
-    while (*link != none && pSlots[*link].off < off) link = &pSlots[*link].next;
+    if (!a64)
+    {   // a double that is also accessed as two floats, or the other way around, is two floats
+        uint prev = none;
+        while (*link != none && pSlots[*link].off < off) { prev = *link; link = &pSlots[*link].next; }
+        const at = *link != none && pSlots[*link].off == off ? *link : none;
+        if (ty == Ty.f32)
+        {
+            const s = at != none ? at : prev;
+            if (s != none && pSlots[s].ty == Ty.f64 && off - pSlots[s].off <= 4)
+            {
+                if ((off - pSlots[s].off) & 3) return false;
+                if (pCount[obj] >= 32) return false;
+                pCount[obj]++;
+                pSlots[s].ty = Ty.f32;
+                const hi = pSlots.push(PSlot(obj, pSlots[s].off + 4, Ty.f32, pSlots[s].stored, pSlots[s].next));
+                pSlots[s].next = hi;
+                pSlots[pSlots[s].off == off ? s : hi].stored |= store;
+                return true;
+            }
+        }
+        else if (ty == Ty.f64)
+        {
+            const next = at != none ? pSlots[at].next : *link;
+            if ((at != none && pSlots[at].ty == Ty.f32) || (at == none && next != none && pSlots[next].off == off + 4 && pSlots[next].ty == Ty.f32))
+                return pAccess(obj, off, Ty.f32, store) && pAccess(obj, off + 4, Ty.f32, store);
+        }
+    }
+    else
+        while (*link != none && pSlots[*link].off < off) link = &pSlots[*link].next;
     if (*link != none && pSlots[*link].off == off)
     {
         auto sl = &pSlots[*link];
@@ -3516,7 +3592,7 @@ bool promoteFrameObjects()
         }
     }
     pState.setLen(nobj); pHead.setLen(nobj); pCount.setLen(nobj);
-    pSlots.n = 0; pCopies.n = 0;
+    pSlots.n = 0; pCopies.n = 0; pWide.n = 0;
     bool any = false;
     foreach (k; 0 .. nobj)
     {
@@ -3562,7 +3638,7 @@ bool promoteFrameObjects()
             if (i.op == Op.call) { lastCall = v; continue; }
             if (i.op != Op.store) continue;
             const l = resolve(i.b);
-            if (ins[l].op == Op.load && !isFloat(ins[l].ty) && ins[l].ty == i.ty && pUses[l] == 1 &&
+            if (ins[l].op == Op.load && (!isFloat(ins[l].ty) || (ins[l].ty == Ty.f64 && !a64)) && ins[l].ty == i.ty && pUses[l] == 1 &&
                 blockOf[l] == rpoList[ri] && l >= blk.first && l < v && (lastCall == none || lastCall < l))
             {
                 int soff, doff;
@@ -3608,7 +3684,7 @@ bool promoteFrameObjects()
                 if (pPair[val] != none && pCopies[pPair[val]].st == v) continue;
                 reject(i.b);
                 const o = pObjOf(resolve(i.a), off);
-                if (pCand(o) && isConst(val) && !isFloat(i.ty) && i.ty != Ty.i8)
+                if (pCand(o) && isConst(val) && (!isFloat(i.ty) || (i.ty == Ty.f64 && !a64)) && i.ty != Ty.i8)
                 {   // a constant: its bytes go to the slots it covers, whatever they are
                     pPair[v] = pCopies.push(PCopy(o, cast(uint)(off + cast(int)i.c), none, 0, slotSize(i.ty), none, v));
                     if (off + cast(int)i.c < 0) pKill(o, 3100);
@@ -3618,6 +3694,7 @@ bool promoteFrameObjects()
                 {
                     if (isFloat(i.ty) != isFloatVal(val) || (isFloat(i.ty) && ins[val].ty != i.ty) ||
                         !pAccess(o, cast(long)off + cast(int)i.c, i.ty, true)) pKill(o, 3106);
+                    else if (i.ty == Ty.f64 && !a64) pWide.push(v);
                 }
                 continue;
             }
@@ -3771,6 +3848,15 @@ bool promoteFrameObjects()
                 if (!pState[from]) break;
             }
         }
+        // a double stored that is two floats takes two instructions
+        foreach (v; pWide[])
+        {
+            int off;
+            const o = pObjOf(resolve(ins[v].a), off);
+            if (!pCand(o) || (v + 1 < ins.n && blockOf[v + 1] == blockOf[v] && ins[v + 1].op == Op.nop)) continue;
+            const s = pFind(o, off + cast(int)ins[v].c);
+            if (s == none || pSlots[s].ty != Ty.f64) { pKill(o, 3240); changed = true; }
+        }
         // slots of an object must not overlap
         foreach (k; 0 .. nobj)
         {
@@ -3903,6 +3989,13 @@ bool promoteFrameObjects()
                 if (!pCand(o)) continue;
                 const sl = pFind(o, off + cast(int)ins[v].c);
                 const x = readVar(pCount[sl], b);
+                if (ins[v].ty == Ty.f64 && pSlots[sl].ty == Ty.f32)
+                {   // two floats
+                    const y = pSlots[sl].off + 4 == frameObjs[o].size ? konst(Ty.f32, 0) : readVar(var(o, pSlots[sl].off + 4), b);
+                    auto i = &ins[v];
+                    i.op = Op.fpair; i.a = x; i.b = y; i.c = 0; i.fl = 0;
+                    continue;
+                }
                 auto i = &ins[v];
                 if (pSlots[sl].ty != i.ty)
                 {   // the low bytes of the slot, as a load of them gives them
@@ -3950,6 +4043,24 @@ bool promoteFrameObjects()
                 const o = pObjOf(resolve(ins[v].a), off);
                 if (!pCand(o)) continue;
                 const k = var(o, off + cast(int)ins[v].c);
+                if (ins[v].ty == Ty.f64 && varTy[k] == Ty.f32)
+                {   // two floats: the second half is made where store() left room
+                    const o2 = off + cast(int)ins[v].c + 4;
+                    const k2 = o2 == frameObjs[o].size ? none : var(o, o2);
+                    if (ins[val].op == Op.fpair)
+                    {
+                        writeVar(k, b, resolve(ins[val].a));
+                        if (k2 != none) writeVar(k2, b, resolve(ins[val].b));
+                        kill(v);
+                        continue;
+                    }
+                    ins[v] = Ins(Op.flow, Ty.f32, 0, val, 0, 0);
+                    writeVar(k, b, v);
+                    if (k2 == none) continue;
+                    ins[v + 1] = Ins(Op.fhigh, Ty.f32, 0, val, 0, 0);
+                    writeVar(k2, b, v + 1);
+                    continue;
+                }
                 writeVar(k, b, asLoaded(v, val, ins[v].ty));
             }
             else if (op == Op.memcpy)

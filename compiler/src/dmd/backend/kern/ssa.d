@@ -20,6 +20,7 @@ module dmd.backend.kern.ssa;
 import core.stdc.stdlib : realloc, calloc;
 import core.stdc.string : memset;
 import dmd.backend.cc : Srcpos;
+import dmd.backend.kern.lower : a64;
 
 nothrow:
 @nogc:
@@ -63,6 +64,9 @@ enum Op : ubyte
     trap,
     sel,                // c ? a : b, where c is a value (the third operand)
     vdup,               // ty v4: a (a 32 bit value) in every lane
+    // x86-64: two floats as the double that passes or copies them
+    fpair,              // ty f64: the floats a (low half) and b
+    flow, fhigh,        // ty f32: the low and high half of the f64 a
 }
 
 enum Cond : ubyte { eq, ne, lt, le, gt, ge, ult, ule, ugt, uge }
@@ -214,10 +218,11 @@ private ubyte opProp(Op op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
-        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
+        case Op.flow: case Op.fhigh:
             return PPURE | PHOIST;
         case Op.sdiv: case Op.udiv: case Op.smod: case Op.umod:
             return PB | PPURE;
@@ -848,6 +853,8 @@ void store(ubyte ty, Addr a, uint val)
 {
     const s = emitRaw(Op.store, ty, a.base, val, cast(uint)a.off, Fpinned);
     B[cur].memEpoch++;
+    // (room for the second half, should the variable stored to turn out to be two floats: promoteFrameObjects)
+    if (ty == Ty.f64 && !a64) emitRaw(Op.nop, Ty.none, 0, 0, 0);
     if (storeEpoch.n <= s) { const n0 = storeEpoch.n; storeEpoch.setLen(s + 1); foreach (k; n0 .. s) storeEpoch[k] = none; }
     storeEpoch[s] = B[cur].memEpoch;
     // the stores before it that it cannot have overwritten still forward their values
@@ -2242,6 +2249,16 @@ private uint foldedValue(uint v)
         return none;
     }
     if (op == Op.sel && sameValue(a, b)) return resolve(a);      // (both arms the same)
+    if (op == Op.flow || op == Op.fhigh)
+    {
+        if (ins[a].op == Op.fpair) return resolve(op == Op.flow ? ins[a].a : ins[a].b);
+        return isConst(a) ? konst(ty, op == Op.flow ? cast(uint)constVal(a) : constVal(a) >> 32) : none;
+    }
+    if (op == Op.fpair)
+    {
+        if (ins[a].op == Op.flow && ins[b].op == Op.fhigh && resolve(ins[a].a) == resolve(ins[b].a)) return resolve(ins[a].a);
+        return isConst(a) && isConst(b) ? konst(ty, cast(uint)constVal(a) | constVal(b) << 32) : none;
+    }
     if (op == Op.sext || op == Op.zext)
         return isConst(a) ? ext(op, ty, a, ins[v].c) : none;
     if (op == Op.cmp && !isFloat(ty) && ((isConst(a) && isConst(b)) || a == b))

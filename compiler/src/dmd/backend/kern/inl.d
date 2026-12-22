@@ -638,6 +638,7 @@ private uint expand(uint v, uint bi, SavedBody* sb)
             Ins i = sb.ins[j];
             if (vmap[j] != none) continue;      // parameters
             const w = emitRaw(i.op, i.ty, i.a, i.b, i.c, i.fl);
+            if (i.op == Op.store && i.ty == Ty.f64 && !a64) emitRaw(Op.nop, Ty.none, 0, 0, 0);     // as store() does
             vmap[j] = w;
             if (i.op == Op.phi)
             {
