@@ -1,0 +1,125 @@
+# Compares the code of dmd's code generators with that of LDC and gcc on random
+# programs (compiler/test/tools/fuzz). GitHub runs the schedule, and offers the
+# button to start a run, only when this file is on the default branch.
+name: fuzz
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to test
+        default: omega-d
+      seconds:
+        description: Seconds per fuzzer (there are nine)
+        default: '900'
+  pull_request:
+    paths:
+      - 'compiler/test/tools/fuzz/**'
+      - '.github/workflows/fuzz.yml'
+
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    if: github.repository == 'poita/dmd'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      OS_NAME: linux
+      MODEL: 64
+      FULL_BUILD: false
+      HOST_DMD: ldc-1.42.0
+      ENABLE_ASSERTS: 1
+      YARPGEN_COMMIT: 95bbeab657f1dbcbc37d3b55c6f06455aed02b54
+      REF: ${{ github.event_name == 'pull_request' && github.ref || inputs.ref || 'omega-d' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Install the generators, the cross compiler and qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y csmith libcsmith-dev creduce gcc-aarch64-linux-gnu qemu-user
+
+      - uses: actions/cache@v6
+        id: yarpgen
+        with:
+          path: ~/yarpgen/build/yarpgen
+          key: yarpgen-${{ env.YARPGEN_COMMIT }}
+
+      - name: Build YARPGen
+        if: steps.yarpgen.outputs.cache-hit != 'true'
+        run: |
+          set -uexo pipefail
+          git clone https://github.com/intel/yarpgen.git ~/yarpgen
+          git -C ~/yarpgen checkout "$YARPGEN_COMMIT"
+          cmake -S ~/yarpgen -B ~/yarpgen/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build ~/yarpgen/build -j"$(nproc)" --target yarpgen
+
+      - name: Build dmd, druntime and phobos
+        run: |
+          set -uexo pipefail
+          export N=$(nproc)
+          ci/run.sh install_host_compiler
+          ci/run.sh setup_repos omega-d
+          ci/run.sh build 0
+
+      - name: Fuzz
+        env:
+          FUZZ_CC: gcc
+          FUZZ_WORK: ${{ runner.temp }}/fuzz
+          # a pull request gets the same programs each time, so that it does not fail for what it did not change
+          FUZZ_FROM: ${{ github.event_name == 'pull_request' && '1' || '' }}
+          FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '900' }}
+        run: |
+          source ~/dlang/*/activate
+          export FUZZ_JOBS=$(nproc) FUZZ_YARPGEN=~/yarpgen/build/yarpgen
+          # nightly.sh leaves out what is not installed, and here everything is
+          for tool in ldc2 csmith creduce aarch64-linux-gnu-gcc qemu-aarch64 "$FUZZ_YARPGEN"; do
+              command -v "$tool"
+          done
+          compiler/test/tools/fuzz/nightly.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/fuzz" || exit 0
+          mkdir -p fail
+          {
+              echo "Tested $REF, $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+              echo '```'
+              cut -c1-300 nightly-*.log | tail -n 200
+              echo '```'
+              # the smallest programs, as a summary can have 1 MB
+              for f in $(ls -Sr fail/*.min.* 2>/dev/null | head -n 10); do
+                  echo "<details><summary>$(basename "$f")</summary>"
+                  echo
+                  echo '```'
+                  head -c 20000 "${f%.min.*}.txt"
+                  echo
+                  head -c 20000 "$f"
+                  echo '```'
+                  echo '</details>'
+                  echo
+              done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fuzz-failures
+          path: |
+            ${{ runner.temp }}/fuzz/fail
+            ${{ runner.temp }}/fuzz/nightly-*.log
+          if-no-files-found: ignore
