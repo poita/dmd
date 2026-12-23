@@ -67,6 +67,7 @@ enum Op : ubyte
     vdup,               // ty v4, v2: a in every lane
     vlane,              // lane c of a
     viota,              // the lanes of a plus 0, 1, ...
+    vminmax,            // AArch64: c = 0 the signed minimum of a and b, 1 the maximum, 2 and 3 the unsigned ones
     vcmp, vfcmp,        // c = Cond (| condNeg): all ones in the lanes where it is true
     // the halves of 64 bits
     fpair,              // x86-64, ty f64: the floats a (low half) and b
@@ -210,6 +211,7 @@ void hashReset()
 void ssaReset(uint nvars)
 {
     lineOf.n = 0; linePos.n = 0; curLine = 0; storeEpoch.n = 0;
+    forgetRemainders();
     ins.n = 0; blockOf.n = 0; B.n = 0; edges.n = 0; phiops.n = 0; args.n = 0; calls.n = 0; swsucc.n = 0; swval.n = 0;
     nvar = nvars;
     hashReset();
@@ -226,7 +228,7 @@ private ubyte opProp(Op op)
     {
         case Op.add: case Op.sub: case Op.mul: case Op.and: case Op.or: case Op.xor:
         case Op.shl: case Op.shr: case Op.sar: case Op.rol: case Op.ror: case Op.umulh: case Op.smulh:
-        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair: case Op.vcmp: case Op.vfcmp:
+        case Op.cmp: case Op.fadd: case Op.fsub: case Op.fmul: case Op.fdiv: case Op.fcmp: case Op.fpair: case Op.ipair: case Op.vminmax: case Op.vcmp: case Op.vfcmp:
             return PB | PPURE | PHOIST;
         case Op.neg: case Op.not_: case Op.bswap: case Op.bsf: case Op.bsr: case Op.sext: case Op.zext: case Op.vdup:
         case Op.fneg: case Op.fabs: case Op.fsqrt: case Op.cvtff: case Op.i2f: case Op.u2f: case Op.f2i: case Op.f2u:
@@ -445,6 +447,7 @@ uint binop(Op op, ubyte ty, uint a, uint b)
                 break;
             default: break;
         }
+        if (op == Op.shr && y == bits - 1 && ins[a].op == Op.sar && ins[a].ty == ty) return binop(op, ty, ins[a].a, b);     // (the sign)
         // (x + c1) + c2 => x + (c1 + c2)
         if ((op == Op.add || op == Op.sub) && ins[a].op == Op.add && isConst(ins[a].b) && ins[a].ty == ty)
         {
@@ -502,6 +505,30 @@ uint cmpop(Cond c, ubyte ty, uint a, uint b)
         {
             if (c == Cond.ne) return a;
             return pure_(Op.fcmp, ins[a].ty, ins[a].a, ins[a].b, ins[a].c ^ condNeg);
+        }
+    }
+    if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq) && ins[a].op == Op.sub)
+    {
+        const t = divisible(c, ty, a);
+        if (t != none) return t;
+    }
+    // x - ((x + ...) >> k << k) == 0, a signed remainder of a division by 2^k => (x & (2^k - 1)) == 0
+    if (isConst(b) && constVal(b) == 0 && (c == Cond.ne || c == Cond.eq) && ins[a].op == Op.sub && ins[a].ty == ty)
+    {
+        const x = ins[a].a, m = &ins[ins[a].b];
+        if (m.op == Op.shl && isConst(m.b) && ins[m.a].op == Op.sar && isConst(ins[m.a].b) && constVal(m.b) == constVal(ins[m.a].b))
+        {
+            const k = cast(uint)constVal(m.b), t = &ins[ins[m.a].a];
+            const bits = ty == Ty.i64 ? 64 : 32;
+            bool isBias(uint w, uint of)
+            {
+                if (ins[w].op != Op.shr || !isConst(ins[w].b) || constVal(ins[w].b) != bits - k) return false;
+                if (k == 1 && ins[w].a == of) return true;      // (the sign, see binop)
+                const g = &ins[ins[w].a];
+                return g.op == Op.sar && isConst(g.b) && constVal(g.b) == bits - 1 && g.a == of;
+            }
+            if (k && k < bits - 1 && t.op == Op.add && t.ty == ty && ((t.a == x && isBias(t.b, x)) || (t.b == x && isBias(t.a, x))))
+                return cmpop(c, ty, binop(Op.and, ty, x, konst(ty, (1UL << k) - 1)), b);
         }
     }
     // ((x > y) - (x < y)) rel 0 => x rel y: the result of a three-way comparison is only tested
@@ -627,8 +654,8 @@ uint divByConst(Op op, ubyte ty, uint a, ulong y)
         if (d > 0 && (d & (d - 1)) == 0)
         {   // a power of two: round towards zero
             const sh = bsfU64(d);
-            const bias = binop(Op.shr, Ty.i64, binop(Op.sar, Ty.i64, x, k(63)), k(64 - sh));
-            q = binop(Op.sar, Ty.i64, binop(Op.add, Ty.i64, x, bias), k(sh));
+            const bias = binop(Op.shr, ty, binop(Op.sar, ty, a, konst(ty, bits - 1)), konst(ty, bits - sh));
+            q = binop(Op.sar, ty, binop(Op.add, ty, a, bias), konst(ty, sh));
         }
         else
         {
@@ -643,7 +670,47 @@ uint divByConst(Op op, ubyte ty, uint a, ulong y)
         }
     }
     if (!mod) return q;
-    return binop(Op.sub, ty, a, binop(Op.mul, ty, q, konst(ty, y)));
+    const r = binop(Op.sub, ty, a, binop(Op.mul, ty, q, konst(ty, y)));
+    if (ins[r].op == Op.sub) remainders[remainderNext++ % remainders.length] = Remainder(r, a, ins[r].b, signed, y);
+    return r;
+}
+
+/// The last remainders of divisions by constants, for divisible()
+private struct Remainder { uint r = none, a, b; bool signed; ulong y; }
+private __gshared Remainder[8] remainders;
+private __gshared uint remainderNext;
+void forgetRemainders() { foreach (ref m; remainders) m.r = none; }
+
+/* Whether r, a remainder, is zero (c == Cond.eq) or not (Cond.ne), without the division: a multiple
+ * of an odd d times the inverse of d modulo 2^bits is the quotient, all other numbers give more than
+ * the largest quotient (Hacker's Delight, 10-17). Gives none when r is no remainder.
+ */
+private uint divisible(Cond c, ubyte ty, uint r)
+{
+    foreach (ref m; remainders)
+    {
+        if (m.r != r || ins[r].op != Op.sub || ins[r].ty != ty || ins[r].a != m.a || ins[r].b != m.b) continue;
+        const bits = ty == Ty.i64 ? 64u : 32u;
+        const ulong ones = ulong.max >> (64 - bits);
+        ulong d = m.y & ones;
+        if (m.signed && (d >> (bits - 1))) d = (0 - d) & ones;      // the sign of the divisor does not matter
+        const sh = bsfU64(d);
+        const d0 = d >> sh;
+        if (d0 == 1) return none;
+        ulong inv = d0;                     // right in 3 bits, each step doubles them
+        foreach (_; 0 .. 5) inv *= 2 - d0 * inv;
+        uint x = binop(Op.mul, ty, m.a, konst(ty, inv & ones));
+        ulong most = ones / d;
+        if (m.signed)
+        {
+            const ulong mid = ((ones >> 1) / d0) >> sh << sh;
+            x = binop(Op.add, ty, x, konst(ty, mid));
+            most = mid * 2 >> sh;
+        }
+        if (sh) x = binop(Op.ror, ty, x, konst(ty, sh));
+        return cmpop(c == Cond.eq ? Cond.ule : Cond.ugt, ty, x, konst(ty, most));
+    }
+    return none;
 }
 
 uint bsfU64(ulong v) { import core.bitop : bsf; return bsf(v); }
@@ -670,9 +737,9 @@ uint ext(Op op, ubyte ty, uint a, uint fromBits)
         auto j = &ins[a];
         // an extension of an extension from no more bits: extend the original value once
         if ((j.op == Op.zext || (j.op == Op.sext && op == Op.sext)) && j.c <= fromBits)
-            return pure_(j.op, ty, j.a, 0, j.c);
+            return pure_(j.c == fromBits ? op : j.op, ty, j.a, 0, j.c);     // (the sign bit of the same width counts)
         // the bits are clear already
-        if (op == Op.zext && j.op == Op.and && isConst(j.b) && fromBits < 64 && (constVal(j.b) >> fromBits) == 0) return a;
+        if (op == Op.zext && j.op == Op.and && j.ty >= Ty.i32 && isConst(j.b) && fromBits < 64 && (constVal(j.b) >> fromBits) == 0) return a;
         // narrow loads are zero-extended to the full register by the emitter
         if (op == Op.zext && j.op == Op.load && !isFloat(j.ty) && (8u << (j.ty & 3)) <= fromBits && fromBits < 64) return a;
         // so are the results of comparisons
@@ -1473,7 +1540,7 @@ private int loopDecides(uint x, uint c)
     return all;
 }
 
-/// Returns: 1 if the comparison c of a phi with a constant is true for all that the phi gets, over whatever
+/// Returns: 1 if the comparison c of a phi with a constant, or a value from before all of them, is true for all that the phi gets, over whatever
 /// other phis, -1 if it is always false, 0 if that is not known
 private int webDecides(uint c)
 {
@@ -1481,8 +1548,16 @@ private int webDecides(uint c)
     uint p = resolve(ins[c].a), kc = resolve(ins[c].b);
     auto cond = cast(Cond)ins[c].c;
     if (isConst(p)) { const t = p; p = kc; kc = t; cond = condSwap(cond); }
-    if (!isConst(kc) || ins[p].op != Op.phi) return 0;
-    const ty = ins[c].ty;
+    if (!isConst(kc) && ins[p].op == Op.phi && ins[kc].op == Op.phi) { if (const r = webDecides2(p, kc, cond, ins[c].ty)) return r; }
+    if (!isConst(kc) && ins[kc].op == Op.phi) { const t = p; p = kc; kc = t; cond = condSwap(cond); }
+    return webDecides2(p, kc, cond, ins[c].ty);
+}
+
+private int webDecides2(uint p, uint kc, Cond cond, ubyte ty)
+{
+    if (ins[p].op != Op.phi) return 0;
+    const fixed = isConst(kc);
+    if (!fixed && isVirtual(ins[kc].op)) return 0;
     uint[16] web = void;
     uint n = 1;
     web[0] = p;
@@ -1490,6 +1565,7 @@ private int webDecides(uint c)
     for (uint w = 0; w < n; w++)
     {
         const q = web[w], b = blockOf[q];
+        if (!fixed && (blockOf[kc] == b || !dominates(blockOf[kc], b))) return 0;
         uint k = 0;
     edge:
         for (uint e = B[b].predHead; e != none; e = edges[e].next, k++)
@@ -1497,7 +1573,9 @@ private int webDecides(uint c)
             const u = resolve(phiops[ins[q].a + k]);
             if (u == none) return 0;
             int rel = 0;
-            if (isConst(u)) rel = thrCompare(ty, cond, constVal(u), constVal(kc)) ? 1 : -1;
+            if (u == kc) rel = thrCompare(ty, cond, 0, 0) ? 1 : -1;
+            else if (isConst(u) && fixed) rel = thrCompare(ty, cond, constVal(u), constVal(kc)) ? 1 : -1;
+            else if (isConst(u)) { rel = edgeShows(b, edges[e].from, cmpKeyOf(u, kc, cond), ty, none); if (!rel) return 0; }
             else
             {
                 foreach (x; web[0 .. n]) if (x == u) continue edge;
@@ -1539,7 +1617,7 @@ private long constAs(uint v, ubyte ty)
 
 /// What branches taken by all that come from block `from` to block h (none: that are in `from`) show about v,
 /// from comparisons with constants
-private Range shownRange(uint v, uint h, uint from)
+private Range shownRange(uint v, uint h, uint from, int depth = 0)
 {
     auto r = Range.all(ins[v].ty);
     uint child = h == none ? from : h;
@@ -1556,7 +1634,19 @@ private Range shownRange(uint v, uint h, uint from)
                 uint a = resolve(ins[dc].a), b = resolve(ins[dc].b);
                 auto c = cast(Cond)ins[dc].c;
                 if (isConst(a)) { const t = a; a = b; b = t; c = condSwap(c); }
-                if (a == v && isConst(b))
+                if (b == v && a != v) { b = a; a = v; c = condSwap(c); }
+                if (a == v && !isConst(b))
+                {   // less than something: not the largest number; more than what is not negative: positive
+                    if (child == db.s1) c = condNot(c);
+                    const w = Range.all(ins[v].ty);
+                    if (c == Cond.lt) r.meet(Range(w.lo, w.hi - 1));
+                    else if (c == Cond.gt || c == Cond.ge)
+                    {
+                        const lo = depth < 4 ? rangeOf(b, ins[v].ty, child, depth + 2).lo : w.lo;
+                        r.meet(Range(c == Cond.gt && lo < w.hi ? lo + 1 : lo, w.hi));
+                    }
+                }
+                else if (a == v)
                 {
                     if (child == db.s1) c = condNot(c);
                     const k = constAs(b, ins[v].ty);
@@ -1648,7 +1738,7 @@ private Range rangeOf(uint v, ubyte ty, uint x, int depth)
                 const u = resolve(phiops[at + k]), f = edges[e].from;
                 if (!B[f].reach) return r;
                 if (!isConst(u) && ins[u].ty != ty) return r;
-                auto w = isConst(u) ? Range.all(ty) : shownRange(u, h, f);
+                auto w = isConst(u) ? Range.all(ty) : shownRange(u, h, f, depth);
                 if (B[f].rpo >= B[h].rpo) inc = u;
                 else { start = u; w.meet(rangeOf(u, ty, f, depth + 1)); up.lo = w.lo; }
                 if (w.hi > up.hi) up.hi = w.hi;
@@ -1656,14 +1746,14 @@ private Range rangeOf(uint v, ubyte ty, uint x, int depth)
             if (start == none || inc == none || ins[inc].op != Op.add || ins[inc].ty != ty || resolve(ins[inc].a) != v || !isConst(resolve(ins[inc].b))) break;
             const step = constAs(resolve(ins[inc].b), ty);
             const all = r;
-            r.meet(shownRange(v, none, blockOf[inc]));      // (tested before it is counted up)
+            r.meet(shownRange(v, none, blockOf[inc], depth));      // (tested before it is counted up)
             if (step <= 0 || (up.hi > all.hi - step && r.hi > all.hi - step)) { r = all; break; }
             r = Range(up.lo, up.hi);
             break;
         }
         default: break;
     }
-    r.meet(shownRange(v, none, x));
+    r.meet(shownRange(v, none, x, depth));
     return r;
 }
 
@@ -1691,6 +1781,181 @@ private int rangeDecides(uint x, uint c)
         case Cond.eq: return a.hi < b.lo || b.hi < a.lo ? -1 : 0;
         default: return 0;
     }
+}
+
+private __gshared Vec!uint knownAt;     // per instruction: the block that branches on it, or none (useKnownConds); see useIndexRanges
+
+/// Call f with where each operand of the instructions of block b is, and the block it has to be available in
+private void operandsOf(uint b, scope void delegate(ref uint, uint) nothrow @nogc f)
+{
+    auto blk = &B[b];
+    for (uint p = blk.phiHead; p != none; p = phiNext[p])
+    {
+        if (ins[p].op != Op.phi) continue;
+        uint k = 0;
+        for (uint e = blk.predHead; e != none && k < ins[p].b; e = edges[e].next, k++) f(phiops[ins[p].a + k], edges[e].from);
+    }
+    void one(uint v)
+    {
+        const op = ins[v].op;
+        if (op <= Op.globaddr || op == Op.tlsaddr || op == Op.trap || op == Op.callhi) return;
+        if (op == Op.call)
+        {
+            const a = ins[v].a, n = ins[v].b, c = ins[v].c;
+            for (uint k = 0; k < n; k += 2) f(args[a + k], b);
+            if (!calls[c].sym) f(calls[c].target, b);
+            return;
+        }
+        f(ins[v].a, b);
+        if (hasB(op)) f(ins[v].b, b);
+        if (op == Op.sel) f(ins[v].c, b);
+    }
+    foreach (v; blk.first .. blk.last) if (blockOf[v] == b && !(ins[v].fl & Fhoisted)) one(v);
+    for (uint h = blk.hoistHead; h != none; h = hoistNext[h]) one(h);
+    if (blk.term == Term.br || blk.term == Term.retv || blk.term == Term.sw)
+    {
+        f(blk.cond, b);
+        if (blk.retHi != none) f(blk.retHi, b);
+    }
+}
+
+/// What is comparison c, that knownAt[c] branches on, for whoever goes from block f to block h? -1 if that is not known
+private int condOver(uint c, uint f, uint h)
+{
+    if (c >= knownAt.n || knownAt[c] == none) return -1;
+    const d = knownAt[c], s0 = B[d].s0, s1 = B[d].s1;
+    if (f == d) return h == s0 ? 1 : 0;
+    if (B[s0].npred == 1 && dominates(s0, f)) return 1;
+    if (B[s1].npred == 1 && dominates(s1, f)) return 0;
+    return -1;
+}
+
+/* A comparison is 1 where its branch was taken and 0 where it was not: phis that bring it from there get the
+ * constant, for the jump threading. Returns whether there was one.
+ */
+bool useKnownConds()
+{
+    bool any = false, found = false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const d = rpoList[ri];
+        if (B[d].term != Term.br || B[d].s0 == B[d].s1) continue;
+        const c = resolve(B[d].cond);
+        if (ins[c].op != Op.cmp && ins[c].op != Op.fcmp) continue;
+        if (!any)
+        {
+            any = true;
+            knownAt.setLen(ins.n);
+            memset(knownAt.p, 0xFF, ins.n * uint.sizeof);
+        }
+        if (knownAt[c] == none) knownAt[c] = d;
+    }
+    if (!any) return false;
+    foreach (ri; 0 .. rpoList.n)
+    {
+        const h = rpoList[ri];
+        for (uint p = B[h].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            uint k = 0;
+            for (uint e = B[h].predHead; e != none && k < ins[p].b; e = edges[e].next, k++)
+            {
+                const r = condOver(resolve(phiops[ins[p].a + k]), edges[e].from, h);
+                if (r < 0) continue;
+                const n = konst(Ty.i32, r);
+                phiops[ins[p].a + k] = n;
+                found = true;
+            }
+        }
+        // a block that branches on it again, where that is known from where one comes: on a phi of the constants
+        auto hb = &B[h];
+        if (hb.term != Term.br || hb.s0 == hb.s1 || hb.loop == h || h == entry || hb.hoistHead != none) continue;
+        const c = resolve(hb.cond);
+        uint j = h;                 // where the ways come together: the block, or the one before
+        if (hb.npred == 1)
+        {
+            j = edges[hb.predHead].from;
+            if (B[j].term != Term.jmp || B[j].loop == j || j == entry || B[j].hoistHead != none) continue;
+        }
+        auto jb = &B[j];
+        if (jb.npred < 2) continue;
+        if (c >= knownAt.n || knownAt[c] == none || knownAt[c] == h) continue;
+        bool all = true;
+        for (uint e = jb.predHead; e != none && all; e = edges[e].next) all = B[edges[e].from].reach && condOver(c, edges[e].from, j) >= 0;
+        foreach (v; hb.first .. hb.last) if (ins[v].op > Op.globaddr && !thrPure(ins[v].op)) all = false;
+        if (j != h) foreach (v; jb.first .. jb.last) if (ins[v].op > Op.globaddr && !thrPure(ins[v].op)) all = false;
+        if (!all) continue;
+        const k1 = konst(Ty.i32, 1), k0 = konst(Ty.i32, 0);
+        const first = phiops.n;
+        uint n = 0;
+        for (uint e = jb.predHead; e != none; e = edges[e].next, n++) phiops.push(condOver(c, edges[e].from, j) ? k1 : k0);
+        const save = cur;
+        cur = j;
+        const q = emitRaw(Op.phi, Ty.i32, first, n, 0);
+        cur = save;
+        phiNext.setLen(ins.n);
+        phiNext[q] = jb.phiHead; jb.phiHead = q;
+        hb.cond = q;
+        found = true;
+    }
+    return found;
+}
+
+/// Is the upper half of the register with the 32 bit value v clear?
+private bool upperClear(uint v, int depth = 0)
+{
+    v = resolve(v);
+    if (ins[v].op != Op.phi && ins[v].op != Op.sel) return regMax(v) <= uint.max;
+    if (ins[v].ty != Ty.i32 || depth > 3) return false;
+    if (knownAt[v] == 1) return true;       // (seen: as far as the others go)
+    knownAt[v] = 1;
+    bool ok = true;
+    if (ins[v].op == Op.sel) ok = upperClear(ins[v].a, depth + 1) && upperClear(ins[v].b, depth + 1);
+    else foreach (k; 0 .. ins[v].b) if (!upperClear(phiops[ins[v].a + k], depth + 1)) { ok = false; break; }
+    knownAt[v] = none;
+    return ok;
+}
+
+/* 32 bit numbers used with 64: comparisons that need no more than the 32 bits are made with them, and a number that
+ * is not negative wherever it is used needs no sign extension. Late, as the vectoriser knows the loops
+ * from before. Returns whether anything changed: uses are to be counted again.
+ */
+bool useIndexRanges()
+{
+    bool any = false, changed = false;
+    foreach (v; 0 .. ins.n)
+        if (ins[v].op == Op.sext && ins[v].c == 32 && (ins[v].fl & Flive) && ins[v].ty == Ty.i64) { any = true; break; }
+    if (!any) return false;
+    bool wide(uint v) { return ins[v].op == Op.sext && ins[v].c == 32 && ins[v].ty == Ty.i64; }
+    foreach (v; 0 .. ins.n)
+    {
+        auto i = &ins[v];
+        if (i.op != Op.cmp || i.ty != Ty.i64 || !(i.fl & Flive) || !wide(i.a)) continue;
+        if (wide(i.b)) i.b = resolve(ins[i.b].a);
+        else if (isConst(i.b) && constVal(i.b) <= int.max) { const k = konst(Ty.i32, constVal(i.b)); i = &ins[v]; i.b = k; }
+        else continue;
+        i.a = resolve(ins[i.a].a);
+        i.ty = Ty.i32;
+        changed = true;
+    }
+    // 0: not looked at, 1: seen by upperClear, 2: no negative numbers so far, 3: to be extended
+    knownAt.setLen(ins.n);
+    memset(knownAt.p, 0xFF, ins.n * uint.sizeof);
+    any = false;
+    foreach (ri; 0 .. rpoList.n)
+        operandsOf(rpoList[ri], (ref uint u, uint b)
+        {
+            if (u >= knownAt.n || !wide(u) || knownAt[u] == 3) return;
+            const a = resolve(ins[u].a);
+            if (knownAt[u] == none && !upperClear(a)) { knownAt[u] = 3; return; }
+            const ok = ins[a].ty == Ty.i32 && rangeOf(a, Ty.i32, b, 0).lo >= 0;
+            knownAt[u] = ok ? 2 : 3;
+            if (ok) any = true;
+        });
+    if (any) foreach (v; 0 .. knownAt.n)
+        if (knownAt[v] == 2 && wide(v)) { ins[v].op = Op.copy; ins[v].a = resolve(ins[v].a); changed = true; }
+    if (changed) resolveAll();
+    return changed;
 }
 
 private bool thrCompare(ubyte ty, Cond c, ulong a, ulong b)
@@ -2261,6 +2526,7 @@ __gshared bool haveSelF;        // and for floating point
  * which values go on becomes selects. Returns whether there was one.
  */
 private __gshared Vec!uint ifcDropped;     // blocks if-conversion left: their instructions moved to the branch
+private __gshared bool ifcShared;           // it copied a block for one of its predecessors, which changes more
 private __gshared Vec!uint keepRpo;
 
 /* After if-conversion: the analysis of the control flow graph without the arms that were left, as
@@ -2270,6 +2536,7 @@ private __gshared Vec!uint keepRpo;
  */
 void ifConvertedCfg()
 {
+    if (ifcShared) { ifcShared = false; analyzeCfg(); cleanPhis(); return; }
     foreach (a; ifcDropped[]) { B[a].reach = false; dfsState[a] = 0; }
     ifcDropped.n = 0;
     const n0 = rpoList.n;
@@ -2332,6 +2599,48 @@ private void checkCfg()
     if (bad) fprintf(stderr, "CFGCHECK mismatch in %s\n", funcsym_p.Sident.ptr);
     mem_free(r); mem_free(info); mem_free(hx);
 }
+
+/* The phis that decide where the load is whose value a switch in a loop goes by: the program counter
+ * of an interpreter. As a select it would make the next load wait for the comparison, and with it
+ * everything after; the processor predicts a branch. (A binary search, where a select is right, has no switch)
+ */
+private __gshared Vec!uint steering;
+private void findSteering()
+{
+    steering.n = 0;
+    void from(uint v, int depth)
+    {
+        v = resolve(v);
+        auto i = &ins[v];
+        if (depth > 12) return;
+        switch (i.op)
+        {
+            case Op.add: case Op.sub: from(i.a, depth + 1); from(i.b, depth + 1); break;
+            case Op.shl: case Op.sext: case Op.zext: from(i.a, depth + 1); break;
+            case Op.phi:
+                foreach (p; steering[]) if (p == v) return;
+                if (steering.n == 32) return;
+                steering.push(v);
+                foreach (k; 0 .. i.b) from(phiops[ins[v].a + k], depth + 1);
+                break;
+            default: break;
+        }
+    }
+    foreach (ri; 0 .. rpoList.n)
+    {
+        auto b = &B[rpoList[ri]];
+        if (b.term != Term.sw || b.loop == none) continue;
+        uint v = resolve(b.cond);
+        foreach (step; 0 .. 6)
+        {
+            const op = ins[v].op;
+            if (op == Op.load) { from(ins[v].a, 0); break; }
+            if (op != Op.and && op != Op.shr && op != Op.zext && op != Op.sext && op != Op.sub && op != Op.add) break;
+            v = resolve(ins[v].a);
+        }
+    }
+}
+private bool steers(uint p) { foreach (q; steering[]) if (p == q) return true; return false; }
 
 bool ifConvert()
 {
@@ -2404,7 +2713,124 @@ bool ifConvert()
             if (a == last) break;
         }
     }
+    /* The arm s of the branch in x is also reached from elsewhere: x gets its own copy of the one or
+     * two instructions there. The other way goes to o, which is the join or an arm that ends in eo.
+     */
+    bool copyArm(uint x, uint s, uint o, uint eo)
+    {
+        auto sb = &B[s];
+        const j = sb.s0;
+        if (sb.term != Term.jmp || sb.npred < 2 || s == entry || s == x || sb.hoistHead != none || sb.ghost != none || j == s || j == x) return false;
+        const po = o == j ? x : eo;
+        if (o != j && B[eo].s0 != j) return false;
+        uint[2] orig = none, copy = none;
+        uint n = 0;
+        foreach (v; sb.first .. sb.last)
+        {
+            const op = ins[v].op;
+            if (op == Op.nop || op == Op.copy || isVirtual(op)) continue;
+            if (blockOf[v] != s || (ins[v].fl & Fhoisted)) continue;
+            if (!(op >= Op.add && op <= Op.cmp) || op == Op.mul || op == Op.umulh || op == Op.smulh || op == Op.bsf || op == Op.bsr || n == 2) return false;
+            orig[n++] = v;
+        }
+        // the places of the edges x to s, s to j and po to j
+        static uint edgeOf(uint from, uint to, out uint k)
+        {
+            for (uint e = B[to].predHead; e != none; e = edges[e].next, k++) if (edges[e].from == from) return e;
+            return none;
+        }
+        uint kx, ks, ko;
+        if (edgeOf(x, s, kx) == none || edgeOf(s, j, ks) == none) return false;
+        const eoj = edgeOf(po, j, ko);
+        if (eoj == none) return false;
+        uint nphi = 0;
+        bool anyPhi = false;
+        for (uint p = B[j].phiHead; p != none; p = phiNext[p])
+        {
+            auto i = &ins[p];
+            if (i.op != Op.phi) continue;
+            // the same either way, or a select
+            const w = resolve(phiops[i.a + ks]);
+            bool made = false;
+            foreach (q; 0 .. n) if (orig[q] == w) made = true;
+            anyPhi = true;
+            if (!made && sameValue(ins[w].op == Op.phi && blockOf[w] == s ? resolve(phiops[ins[w].a + kx]) : w, resolve(phiops[i.a + ko]))) continue;
+            if ((isFloat(i.ty) && !haveSelF) || i.ty == Ty.i8 || i.ty == Ty.i16 || steers(p) || ++nphi > 2) return false;
+        }
+        if (sb.loop == s)
+        {   // a loop around the join, of which this is the way back: what s defines may be used all over the loop.
+            // Now that there is a way to the join around s, the join needs phis for that
+            uint[2] outer = none;
+            uint nouter = 0;
+            bool many = false;
+            bool ofS(uint v)
+            {
+                if (ins[v].op == Op.phi) return blockOf[v] == s;
+                foreach (k; 0 .. n) if (orig[k] == v) return true;
+                return false;
+            }
+            foreach (rj; sb.rpo .. rpoList.n)
+                operandsOf(rpoList[rj], (ref uint u, uint at)
+                {
+                    const v = resolve(u);
+                    if (at == s || !ofS(v)) return;
+                    foreach (k; 0 .. nouter) if (outer[k] == v) return;
+                    if (nouter == 2) many = true; else outer[nouter++] = v;
+                });
+            if (many || nphi + nouter > 2) return false;
+            foreach (d; outer[0 .. nouter])
+                if ((isFloat(ins[d].ty) && !haveSelF) || ins[d].ty == Ty.i8 || ins[d].ty == Ty.i16) return false;
+            const save = cur;
+            cur = j;
+            foreach (d; outer[0 .. nouter])
+            {
+                const first = phiops.n, ty = ins[d].ty;
+                const p = emitRaw(Op.phi, ty, first, B[j].npred, 0);
+                foreach (k; 0 .. B[j].npred) phiops.push(k == ks ? d : p);
+                foreach (rj; sb.rpo .. rpoList.n)
+                    operandsOf(rpoList[rj], (ref uint u, uint at) { if (at != s && resolve(u) == d) u = p; });
+                phiNext.setLen(ins.n);
+                phiNext[p] = B[j].phiHead; B[j].phiHead = p;
+                nphi++;
+            }
+            hoistNext.setLen(ins.n);
+            cur = save;
+        }
+        if (!nphi && !anyPhi) return false;
+        uint map(uint v)
+        {
+            v = resolve(v);
+            foreach (k; 0 .. n) if (orig[k] == v) return copy[k];
+            if (ins[v].op == Op.phi && blockOf[v] == s) return resolve(phiops[ins[v].a + kx]);
+            return v;
+        }
+        if (o != j) moveTo(o, eo, x);
+        const save = cur, c = B[x].cond;
+        cur = x;
+        const n0 = ins.n;
+        foreach (k; 0 .. n)
+        {
+            const i = ins[orig[k]];
+            copy[k] = emitRaw(i.op, i.ty, map(i.a), hasB(i.op) ? map(i.b) : i.b, i.c);
+        }
+        const onTrue = B[x].s0 == s;
+        for (uint p = B[j].phiHead; p != none; p = phiNext[p])
+        {
+            if (ins[p].op != Op.phi) continue;
+            const vs = map(phiops[ins[p].a + ks]), vo = resolve(phiops[ins[p].a + ko]);
+            const w = sameValue(vs, vo) ? vo : emitRaw(Op.sel, ins[p].ty, onTrue ? vs : vo, onTrue ? vo : vs, c);
+            phiops[ins[p].a + ko] = w;
+        }
+        appendHoisted(n0, x);
+        cur = save;
+        edges[eoj].from = x;
+        removeEdge(x, s);
+        if (o != j) removeEdge(x, o);
+        B[x].term = Term.jmp; B[x].s0 = j;
+        return true;
+    }
     hoistNext.setLen(ins.n);
+    findSteering();
     foreach_reverse (ri; 0 .. rpoList.n)
     {
         const x = rpoList[ri];
@@ -2416,7 +2842,11 @@ bool ifConvert()
         if (et != none && B[et].s0 == f) { j = f; pt = et; pf = x; }
         else if (ef != none && B[ef].s0 == t) { j = t; pt = x; pf = ef; }
         else if (et != none && ef != none && B[et].s0 == B[ef].s0) { j = B[et].s0; pt = et; pf = ef; }
-        else continue;
+        else
+        {
+            if (haveSel && ((ef != none || f == B[t].s0) && copyArm(x, t, f, ef) || (et != none || t == B[f].s0) && copyArm(x, f, t, et))) any = ifcShared = true;
+            continue;
+        }
         auto jb = &B[j];
         if (jb.npred != 2 || j == x || jb.phiHead == none) continue;
         // which operand of the phis comes over which path
@@ -2433,7 +2863,7 @@ bool ifConvert()
         {
             auto i = &ins[p];
             if (i.op != Op.phi) continue;
-            if (i.b != 2 || (isFloat(i.ty) && !haveSelF) || i.ty == Ty.i8 || i.ty == Ty.i16) ok = false;
+            if (i.b != 2 || (isFloat(i.ty) && !haveSelF) || i.ty == Ty.i8 || i.ty == Ty.i16 || steers(p)) ok = false;
             nphi++;
         }
         if (!ok || nphi == 0 || nphi > 2) continue;
@@ -2474,7 +2904,7 @@ bool ifConvert()
 /* Is the value val, stored with type ty, what a load of that type there gives? A load of less than
  * a register leaves the rest of the register clear, and its users count on that (see ext)
  */
-bool storedAsLoaded(uint val, ubyte ty)
+bool storedAsLoaded(uint val, ubyte ty, int depth = 0)
 {
     const j = &ins[val];
     if (isFloat(ty)) return j.ty == ty;
@@ -2490,6 +2920,8 @@ bool storedAsLoaded(uint val, ubyte ty)
             return true;
         case Op.konst:
             return (constVal(val) >> 32) == 0;
+        case Op.sel:        // (all of the register is selected)
+            return depth < 4 && storedAsLoaded(resolve(j.a), ty, depth + 1) && storedAsLoaded(resolve(j.b), ty, depth + 1);
         default:
             return false;
     }
@@ -2742,6 +3174,7 @@ private uint foldedValue(uint v)
             if (op == Op.and && ty >= Ty.i32 && (y & (y + 1)) == 0 && regMax(a) <= y) return a;      // the bits are clear already
             if (y == 0) return op == Op.mul || op == Op.and ? konst(ty, 0) : a;
             if (op == Op.shr && y == 32 && ins[a].op == Op.ipair) { const h = resolve(ins[a].b); if (!isFloatVal(h) && regMax(h) <= uint.max) return h; }
+            if (op == Op.shr && ty >= Ty.i32 && y < bits && regMax(a) >> y == 0) return konst(ty, 0);
             if (y == 1 && op == Op.mul) return a;
             if (y == mask && op == Op.and) return a;
             return none;
@@ -2783,6 +3216,25 @@ private uint foldedValue(uint v)
     {
         const r = cmpop(cast(Cond)ins[v].c, ty, a, b);
         return isConst(r) ? r : none;
+    }
+    if (op == Op.cmp && !isFloat(ty) && (ins[a].op == Op.sel || ins[b].op == Op.sel))
+    {   // the smaller of x and y compared with x
+        int decide(uint q, uint k, Cond cond)
+        {
+            if (ins[q].op != Op.sel || ins[q].ty != ty) return 0;
+            const c = resolve(ins[q].c), x = resolve(ins[q].a), y = resolve(ins[q].b);
+            if (ins[c].op != Op.cmp || ins[c].ty != ty || (x != k && y != k)) return 0;
+            int arm(uint w, int on)
+            {
+                if (w == k) return thrCompare(ty, cond, 0, 0) ? 1 : -1;
+                return on * keyRelation(cmpKey(c), cmpKeyOf(w, k, cond));
+            }
+            const r = arm(x, 1);
+            return r && r == arm(y, -1) ? r : 0;
+        }
+        int r = decide(a, b, cast(Cond)ins[v].c);
+        if (!r) r = decide(b, a, condSwap(cast(Cond)ins[v].c));
+        if (r) return konst(Ty.i32, r > 0);
     }
     return none;
 }

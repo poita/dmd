@@ -52,6 +52,7 @@ __gshared
     Vec!Fix fixups;
     Vec!uint cutSum;         // resolveJumps: bytes cut before each jump
     Vec!Reloc relocs;
+    Vec!uint toDefault;      // searchSwitch: the jumps to the default case
     Vec!SwEntry swTab;       // entries of the jump tables, which follow the code
     Vec!uint swOrder;
     Vec!Cfa cfas;
@@ -310,6 +311,12 @@ JC emitCmp(uint v)
     }
     const JC jc = JC(0, ccTab[i.c]);
     const w = i.ty == Ty.i64;
+    if (flagsOf == i.a && flagsAt == code.n && ins[i.a].ty == i.ty && isConst(i.b) && constVal(i.b) == 0)
+    {   // compared with 0 right after it was made
+        if (i.c == Cond.eq || i.c == Cond.ne) return jc;
+        if (i.c == Cond.lt) return JC(0, 0x8);
+        if (i.c == Cond.ge) return JC(0, 0x9);
+    }
     if (memOp(i.a))
     {   // cmp [mem], imm or reg
         auto m = loadMem(i.a);
@@ -597,20 +604,22 @@ void resolveJumps()
     writeTables(&adj);
 }
 
-/// The switch that ends block bi as a jump through a table, if its cases are dense enough
-bool jumpTable(uint bi, uint next)
+/// The switch that ends block bi as a jump through a table
+void jumpTable(uint bi, uint next)
 {
     auto blk = &B[bi];
     const ncase = blk.s1 - 1;
-    if (ncase < 5) return false;
-    long lo = long.max, hi = long.min;
-    foreach (k; 1 .. ncase + 1) { const x = swval[blk.s0 + k]; if (x < lo) lo = x; if (x > hi) hi = x; }
-    const ulong range = cast(ulong)(hi - lo) + 1;
-    if (range == 0 || range > 4UL * ncase || range > 2048 || lo != cast(int)lo || -lo != cast(int)-lo) return false;
+    const lo = swRuns[0].lo;
+    const ulong range = cast(ulong)(swRuns[swRuns.n - 1].hi - lo) + 1;
     const dflt = swsucc[blk.s0];
     const r = gp(blk.cond, RAX);
     uint idx = r;
-    if (lo) { rm(0, 0x8D, true, RAX, Mem(cast(ubyte)r, NOREG, 0, cast(int)-lo)); idx = RAX; }
+    if (lo)
+    {
+        idx = RAX;
+        if (-lo == cast(int)-lo) rm(0, 0x8D, true, RAX, Mem(cast(ubyte)r, NOREG, 0, cast(int)-lo));
+        else { movImm(R11, cast(ulong)-lo); movRR(RAX, r); rr(0, 0x01, true, R11, RAX); }
+    }
     if (range <= 128) { rr(0, 0x83, true, 7, idx); b8(cast(uint)(range - 1)); } else { rr(0, 0x81, true, 7, idx); b32(cast(uint)(range - 1)); }
     b8(0x0F); b8(0x87);                                 // ja default
     const toDflt = fixups.push(Fix(code.n, thread(dflt), 0)); b32(0);
@@ -641,7 +650,95 @@ bool jumpTable(uint bi, uint next)
         phiMoves(bi, dflt);
         jmpTo(dflt);
     }
-    return true;
+}
+
+/* The switch that ends block bi as a binary search that ends in short chains of compares. Edges
+ * with phi moves go through stubs.
+ */
+void searchSwitch(uint bi, uint next)
+{
+    auto blk = &B[bi];
+    const r = gp(blk.cond, RAX);
+    const dflt = swsucc[blk.s0];
+    const dfltMoves = hasPhiMoves(bi, dflt);
+    toDefault.n = 0;
+    bool inverted = false;      // the last chain ends in the block that comes next
+    bool flagsSet = false;      // the flags still hold the comparison with flagsVal
+    long flagsVal;
+    void compare(uint reg, long cv)
+    {
+        if (!cv) rr(0, 0x85, true, reg, reg);
+        else if (cv == cast(byte)cv) { rr(0, 0x83, true, 7, reg); b8(cast(uint)cv); }
+        else if (cv == cast(int)cv) { rr(0, 0x81, true, 7, reg); b32(cast(uint)cv); }
+        else { movImm(R11, cv); rr(0, 0x39, true, R11, reg); }
+    }
+    uint jcc(uint cc, uint tgt, ubyte kind)
+    {
+        b8(0x0F); b8(0x80 | cc);
+        const fx = fixups.push(Fix(code.n, tgt, kind)); b32(0);
+        return fx;
+    }
+    /// jump to tgt if the value is in the run, or is not
+    uint test(ref SwRun s, bool inside, uint tgt, ubyte kind)
+    {
+        if (s.lo == s.hi)
+        {
+            if (!flagsSet || s.lo != flagsVal) compare(r, s.lo);
+            return jcc(inside ? 4 : 5, tgt, kind);
+        }
+        uint x = r;
+        if (s.lo)
+        {
+            x = R11;
+            if (-s.lo == cast(int)-s.lo) rm(0, 0x8D, true, R11, Mem(cast(ubyte)r, NOREG, 0, cast(int)-s.lo));
+            else { movImm(R11, -s.lo); rr(0, 0x01, true, r, R11); }
+        }
+        compare(x, s.hi - s.lo);
+        return jcc(inside ? 6 : 7, tgt, kind);
+    }
+    void search(uint lo, uint hi, bool last)
+    {
+        if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
+        if (hi - lo <= 3)
+        {
+            uint kn = none;     // the run whose code comes next
+            if (last && !dfltMoves)
+                foreach (k; lo .. hi) if (!swRuns[k].moves && swRuns[k].tgt == next) { kn = k; break; }
+            foreach (k; lo .. hi)
+            {
+                if (k == kn) continue;
+                if (swRuns[k].moves)
+                {
+                    const fx = test(swRuns[k], false, none, FixLocal);
+                    phiMoves(bi, swRuns[k].tgt);
+                    jmpTo(swRuns[k].tgt);
+                    fixups[fx].tgt = code.n;
+                }
+                else test(swRuns[k], true, swRuns[k].tgt, 0);
+                flagsSet = false;
+            }
+            if (kn != none) { test(swRuns[kn], false, thread(dflt), 0); inverted = true; }
+            else if (!last) { b8(0xE9); toDefault.push(fixups.push(Fix(code.n, none, FixJmp | FixLocal))); b32(0); }
+            return;
+        }
+        const mid = (lo + hi) / 2;
+        compare(r, swRuns[mid].lo);
+        const fx = jcc(0xC, none, FixLocal);        // jl
+        flagsSet = true; flagsVal = swRuns[mid].lo;
+        search(mid, hi, false);
+        flagsSet = false;
+        fixups[fx].tgt = code.n;
+        search(lo, mid, last);
+    }
+    search(0, swRuns.n, true);
+    foreach (f; toDefault[])
+    {
+        if (dfltMoves) fixups[f].tgt = code.n;
+        else { fixups[f].tgt = thread(dflt); fixups[f].kind = FixJmp; }
+    }
+    if (inverted) return;
+    phiMoves(bi, dflt);
+    if (thread(dflt) != next) jmpTo(dflt);
 }
 
 void addSp(uint n, bool sub)
@@ -860,7 +957,31 @@ void emitVec(uint v)
     }
 }
 
+/// The flags are those of the value flagsOf, up to code offset flagsAt
+private __gshared uint flagsOf = none, flagsAt;
+/// and at code offset selAt they are those of selJc, for selOf: the condition of the select that ends there
+private __gshared uint selOf = none, selAt;
+private __gshared JC selJc;
+
 void emitIns(uint v)
+{
+    const before = code.n;
+    emitIns2(v);
+    switch (ins[v].op)
+    {
+        case Op.sub: case Op.and: case Op.or: case Op.xor: case Op.neg: case Op.add:
+            // (not after lea; a store to the value's slot keeps the flags)
+            if (!flagsLea && ins[v].ty >= Ty.i32 && !isFloat(ins[v].ty) && !isVec(ins[v].ty)) { flagsOf = v; flagsAt = code.n; }
+            break;
+        case Op.load:
+            if (flagsAt == before) flagsAt = code.n;
+            break;
+        default: break;
+    }
+}
+private __gshared bool flagsLea;
+
+private void emitIns2(uint v)
 {
     auto i = &ins[v];
     const ty = i.ty;
@@ -903,12 +1024,13 @@ void emitIns(uint v)
         static immutable ubyte[6] opcRM = [0x01, 0x29, 0, 0x21, 0x09, 0x31];
         static immutable ubyte[6] ext = [0, 5, 0, 4, 1, 6];
         const k = i.op - Op.add;
+        flagsLea = false;
         const d = dst(v);
         if (isConst(i.b) && sconstVal(i.b, i.ty) == cast(int)sconstVal(i.b, i.ty))
         {
             const c = cast(int)sconstVal(i.b, i.ty);
             const a = gp(i.a, RAX);
-            if (i.op == Op.add && d != a) { rm(0, 0x8D, w, d, Mem(cast(ubyte)a, NOREG, 0, c)); finish(v, d); return; }
+            if (i.op == Op.add && d != a) { flagsLea = true; rm(0, 0x8D, w, d, Mem(cast(ubyte)a, NOREG, 0, c)); finish(v, d); return; }
             movRR(d, a, w);
             if (c >= -128 && c <= 127) { rr(0, 0x83, w, ext[k], d); b8(c); } else { rr(0, 0x81, w, ext[k], d); b32(c); }
             finish(v, d); return;
@@ -925,6 +1047,7 @@ void emitIns(uint v)
         if (i.op == Op.add && ins[i.b].op == Op.shl && (ins[i.b].fl & Ffused))
         {
             const a = gp(i.a, RAX), x = gp(ins[i.b].a, R11);
+            flagsLea = true;
             rm(0, 0x8D, w, d, Mem(cast(ubyte)a, cast(ubyte)x, cast(ubyte)constVal(ins[i.b].b), 0));
             finish(v, d); return;
         }
@@ -934,7 +1057,7 @@ void emitIns(uint v)
             if (i.op != Op.sub) rr(0, opcRM[k], w, a, d);
             else { movRR(RAX, a, w); rr(0, 0x29, w, b, RAX); movRR(d, RAX, w); }
         }
-        else if (i.op == Op.add && d != a && b != RSP) rm(0, 0x8D, w, d, Mem(cast(ubyte)a, cast(ubyte)b, 0, 0));
+        else if (i.op == Op.add && d != a && b != RSP) { flagsLea = true; rm(0, 0x8D, w, d, Mem(cast(ubyte)a, cast(ubyte)b, 0, 0)); }
         else { movRR(d, a, w); rr(0, opcRM[k], w, b, d); }
         finish(v, d); return;
     }
@@ -972,6 +1095,7 @@ void emitIns(uint v)
     }
     case Op.neg: case Op.not_:
     {
+        flagsLea = false;
         const d = dst(v); movRR(d, gp(i.a, RAX), w); rr(0, 0xF7, w, i.op == Op.neg ? 3 : 2, d); finish(v, d); return;
     }
     case Op.bswap:
@@ -1013,8 +1137,10 @@ void emitIns(uint v)
         // the condition first; then the values, which are made without changing the flags
         JC jc;
         const c = i.c;
-        if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && (ins[c].fl & Ffused)) jc = emitCmp(c);
+        if (selOf == c && selAt == code.n) jc = selJc;          // (the select before was on the same condition)
+        else if ((ins[c].op == Op.cmp || ins[c].op == Op.fcmp) && (ins[c].fl & Ffused)) jc = emitCmp(c);
         else { const r = gp(c, RAX); rr(0, 0x85, false, r, r); jc = JC(0, 0x5); }
+        selJc = jc;
         keepFlags = true;
         const d = dst(v);
         uint x = i.a, y = i.b;          // d = x, then y where jc does not hold
@@ -1031,7 +1157,9 @@ void emitIns(uint v)
         if (jc.kind == 0) cmov(jc.cc);
         else { cmov(0x5); cmov(0xA); }       // not equal, or unordered
         keepFlags = false;
-        finish(v, d); return;
+        finish(v, d);
+        selOf = c; selAt = code.n;
+        return;
     }
     case Op.umulh: case Op.smulh:
     {
@@ -1210,6 +1338,30 @@ void emitIns(uint v)
     {
         const val = i.b;
         if (isFloat(ty) && !(isConst(val) && ty == Ty.f32)) { const s = fp(val, X15); fstore(addrMem(i.a, cast(int)i.c), s, ty); return; }
+        if (!isVirtual(ins[val].op) && (ins[val].fl & Ffused))
+        {   // made in memory
+            static immutable ubyte[6] storeMR = [0x01, 0x29, 0, 0x21, 0x09, 0x31];
+            static immutable ubyte[6] storeExt = [0, 5, 0, 4, 1, 6];
+            auto o = &ins[val];
+            const k = o.op - Op.add, pfx = ty == Ty.i16 ? 0x66 : 0;
+            if (isConst(o.b))
+            {
+                const c = sconstVal(o.b, ty);
+                if (c == cast(int)c)
+                {
+                    auto m = addrMem(i.a, cast(int)i.c);
+                    if (ty == Ty.i8) rmImm(0, 0x80, false, storeExt[k], m, cast(uint)c, 1);
+                    else if (c >= -128 && c <= 127) rmImm(pfx, 0x83, w, storeExt[k], m, cast(uint)c, 1);
+                    else rmImm(pfx, 0x81, w, storeExt[k], m, cast(uint)c, ty == Ty.i16 ? 2 : 4);
+                    return;
+                }
+            }
+            const r = gp(o.b, RAX);
+            auto m = addrMem(i.a, cast(int)i.c);
+            if (ty == Ty.i8) rm(0, storeMR[k] - 1, false, r, m, true);
+            else rm(pfx, storeMR[k], w, r, m);
+            return;
+        }
         if (isConst(val) && sconstVal(val, ty) == cast(int)sconstVal(val, ty))
         {
             auto m = addrMem(i.a, cast(int)i.c);
@@ -1370,9 +1522,11 @@ void emit()
     }
     blockLabel.setLen(B.n);
     findTrampolines();
-    foreach (ri; 0 .. rpoList.n)
+    orderBlocks();
+    foreach (ri; 0 .. emitOrder.n)
     {
-        const bi = rpoList[ri];
+        const bi = emitOrder[ri];
+        flagsOf = selOf = none;
         auto blk = &B[bi];
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
         blockLabel[bi] = code.n;
@@ -1385,7 +1539,7 @@ void emit()
             if (reloadVals.n) afterIns(order[p], p);
         }
         uint next = none;
-        foreach (rj; ri + 1 .. rpoList.n) if (!isTrampoline(rpoList[rj])) { next = rpoList[rj]; break; }
+        foreach (rj; ri + 1 .. emitOrder.n) if (!isTrampoline(emitOrder[rj])) { next = emitOrder[rj]; break; }
         final switch (blk.term)
         {
             case Term.none: case Term.exit: b8(0x0F); b8(0x0B); break;      // ud2
@@ -1442,6 +1596,12 @@ void emit()
                     phiMoves(bi, blk.s1);
                     if (thread(blk.s1) != next) jmpTo(blk.s1);
                 }
+                else if (!hasPhiMoves(bi, blk.s1))
+                {
+                    jcc(jcNot(jc), blk.s1);
+                    phiMoves(bi, blk.s0);
+                    if (thread(blk.s0) != next) jmpTo(blk.s0);
+                }
                 else
                 {   // moves for the taken edge go in a stub after the fall-through path
                     jcc(jc, none);
@@ -1457,38 +1617,8 @@ void emit()
             }
             case Term.sw:
             {
-                if (jumpTable(bi, next)) break;
-                // compare chain; edges with phi moves go through stubs
-                const r = gp(blk.cond, RAX);
-                movRR(RAX, r);
-                const ncase = blk.s1 - 1;
-                if (code.n + ncase * 32 + 4096 > code.cap) code.grow(code.n + ncase * 32 + 4096);
-                foreach (k; 0 .. ncase)
-                {
-                    const cv = swval[blk.s0 + 1 + k];
-                    if (cv == cast(byte)cv) { rr(0, 0x83, true, 7, RAX); b8(cast(uint)cv); }
-                    else if (cv == cast(int)cv) { b8(0x48); b8(0x3D); b32(cast(uint)cv); } else { movImm(R11, cv); rr(0, 0x39, true, R11, RAX); }
-                    const t = swsucc[blk.s0 + 1 + k];
-                    if (hasPhiMoves(bi, t))
-                    {   // jne over the moves and the jump
-                        b8(0x0F); b8(0x85); const fx = fixups.push(Fix(code.n, none, FixLocal)); b32(0);
-                        phiMoves(bi, t);
-                        jmpTo(t);
-                        fixups[fx].tgt = code.n;
-                        // the moves may have used rax
-                        movRR(RAX, gp(blk.cond, RAX));
-                    }
-                    else if (k + 1 == ncase && thread(t) == next && !hasPhiMoves(bi, swsucc[blk.s0]))
-                    {   // the last case falls through: jne to the default
-                        b8(0x0F); b8(0x85); fixups.push(Fix(code.n, thread(swsucc[blk.s0]), 0)); b32(0);
-                        break;
-                    }
-                    else { b8(0x0F); b8(0x84); fixups.push(Fix(code.n, thread(t), 0)); b32(0); }
-                }
-                const dflt = swsucc[blk.s0];
-                if (ncase && thread(swsucc[blk.s0 + ncase]) == next && !hasPhiMoves(bi, swsucc[blk.s0 + ncase]) && !hasPhiMoves(bi, dflt)) break;
-                phiMoves(bi, dflt);
-                if (thread(dflt) != next) jmpTo(dflt);
+                findRuns(bi);
+                if (useJumpTable(blk.s1 - 1)) jumpTable(bi, next); else searchSwitch(bi, next);
                 break;
             }
         }
@@ -1555,7 +1685,7 @@ public void x64Generate(Symbol* sfunc)
     if (rcx) gpCallerSaved |= 1 << RCX;
     if (rdx) gpCallerSaved |= 1 << RDX;
     gpReloadOk = gpCallerSaved & ~(1 << RDX); fpReloadOk = xmmAlloc & ~3u;     // (not rax, rdx, xmm0, xmm1: call results)
-    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseScaled = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
+    fpCallerSaved = xmmAlloc; fpCalleeSaved = 0; fpBase = 16; fuseLoads = true; fuseStores = true; fuseScaled = true; fuseTests = true; fuseBits = false; fuseIndexOffs = true; fuseMulAdd = false; fuseExtIndex = false;
     wideFp = false;
     import dmd.backend.kern.vec : vectorised;
     if (vectorised)     // (only the vectoriser makes v4 values)

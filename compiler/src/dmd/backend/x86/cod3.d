@@ -2154,6 +2154,8 @@ void doswitch(ref CGstate cg, ref CodeBuilder cdb, block* b)
         goto Ljmptab;           // >=50% of the table is case values, rest is default
     else if (config.flags3 & CFG3ibt)
         goto Lifthen;           // no jump table for ENDBR
+    else if (I64 && sz == 8 && vmin != cast(int)vmin)
+        goto Lifthen;           // the least value is not an immediate operand
     else if (cast(targ_ullong)(vmax - vmin) <= ncases * 3)
         goto Ljmptab;           // >= 33% of the table is case values, rest is default
     else if (I16)
