@@ -1340,8 +1340,8 @@ private void emitIns2(uint v)
         if (isFloat(ty) && !(isConst(val) && ty == Ty.f32)) { const s = fp(val, X15); fstore(addrMem(i.a, cast(int)i.c), s, ty); return; }
         if (!isVirtual(ins[val].op) && (ins[val].fl & Ffused))
         {   // made in memory
-            static immutable ubyte[6] opcMR = [0x01, 0x29, 0, 0x21, 0x09, 0x31];
-            static immutable ubyte[6] ext = [0, 5, 0, 4, 1, 6];
+            static immutable ubyte[6] storeMR = [0x01, 0x29, 0, 0x21, 0x09, 0x31];
+            static immutable ubyte[6] storeExt = [0, 5, 0, 4, 1, 6];
             auto o = &ins[val];
             const k = o.op - Op.add, pfx = ty == Ty.i16 ? 0x66 : 0;
             if (isConst(o.b))
@@ -1350,16 +1350,16 @@ private void emitIns2(uint v)
                 if (c == cast(int)c)
                 {
                     auto m = addrMem(i.a, cast(int)i.c);
-                    if (ty == Ty.i8) rmImm(0, 0x80, false, ext[k], m, cast(uint)c, 1);
-                    else if (c >= -128 && c <= 127) rmImm(pfx, 0x83, w, ext[k], m, cast(uint)c, 1);
-                    else rmImm(pfx, 0x81, w, ext[k], m, cast(uint)c, ty == Ty.i16 ? 2 : 4);
+                    if (ty == Ty.i8) rmImm(0, 0x80, false, storeExt[k], m, cast(uint)c, 1);
+                    else if (c >= -128 && c <= 127) rmImm(pfx, 0x83, w, storeExt[k], m, cast(uint)c, 1);
+                    else rmImm(pfx, 0x81, w, storeExt[k], m, cast(uint)c, ty == Ty.i16 ? 2 : 4);
                     return;
                 }
             }
             const r = gp(o.b, RAX);
             auto m = addrMem(i.a, cast(int)i.c);
-            if (ty == Ty.i8) rm(0, opcMR[k] - 1, false, r, m, true);
-            else rm(pfx, opcMR[k], w, r, m);
+            if (ty == Ty.i8) rm(0, storeMR[k] - 1, false, r, m, true);
+            else rm(pfx, storeMR[k], w, r, m);
             return;
         }
         if (isConst(val) && sconstVal(val, ty) == cast(int)sconstVal(val, ty))
