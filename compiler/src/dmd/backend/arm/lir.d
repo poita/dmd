@@ -5907,7 +5907,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
         if (alignsize > 16)
             alignsize = 16;
-        if (p.isVariadic)
+        if (p.isVariadic || config.exe != EX_OSX64 && alignsize < 8)
             alignsize = 8;
         if (isX86)
         {

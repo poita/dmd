@@ -1,0 +1,156 @@
+// PERMUTE_ARGS: -O -inline -release
+// Wrong code and compiler crashes that random programs found, in the x86-64, AArch64 and kernel code generators
+
+import core.stdc.stdio : printf;
+
+void check(T)(T a, T b, int line = __LINE__)
+{
+    if (a !is b)
+    {
+        printf("fuzz_codegen.d(%d) fails\n", line);
+        assert(0);
+    }
+}
+
+pragma(inline, false):
+
+__gshared int g = 1;
+__gshared long gl = 88;
+__gshared double gd = -16.5;
+
+// ---- f() | -1 dropped the side effects of f(), -O
+ushort clear(int) { int* p = &g; *p = 0; return 0; }
+int orAll(int x) { long m = -1; return cast(int)(clear(x) | m); }
+
+// ---- a 16 bit integer converted to double twice: endless recursion in the compiler
+double shortTwice(short s, double t) { return (cast(double) s + t) * cast(double) s; }
+double ushortTwice(ushort s, double t) { return (cast(double) s + t) * cast(double) s; }
+float shortTwiceF(short* s, float t) { return (cast(float) *s + t) * cast(float) *s; }
+int takesTwo(float a, double b) { return cast(int)(a + b); }
+int passTwice(short s) { return takesTwo(s, s); }
+
+// ---- the result of a tail call was not widened, AArch64
+int id(int x) { return x; }
+byte idByte(int x) { return cast(byte) x; }
+long widenInt(int x) { return id(x); }
+long widenByte(int x) { return idByte(x); }
+int byteToInt(int x) { return idByte(x); }
+int byteToUbyte(int x) { return cast(ubyte) idByte(x); }
+ulong intToUlong(int x) { return cast(uint) id(x); }
+
+// ---- the compiler crashed on a pair of a negative constant and a computed value, AArch64
+struct Mixed { int a; float b; int c; float d; }
+Mixed mixed(int x) { Mixed s = void; s.a = 0; s.b = 0; s.c = -8; s.d = x; return s; }
+
+// ---- the loop never ended: the carry of a byte counter was counted, AArch64 -O
+int countDown()
+{
+    int s;
+    foreach_reverse (ubyte i; 0 .. 17) s += id(i);
+    return s;
+}
+
+// ---- op= with a condition on the right whose arm shares part of the address: compiler crash, AArch64
+__gshared double[8] arr = 1;
+void condShare(uint p) { arr[p % 8] += g < 100 ? arr[p % 8] : 1.0; }
+
+// ---- 0.0 - 0.0 became -0.0, -O
+double fromZero(double b) { return 0.0 - b; }
+double doubled(double a, double b) { return a * 2 - b; }
+
+// ---- int to ulong to double with the flags wanted as well: only 16 bits were extended, -O
+int toInt(double x) { return x < 1e9 ? cast(int) x : 7; }
+pragma(inline, true) int toIntI(double x) { return x < 1e9 ? cast(int) x : 7; }
+double viaUlong() { return cast(double) cast(ulong) toIntI(gd); }
+
+// ---- operands are evaluated left to right, also (c - x) + f() and -x + f(), -O
+int setGl() { gl = 1; return 0; }
+long minusCall() { return (1 - gl) + setGl(); }
+long negCall() { return -gl + setGl(); }
+
+// ---- narrow arguments on the stack
+long many(int a, int b, int c, int d, int e, int f, int g, int h, short i, byte j, long k, ubyte l)
+{
+    return a + b + c + d + e + f + g + h + 100 * i + 1000 * j + 10_000 * k + 100_000 * l;
+}
+
+// ---- comparing narrow values changed the register variable they came from, AArch64 -O
+__gshared int seen;
+int byteLess(short a, short b, bool c)
+{
+    const r = c ? cast(byte) b < cast(byte) a : 0;
+    seen = b;
+    return r;
+}
+
+// ---- compiler crash: a struct for a general and a floating point register that goes on the stack, x86-64 -O
+struct ByteFloats { ubyte a; float[2] f; }
+pragma(inline, true) ByteFloats byteFloats(int x) { ByteFloats s = void; s.a = 0; foreach (i, ref y; s.f) y = cast(float) (x + i); return s; }
+int onStack(float a, ubyte b, ByteFloats s, float c, long d, long e, ulong f, float g, ref ushort h, ref uint i, long j, ref int k) { return cast(int) s.f[1]; }
+int viaStack()
+{
+    int r;
+    foreach (int n; 0 .. 4) { ushort h; uint i; int k; r += onStack(0, 0, byteFloats(n), 0, 0, 0, 0, 0, h, i, 0, k); }
+    return r;
+}
+
+// ---- functions so big that the arrays of the compiler move while it changes them, -O
+string repeat()(string s, int n)
+{
+    if (!__ctfe) return null;
+    string r;
+    foreach (i; 0 .. n)
+        foreach (c; s)
+            if (c == '#') { if (i >= 100) r ~= cast(char)('0' + i / 100); if (i >= 10) r ~= cast(char)('0' + i / 10 % 10); r ~= cast(char)('0' + i % 10); }
+            else r ~= c;
+    return r;
+}
+__gshared ushort[16][16][70] grid;
+void fillGrids() { mixin(repeat("foreach (i; 0 .. 16) foreach (j; 0 .. 16) grid[#][i][j] = j % 2 == 0 ? 430 + # : 25743;\n", 70)); }
+struct Quad { int a, b, c, d; }
+int manySlots(int x)
+{
+    mixin(repeat("Quad q#; q#.a = x; q#.b = x + #; q#.c = 1; q#.d = q#.a + q#.b;\n", 300));
+    int s;
+    mixin(repeat("s += q#.d - q#.a - q#.b + q#.c;\n", 300));
+    return s;
+}
+
+void main()
+{
+    orAll(3);                                   check(g, 0);
+
+    check(shortTwice(-3, 1), 6.0);              check(ushortTwice(65535, 1), 4294901760.0);
+    short s = -7;
+    check(shortTwiceF(&s, 1), 42.0f);           check(passTwice(-4), -8);
+
+    check(widenInt(-1), -1L);                   check(widenByte(-1), -1L);
+    check(byteToInt(-1), -1);                   check(byteToUbyte(-1), 255);
+    check(intToUlong(-1), 0xFFFF_FFFFUL);
+
+    check(mixed(5), Mixed(0, 0, -8, 5));
+
+    check(countDown(), 136);
+
+    condShare(3);                               check(arr[3], 2.0);
+
+    check(fromZero(0), 0.0);                    check(doubled(0, 0), 0.0);
+
+    check(viaUlong(), cast(double)(ulong.max - 15));
+
+    gl = 88; check(minusCall(), -87L);
+    gl = 88; check(negCall(), -88L);
+
+    check(many(1, 1, 1, 1, 1, 1, 1, 1, -2, -3, 4, 250), 25_036_808L);
+
+    check(byteLess(0x101, 0x1F0, true), 1);     check(seen, 0x1F0);
+    check(byteLess(5, 0x1F0, false), 0);        check(seen, 0x1F0);
+
+    check(viaStack(), 10);
+
+    fillGrids();
+    foreach (n, ref t; grid)
+        foreach (ref row; t)
+            foreach (j, v; row) check(v, j % 2 == 0 ? cast(ushort)(430 + n) : cast(ushort) 25743);
+    check(manySlots(7), 300);
+}

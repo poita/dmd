@@ -2356,8 +2356,14 @@ uint el_alignsize(elem* e)
     if (alignsize == cast(uint)-1 ||
         (e.Ety & (mTYxmmgpr | mTYgprxmm)))
     {
-        assert(e.ET);
-        alignsize = type_alignsize(e.ET);
+        if (e.ET)
+            alignsize = type_alignsize(e.ET);
+        else
+        {
+            // The optimizer lost the type of a struct passed in a general and an XMM register: two eightbytes
+            assert(alignsize != cast(uint)-1);
+            alignsize = 8;
+        }
     }
     return alignsize;
 }

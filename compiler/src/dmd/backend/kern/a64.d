@@ -15,7 +15,8 @@ import dmd.backend.code;
 import dmd.backend.global;
 import dmd.backend.obj;
 import dmd.backend.symbol;
-import dmd.backend.ty : mTYvolatile, tyfunc;
+import dmd.backend.type : Mangle, type_mangle;
+import dmd.backend.ty : mTYvolatile, tyfunc, tyuns;
 import dmd.backend.x86.code_x86 : CF;
 import dmd.backend.arm.instr : encodeNImmrImms;
 import dmd.backend.dwarfdbginf : dwarf_CFA_set_loc, dwarf_CFA_set_reg_offset, dwarf_CFA_offset;
@@ -717,8 +718,9 @@ private uint tailCallOf(uint bi)
     if (off || maxOutArgs || bStart[bi] == bEnd[bi]) return none;
     auto blk = &B[bi];
     uint v = order[bEnd[bi] - 1];
-    /* The result widened from the type it is returned as: the function called has done
-     * that as well, as every function does for what it returns
+    /* The result widened to 32 bits from the type it is returned as: the function called has done
+     * that as well, as every function does for what it returns (Apple's ABI has it so, elsewhere
+     * it holds for our own functions). Bits 32 .. 63 of what is returned are not defined
      */
     uint ext = none;
     if ((ins[v].op == Op.sext || ins[v].op == Op.zext) && bEnd[bi] - bStart[bi] >= 2)
@@ -726,7 +728,13 @@ private uint tailCallOf(uint bi)
         const w = order[bEnd[bi] - 2];
         uint a = ins[v].a;
         while (ins[a].op == Op.copy) a = ins[a].a;
-        if (a != w || ins[w].ty > Ty.i32 || ins[v].c != (8u << ins[w].ty) || uses[w] != 1) return none;
+        if (a != w || ins[w].ty >= Ty.i32 || ins[v].ty > Ty.i32 || ins[v].c != (8u << ins[w].ty) || uses[w] != 1) return none;
+        if (ins[w].op != Op.call) return none;
+        // widened as its own type is
+        auto sf = cast(Symbol*) calls[ins[w].c].sym;
+        if (!sf || !tyfunc(sf.Stype.Tty) || !sf.Stype.Tnext) return none;
+        if (config.exe != EX_OSX64 && type_mangle(sf.Stype) != Mangle.d) return none;
+        if ((tyuns(sf.Stype.Tnext.Tty) != 0) != (ins[v].op == Op.zext)) return none;
         ext = v;
         v = w;
     }

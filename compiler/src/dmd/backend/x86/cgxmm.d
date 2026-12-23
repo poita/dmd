@@ -434,6 +434,8 @@ void xmmcnvt(ref CGstate cg,ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         ty = TYfloat;
         break;
 
+    case OPs16_d:
+    case OPu16_d:
     case OPs32_d:              goto Litod;
     case OPs64_d: rex = REX_W; goto Litod;
     case OPu32_d: rex = REX_W; zx = true; goto Litod;
@@ -495,6 +497,12 @@ void xmmcnvt(ref CGstate cg,ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         genregs(cdb,0x8B,reg,reg); // MOV reg,reg to zero upper 32-bit
                                    // Don't use x89 because that will get optimized away
         code_orflag(cdb.last(),CF.volatile);
+    }
+
+    if (e.Eoper == OPs16_d || e.Eoper == OPu16_d)
+    {
+        getregs(cdb,regs);
+        genregs(cdb,e.Eoper == OPs16_d ? 0x0FBF : 0x0FB7,reg,reg); // MOVSX/MOVZX reg,reg16
     }
 
     regm_t retregs = pretregs;

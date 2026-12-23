@@ -1008,7 +1008,7 @@ L1:
         return e;
     }
     // Replace (-v + e) with (e + -v)
-    else if (e1.Eoper == OPneg && OTleaf(e1.E1.Eoper))
+    else if (e1.Eoper == OPneg && OTleaf(e1.E1.Eoper) && e1.canHappenAfter(e2))
     {
         e.E1 = e2;
         e.E2 = e1;                     /* swap leaves                  */
@@ -1095,7 +1095,8 @@ L1:
         tysize(e2.Ety) == sz &&
         tysize(e1.E1.Ety) == sz &&
         tysize(e1.E2.Ety) == sz &&
-        !tyfloating(e.Ety)
+        !tyfloating(e.Ety) &&
+        e1.E2.canHappenAfter(e2)        // e2 is then evaluated before e12
        )
     {
         e.Eoper = OPmin;
@@ -1253,8 +1254,9 @@ private elem* elmin(elem* e, Goal goal)
             return optelem(e, Goal.value);
         }
 
-        // Replace (0 - e2) with (-e2)
+        // Replace (0 - e2) with (-e2), but not for floating point: 0.0 - 0.0 is 0.0, not -0.0
         if (cnst(e1) && !boolres(e1) &&
+            !(tyfloating(tym) && !tycomplex(tym) && !tyimaginary(tym)) &&
             !(tycomplex(tym) && !tycomplex(e1.Ety) && !tycomplex(e2.Ety)) &&
             !tyvector(e1.Ety)
            )
@@ -1410,6 +1412,11 @@ private elem* elbitwise(elem* e, Goal goal)
                     {   case OPand:     /* (c & 0xFF) => (c)    */
                             return el_selecte1(e);
                         case OPor:      /* (c | 0xFF) => (0xFF) */
+                            if (el_sideeffect(e1))
+                            {
+                                e.Eoper = OPcomma;
+                                return e;
+                            }
                             return el_selecte2(e);
                         case OPxor:     /* (c ^ 0xFF) => (~c)   */
                             return el_una(OPcom,e.Ety,el_selecte1(e));

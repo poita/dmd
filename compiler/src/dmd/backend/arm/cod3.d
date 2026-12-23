@@ -1336,7 +1336,7 @@ void cod3_thunk(Symbol* sthunk,Symbol* sfunc,uint p,tym_t thisty,
         }
     }
     cdb.gencs1(INSTR.b_uncond(0),0,FL.func,sfunc); // B sfunc, a tail jump so sfunc returns to the thunk's caller
-    cdb.last().Iflags |= (CF.selfrel26 | CF.off);
+    cdb.last().Iflags |= (CF.selfrel | CF.selfrel26 | CF.off);
 
     thunkoffset = Offset(seg);
     code* c = cdb.finish();

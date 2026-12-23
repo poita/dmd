@@ -1660,6 +1660,7 @@ V callCore(ref CallDesc cd, uint pbase)
             uint al = ap.ep ? el_alignsize(ap.ep) : ap.alsize;
             if (holdsAggregate(ap.ety, ap.et)) aarch64StackAggregate(ap.et, sz, al);
             if (al > 16) al = 16;
+            if (config.exe != EX_OSX64 && al < 8) al = 8;       // only Apple packs them
             numpara = (numpara + (al - 1)) & ~(al - 1);
             // (an aggregate takes exactly its size: what follows it can be nearer than a register's width)
             argTmp[abase + i * 3] = NOREG;
@@ -3581,7 +3582,9 @@ private bool pAccess(uint obj, long off, ubyte ty, bool store, bool soft = false
     }
     if (pCount[obj] >= 32) return false;
     pCount[obj]++; pEdits++;
-    *link = pSlots.push(PSlot(obj, cast(uint)off, ty, store, soft, *link));
+    const slot = pSlots.push(PSlot(obj, cast(uint)off, ty, store, soft, *link));     // (link may point to where pSlots was)
+    if (prev == none) pHead[obj] = slot;
+    else pSlots[prev].next = slot;
     return true;
 }
 private __gshared bool kernNoHalves;     // DMD_KERN_NOHALVES=1: words are not split

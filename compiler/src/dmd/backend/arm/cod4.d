@@ -1466,9 +1466,17 @@ void cdcmp(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                     const imms = sz == 1 ? 7 : 15;
                     if (!cleann)
                     {
-                        getregs(cdb, mask(rn));
-                        cdb.gen1(tyuns(tym) ? INSTR.ubfm(0,0,0,imms,rn,rn)     // UXTB/UXTH
-                                            : INSTR.sbfm(0,0,0,imms,rn,rn));   // SXTB/SXTH
+                        reg_t rx = rn;
+                        if (mask(rn) & cg.regcon.mvar)
+                        {   // a register variable, which is needed as it is
+                            regm_t scratch = cg.allregs & ~(retregs | rretregs | cg.regcon.mvar);
+                            rx = allocreg(cdb, scratch, TYint);
+                        }
+                        else
+                            getregs(cdb, mask(rn));
+                        cdb.gen1(tyuns(tym) ? INSTR.ubfm(0,0,0,imms,rn,rx)     // UXTB/UXTH
+                                            : INSTR.sbfm(0,0,0,imms,rn,rx));   // SXTB/SXTH
+                        rn = rx;
                     }
                     if (!cleanm)
                     {

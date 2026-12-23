@@ -3196,9 +3196,10 @@ private uint foldedValue(uint v)
     {
         if (isConst(a) && isConst(b)) return konst(ty, cast(uint)constVal(a) | constVal(b) << 32);
         const x = &ins[a], y = &ins[b];
-        const src = resolve(x.a);
         const lo = x.op == Op.flow || (x.op == Op.zext && x.c == 32), hi = y.op == Op.fhigh || (y.op == Op.shr && isConst(resolve(y.b)) && constVal(resolve(y.b)) == 32);
-        return lo && hi && src == resolve(y.a) && ins[src].ty == Ty.i64 ? src : none;
+        if (!lo || !hi) return none;    // (the operand of another op need not be a value)
+        const src = resolve(x.a);
+        return src == resolve(y.a) && ins[src].ty == Ty.i64 ? src : none;
     }
     if (op == Op.fpair)
     {

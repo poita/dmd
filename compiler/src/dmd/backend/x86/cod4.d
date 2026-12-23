@@ -3539,6 +3539,14 @@ void cdcnvt(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
 
             case OPs16_d:
             case OPu16_d:
+                // (cgelem widens the operand to 32 bits, except of a common subexpression)
+                if (config.fpxmmregs && pretregs & XMMREGS)
+                {
+                    xmmcnvt(cg, cdb, e, pretregs);
+                    return;
+                }
+                goto Lload87;
+
             Lload87:
                 load87(cg,cdb,e,0,pretregs,null,-1);
                 return;
@@ -3843,9 +3851,9 @@ void cdshtlng(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                     goto L1;
                 }
             }
-            if (op == OPs16_32 && retregs == mAX)
+            if (op == OPs16_32 && (retregs & ~mPSW) == mAX)
                 cdb.gen1(0x98);         // CWDE
-            else if (op == OPs32_64 && retregs == mAX)
+            else if (op == OPs32_64 && (retregs & ~mPSW) == mAX)
             {
                 cdb.gen1(0x98);         // CDQE
                 code_orrex(cdb.last(), REX_W);

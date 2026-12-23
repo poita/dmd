@@ -1931,7 +1931,7 @@ void callclib(ref CGstate cg, ref CodeBuilder cdb, elem* e, uint clib, ref regm_
     }
 
     cdb.gencs1(INSTR.branch_imm(1,0),0,FL.func,s);  // CALL s
-    code_orflag(cdb.last(), CF.selfrel26);
+    code_orflag(cdb.last(), CF.selfrel | CF.off | CF.selfrel26);
 
 
     if (nalign)
@@ -2686,7 +2686,7 @@ void cdfunc(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
          * last named argument of a variadic function; the variadic arguments are
          * aligned on 8 bytes. Match behavior in x86.cgcod.stackoffsets()
          */
-        if (p.isVariadic)
+        if (p.isVariadic || !osx_aapcs64 && alignsize < REGSIZE)
             numpara = cast(uint)_align(REGSIZE, numpara); /* align on register size */
         else
             numpara = (numpara + (alignsize - 1)) & ~(alignsize - 1);
