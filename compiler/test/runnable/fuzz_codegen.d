@@ -116,6 +116,40 @@ int manySlots(int x)
     return s;
 }
 
+// ---- x * 6 + 3 multiplied 32 bits only when x was in R13, x86-64
+long ident(long x) { return x; }
+long timesSix(long a, long b, long c, long d, long e)
+{
+    const v = ident(a), w = ident(b), x = ident(c), y = ident(d), z = ident(e);
+    return ident(v * 6 + 3) + ident(w * 6 + 3) + ident(x * 6 + 3) + ident(y * 6 + 3) + ident(z * 6 + 3) + v + w + x + y + z;
+}
+
+// ---- a byte shifted by a variable count, with the byte registers taken by variables: no register for it, x86-64
+__gshared int[16] counts = 2;
+__gshared ubyte ub1 = 7, ub2 = 30;
+int toIntInl(double x) { pragma(inline, true); return x > -1e9 && x < 1e9 ? cast(int) x : 7; }
+T distance(T)(T a, T b) { pragma(inline, true); return cast(T)(a < b ? b - a : a ^ b); }
+int byteShift(uint i, float f)
+{
+    ub1 = distance!byte(distance!byte(0, 1), cast(byte) toIntInl(f)) >= cast(byte)(1 << distance!int(0, counts[i % 16]))
+        ? distance!ubyte(distance!ubyte(ub2, ub1), ub1) : cast(ubyte)(ub2 + 1);
+    return ub1;
+}
+
+// ---- register V25 was taken for none, AArch64: ten doubles live in the loop
+__gshared double[8] eight = [1, 2, 3, 4, 5, 6, 7, 8];
+__gshared ulong bits;
+ulong manyDoubles(int n, ulong c, float f)
+{
+    foreach_reverse (i; 0 .. 7)
+    {
+        foreach (x; eight[]) { bits = *cast(ulong*) &x * 0x100000001B3UL; bits ^= 29; }
+        const double d = f;
+        c = n ? cast(ulong) cast(short)(-d < 1e9 ? cast(int) d : 7) : cast(ulong) cast(int) c;
+    }
+    return c + bits;
+}
+
 void main()
 {
     orAll(3);                                   check(g, 0);
@@ -153,4 +187,12 @@ void main()
         foreach (ref row; t)
             foreach (j, v; row) check(v, j % 2 == 0 ? cast(ushort)(430 + n) : cast(ushort) 25743);
     check(manySlots(7), 300);
+
+    check(timesSix(-1, -2, -3, -4, -5), -90L);  check(timesSix(1L << 40, 0, 0, 0, 0), 7 * (1L << 40) + 15);
+    check(timesSix(0, 0, 1L << 40, 0, 0), 7 * (1L << 40) + 15);
+
+    check(byteShift(3, 9), 30);                 check(byteShift(3, 1), 31);
+
+    double eighth = 8;
+    check(manyDoubles(1, 5, -3), -3 + ((*cast(ulong*) &eighth * 0x100000001B3UL) ^ 29));
 }

@@ -1,5 +1,5 @@
 // REQUIRED_ARGS: -O
-// Two running totals that are added to each other are not two reductions (DMD_KERN=1)
+// Two running totals that are added to each other are not two reductions (DMD_KERN=1, DMD_NEWCG=1)
 
 pragma(inline, false) int each(size_t n, int a, int b)
 {

@@ -180,7 +180,6 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 regm_t m = allregs;
                 const regm_t addrregs = mask(cs.base) | mask(cs.index);   // the EA's registers stay live
                 m &= ~addrregs;
-                assert(NOREG < 64);  // otherwise mask(NOREG) will not work
                 reg_t r = allocreg(cdb, m, tyml);
                 const p = cast(targ_size_t*) &(e2.EV);
                 if (r >= 32)

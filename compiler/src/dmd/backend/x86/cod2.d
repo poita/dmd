@@ -2995,9 +2995,10 @@ void cdshift(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 else if (!retregs)
                     retregs = ALLREGS & ~mCX;       // need something
                 if (sz == 1)
-                {   retregs &= mAX|mBX|mDX;
-                    if (!retregs)
-                        retregs = mAX|mBX|mDX;
+                {
+                    retregs &= BYTEREGS;
+                    if (!(retregs & ~cg.regcon.mvar) && retregs & (retregs - 1) || !retregs)
+                        retregs = BYTEREGS & ~mCX; // none, or a choice of register variables only
                 }
             }
             else
@@ -3021,6 +3022,8 @@ void cdshift(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 scodelem(cg,cdb,e2,rretregs,retregs,false); // get rvalue
                 getregs(cdb,retregs);      // trash these regs
                 cdb.gen2(0xD3 ^ isbyte,grex | modregrmx(3,s1,resreg)); // Sxx resreg,CX
+                if (I64 && sz == 1 && resreg >= 4)
+                    code_orrex(cdb.last(), REX);
 
                 if (!I16 && sz == 2 && (oper == OProl || oper == OPror))
                     cdb.last().Iflags |= CF.opsize;

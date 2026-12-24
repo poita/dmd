@@ -15360,6 +15360,10 @@ private bool vectorizeLoops()
                 const wideRed = !lv.d64 && x.sz == 8;
                 if (F == P || x.kind != LvVal.Kind.lanes || x.uses || x.sz != lsz && !wideRed)
                     return fails("reduction");
+                // two that end as the same value are added to each other (b += a; a = b)
+                foreach (ref c2; lv.carry[])
+                    if (&c2 != &c && lv.valOf[c2.r - firstVreg] == F)
+                        return fails("reduction");
                 auto pu = lv.vals[P].uses;
                 /* a select of P op Y, made only for it, and P, from a comparison not of
                  * P: each lane does the operation in the iterations of it the condition

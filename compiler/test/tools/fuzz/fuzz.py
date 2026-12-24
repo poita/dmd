@@ -181,7 +181,7 @@ class ProgCase:
                     return 'link failed', out[:2000]
                 if st is None:
                     return 'compiler timed out', ''
-                return 'rejected' if st == 1 and 'compiler bug' not in out else 'compiler crash', out[:2000]
+                return 'rejected' if st == 1 and 'compiler bug' not in out else 'compiler crash', out[:4000]
         st, out = run((['qemu-aarch64'] if self.args.arm64 else []) + [exe], timeout=RUN_TIMEOUT, cwd=self.dir)
         if st is None:
             return 'timed out', ''
@@ -216,7 +216,13 @@ class ProgCase:
 
 
 def describe(ref, what, out):
-    return first_diff(ref, out) if what == 'ok' else what + (': ' + out.strip()[-300:] if out.strip() else '')
+    if what == 'ok':
+        return first_diff(ref, out)
+    if what == 'compiler crash':        # the failed assertion rather than the end of the backtrace
+        asserts = [line for line in out.splitlines() if 'Error@' in line]
+        if asserts:
+            return what + ': ' + asserts[0]
+    return what + (': ' + out.strip()[-300:] if out.strip() else '')
 
 
 def first_diff(a, b):
@@ -336,7 +342,7 @@ def prog_seed(args, seed):
     bad, err = case.failures(srcs, configs)
     msgs = []
     if bad is None:
-        if not case.c or args.verbose:
+        if args.mode not in WIDE_MODES or args.verbose:
             msgs.append('seed %d: skipped, %s' % (seed, err.splitlines()[0] if err else ''))
         shutil.rmtree(d, ignore_errors=True)
         return msgs, False, True
