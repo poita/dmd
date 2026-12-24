@@ -2915,7 +2915,7 @@ void cdfunc(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
                     freenode(eold);
                 }
                 code cs;
-                getlvalue(cg, cdb, cs, ep, keepmsk, RM.load);
+                getlvalue(cg, cdb, cs, ep, keepmsk, RM.rw);     // in memory (RM.load may give a parameter's register)
                 assert(cs.reg == NOREG && cs.index == NOREG);
                 getregs(cdb, regs);
                 foreach (k; 0 .. agg.nregs)

@@ -554,6 +554,19 @@ private void fail(const(char)* why)
     failed = true;
 }
 
+/* Whether a local needs a larger alignment than the stack has, which then is realigned
+ * below the frame record
+ */
+@trusted
+private bool hasOveralignedLocal()
+{
+    foreach (s; globsym[])
+        if ((s.Sclass == SC.auto_ || s.Sclass == SC.register || s.Sclass == SC.fastpar) &&
+            type_alignsize(s.Stype) > 16)
+            return true;
+    return false;
+}
+
 /* Whether every block and elem of the function is handled
  */
 @trusted
@@ -20861,7 +20874,7 @@ private void emit(ref CGstate cg)
         // the unwinder enters a landing pad with SP as at the call that threw, which may be
         // below its place for arguments on the stack: MOV SP,X29, the frame having no more
         if (b.bc == BC.jcatch || b.bc == BC.lpad)
-            cdb.gen1(0x9100_03BF);
+            resetSP(cdb);
         uint lastLoc;
         void emitLoc(ref const LIns i)
         {
@@ -20908,6 +20921,13 @@ private void emit(ref CGstate cg)
     cg.mfuncreg &= ~used;
 }
 
+/// MOV SP,X29 at a landing pad, or what it takes when the locals are below a realigned frame record
+@trusted
+private void resetSP(ref CodeBuilder cdb)
+{
+    cdb.gen1(hasOveralignedLocal() ? PSOP.fixesp : 0x9100_03BF);
+}
+
 private __gshared bool farBranches;     // the function's branches may reach further than TBZ can
 
 @trusted
@@ -20938,7 +20958,7 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i, ref Barray!(code*) labelCo
             cdb.append(c);
             // the unwinder enters a landing pad with SP as at the call that threw: MOV SP,X29
             if (i.cond == LabelMark.pad)
-                cdb.gen1(0x9100_03BF);
+                resetSP(cdb);
             break;
         }
 

@@ -459,6 +459,37 @@ static if (1)
         CFA_state_current.regstates[dw_reg].offset = offset;
     }
 
+    /***********************************************
+     * Set reg to be saved in a frame whose stack is realigned below the frame
+     * pointer, where the distance to the CFA is not known at compile time.
+     * Params:
+     *      reg = machine register
+     *      fp = machine register that is the frame pointer
+     *      alignment = what the stack is realigned to
+     *      offset = offset from the frame pointer rounded down to alignment
+     */
+    public
+    void dwarf_CFA_offset_aligned(int reg, int fp, uint alignment, int offset)
+    {
+        __gshared OutBuffer expr;
+        expr.reset();
+        expr.writeByte(cast(ubyte)(DW_OP_breg0 + dwarf_regno(fp)));
+        expr.writesLEB128(0);
+        expr.writeByte(DW_OP_consts);
+        expr.writesLEB128(-cast(int)alignment);
+        expr.writeByte(DW_OP_and);
+        expr.writeByte(DW_OP_consts);
+        expr.writesLEB128(offset);
+        expr.writeByte(DW_OP_plus);
+
+        const dw_reg = dwarf_regno(reg);
+        cfa_buf.writeByte(DW_CFA_expression);
+        cfa_buf.writeuLEB128(dw_reg);
+        cfa_buf.writeuLEB128(cast(uint)expr.length);
+        cfa_buf.write(expr[]);
+        CFA_state_current.regstates[dw_reg].offset = int.min;
+    }
+
     /**************************************
      * Set total size of arguments pushed on the stack.
      * Params:
@@ -3584,6 +3615,7 @@ else
     void dwarf_CFA_set_loc(uint location) { }
     void dwarf_CFA_set_reg_offset(int reg, int offset) { }
     void dwarf_CFA_offset(int reg, int offset) { }
+    void dwarf_CFA_offset_aligned(int reg, int fp, uint alignment, int offset) { }
     void dwarf_CFA_begin_late() { }
     void dwarf_CFA_end_late() { }
     void dwarf_CFA_place_late(uint location) { }

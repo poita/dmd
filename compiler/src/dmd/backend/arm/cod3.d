@@ -44,7 +44,7 @@ import dmd.backend.el;
 import dmd.backend.global : REGSIZE, mask;
 import dmd.backend.cg : localgot;
 import dmd.backend.debugprint : fl_str, tym_str;
-import dmd.backend.dwarfdbginf : dwarf_CFA_offset, dwarf_CFA_set_loc;
+import dmd.backend.dwarfdbginf : dwarf_CFA_offset, dwarf_CFA_offset_aligned, dwarf_CFA_set_loc;
 import dmd.backend.evalu8 : boolres;
 import dmd.backend.obj;
 import dmd.backend.oper;
@@ -597,9 +597,16 @@ void prolog_saveregs(ref CGstate cg, ref CodeBuilder cdb, regm_t topush, int cfa
         {   // Emit debug_frame data giving location of saved register
             code* c = cdb.finish();
             dwarf_CFA_set_loc(calcblksize(c));  // address after save
-            dwarf_CFA_offset(reg, cast(int)(gpoffset - cfa_offset));
+            void saved(reg_t r, targ_size_t offset)
+            {
+                if (cg.enforcealign)    // offset is from SP
+                    dwarf_CFA_offset_aligned(r, INSTR.BP, STACKALIGN, cast(int)(offset - cg.EBPtoESP));
+                else
+                    dwarf_CFA_offset(r, cast(int)(offset - cfa_offset));
+            }
+            saved(reg, gpoffset);
             if (reg2 != NOREG)
-                dwarf_CFA_offset(reg2, cast(int)(gpoffset + REGSIZE - cfa_offset));
+                saved(reg2, gpoffset + REGSIZE);
             cdb.reset();
             cdb.append(c);
         }
@@ -1873,22 +1880,25 @@ void assignaddrc(ref CGstate cg, code* c)
                         c.Iop = INSTR.add_addsub_imm(1,0,0,INSTR.BP,INSTR.SP); // MOV SP,x29
                         if (cg.enforcealign)
                         {
-                            /* The locals are below the realigned frame record:
-                             *  SUB X16,x29,#xlocalsize
-                             *  AND SP,X16,#-STACKALIGN
+                            /* The locals are below the realigned frame record, as in the prolog:
+                             *  AND SP,x29,#-STACKALIGN
+                             *  SUB SP,SP,#xlocalsize
                              */
-                            enum reg_t R16 = 16;
-                            const uint xlocal = cast(uint)(cg.EBPtoESP - REGSIZE);
-                            assert(xlocal < 0x1000);
-                            c.Iop = INSTR.sub_addsub_imm(1,0,xlocal,INSTR.BP,R16);
-
-                            code* cn = code_calloc();
+                            const uint xlocal = cast(uint)cg.EBPtoESP;
+                            assert(xlocal < 0x100_0000);
                             uint N,immr,imms;
                             if (!encodeNImmrImms(-cast(long)STACKALIGN,N,immr,imms)) assert(0);
-                            cn.Iop = INSTR.log_imm(1,0,N,immr,imms,R16,INSTR.SP);
-
-                            cn.next = c.next;
-                            c.next = cn;
+                            c.Iop = INSTR.log_imm(1,0,N,immr,imms,INSTR.BP,INSTR.SP);
+                            foreach (sh; 0 .. 2)
+                            {
+                                const uint imm = (xlocal >> (12 * sh)) & 0xFFF;
+                                if (!imm)
+                                    continue;
+                                code* cn = code_calloc();
+                                cn.Iop = INSTR.sub_addsub_imm(1,sh,imm,INSTR.SP,INSTR.SP);
+                                cn.next = c.next;
+                                c.next = cn;
+                            }
                         }
                     }
                     continue;
