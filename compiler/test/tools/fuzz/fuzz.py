@@ -7,6 +7,7 @@
                        (boundsfuzz.py), compiled and compared like prog with
                        the configurations that keep the bounds checks
   fuzz.py wide SEEDS   programs that use more of the language (widefuzz.py)
+  fuzz.py block SEEDS  programs that move blocks of memory (blockfuzz.py)
   fuzz.py csmith SEEDS, fuzz.py yarpgen SEEDS
                        C programs of these generators, compiled by dmd as
                        ImportC and compared with the C compiler
@@ -15,7 +16,7 @@
                        the C compiler, linked with each other, compared with
                        the output abifuzz.py computes
 
-With --arm64, wide, csmith and yarpgen cross-compile for AArch64 Linux and run
+With --arm64, wide, block, csmith and yarpgen cross-compile for AArch64 Linux and run
 the programs with qemu; the D programs are then -betterC ones.
 
 SEEDS is a number, a range FROM-TO, or a comma separated list of them.
@@ -68,7 +69,7 @@ PROG_CONFIGS = [
     ('kern', KERN_ALL, []),
 ]
 
-# the configurations of the modes wide, csmith and yarpgen
+# the configurations of the modes wide, block, csmith and yarpgen
 RELEASE = ['-O', '-inline', '-release', '-boundscheck=on']
 WIDE_CONFIGS = [
     ('debug', OLD, []),
@@ -77,7 +78,7 @@ WIDE_CONFIGS = [
     ('Oir-kern', KERN, RELEASE),
     ('kern', KERN_ALL, []),
 ]
-WIDE_MODES = ['wide', 'csmith', 'yarpgen']
+WIDE_MODES = ['wide', 'block', 'csmith', 'yarpgen']
 
 # code generators of the D objects of an ABI test: name -> (environment, flags)
 ABI_CODEGENS = {
@@ -142,7 +143,7 @@ class ProgCase:
         exe = os.path.join(self.dir, 'ref')
         if self.c:
             cmd = [self.args.cc, '-w', opt or '-O1', '-fwrapv', '-fno-strict-aliasing', '-o', exe] + srcs + ['-lm']
-        elif self.args.mode == 'wide':
+        elif self.args.mode in ('wide', 'block'):
             cmd = [self.args.ldc, opt or '-O0', '-boundscheck=on', '-of=' + exe] + srcs
             cmd += ['-betterC'] if self.args.arm64 else []
         else:
@@ -313,6 +314,8 @@ def make_prog(args, seed, d):
         return cprogs.make(args.mode, seed, d, args.cc)
     if args.mode == 'wide':
         cmd = ['widefuzz.py', str(seed)] + (['--betterc'] if args.arm64 else [])
+    elif args.mode == 'block':
+        cmd = ['blockfuzz.py', str(seed)]
     else:
         cmd = ['boundsfuzz.py' if args.mode == 'bounds' else 'progfuzz.py', str(seed), '--size', args.size]
     src = os.path.join(d, 'fz%d.d' % seed)

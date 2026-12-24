@@ -776,6 +776,8 @@ void regalloc()
         const op = ins[v].op;
         return reloadsOk && op != Op.phi && op != Op.ehreg && op != Op.kreg && op != Op.greg && !(ins[v].fl & Ffused);
     }
+    // the floating point registers whose value for v outlives a call: AArch64 keeps the low 64 bits of v8..v15
+    uint fpKept(uint v) { return a64 && isVec(ins[v].ty) ? 0 : fpCalleeSaved; }
     int newSlot() { return cast(int)(nSpill++); }
     // hint[v]: the register the only use of v needs it in (an argument of a call, the function's result)
     hint.setLen(ins.n);
@@ -837,7 +839,7 @@ void regalloc()
             const w = act[k];
             const r = regOf[w];
             if (!isKept(w) || (r >= fpBase) != flt) continue;
-            if (crossing && !(((flt ? fpCalleeSaved : gpCalleeSaved) >> (flt ? r - fpBase : r)) & 1)) continue;
+            if (crossing && !(((flt ? fpKept(v) : gpCalleeSaved) >> (flt ? r - fpBase : r)) & 1)) continue;
             const c = noSpillW ? 0 : keptCost(w);
             if (bk == none || c < bc) { bk = k; bc = c; }
         }
@@ -863,7 +865,7 @@ void regalloc()
     {
         if (noPathLive) return false;
         const r = regOf[ph];
-        const saved = r >= fpBase ? (fpCalleeSaved >> (r - fpBase)) & 1 : (gpCalleeSaved >> r) & 1;
+        const saved = r >= fpBase ? (fpKept(v) >> (r - fpBase)) & 1 : (gpCalleeSaved >> r) & 1;
         return saved || callsBefore[iend[v]] == callsBefore[iend[ph]];
     }
     foreach (p; 0 .. order.n)
@@ -907,7 +909,7 @@ void regalloc()
                 if (r == none || r == v || ins[r].op != Op.phi || regOf[r] == NOREG || (regOf[r] >= fpBase) != flt || iend[r] <= p || pos[r] >= p) return false;
                 if (iend[v] > iend[r] && !outlives(v, r)) return false;
                 const reg = regOf[r];
-                if (coldCross[v] && !(reg >= fpBase ? (fpCalleeSaved >> (reg - fpBase)) & 1 : (gpCalleeSaved >> reg) & 1)) return false;
+                if (coldCross[v] && !(reg >= fpBase ? (fpKept(v) >> (reg - fpBase)) & 1 : (gpCalleeSaved >> reg) & 1)) return false;
                 uint n = 0;
                 for (uint m = r; m != none; m = memberNext[m])
                 {
@@ -947,7 +949,7 @@ void regalloc()
         }
         if (flt)
         {
-            const fcand = crossing ? fpFree & fpCalleeSaved : fpFree;
+            const fcand = crossing ? fpFree & fpKept(v) : fpFree;
             if (!fcand)
             {
                 // spill the active float value that ends last if it outlives this one
@@ -956,7 +958,7 @@ void regalloc()
                 {
                     const r = regOf[act[k]];
                     // (a phi whose register a value on its way into it has taken over keeps the register)
-                    if (r < fpBase || (crossing && !((fpCalleeSaved >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill) || isKept(act[k])) continue;
+                    if (r < fpBase || (crossing && !((fpKept(v) >> (r - fpBase)) & 1)) || (ins[act[k]].fl & Fnospill) || isKept(act[k])) continue;
                     if (best == none || cheaperSpill(act[k], act[best])) best = k;
                 }
                 if (isKept(v))

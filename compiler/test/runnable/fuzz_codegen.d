@@ -225,6 +225,28 @@ version (D_BetterC) { } else
     }
 }
 
+// Both branches the same call, the result unused: the compiler crashed at -O
+void sameCall(int n) { int[5] a = n > 8 ? series!(int, 5)(15) : series!(int, 5)(15); }
+
+// AArch64, kernel: two longs in one vector register, which a call keeps only the lower half of
+__gshared int calls;
+void count() { calls++; }
+void busy(double* v)
+{
+    double a = v[0], b = v[1], c = v[2], d = v[3], e = v[4], f = v[5], g = v[6], h = v[7];
+    foreach (i; 0 .. 3) { a += b; b += c; c += d; d += e; e += f; f += g; g += h; h += a; count(); }
+    v[0] = a; v[1] = b; v[2] = c; v[3] = d; v[4] = e; v[5] = f; v[6] = g; v[7] = h;
+}
+void pairsAcrossCalls(long* p, long* r, long* q, double* v)
+{
+    const a = p[0], b = p[1], c = r[0], d = r[1];
+    foreach (step; 0 .. 20)
+    {
+        if (step == 10) { q[0] = a; q[1] = b; q[2] = c; q[3] = d; }
+        busy(v);
+    }
+}
+
 // The kernel for AArch64 paired a load at the very start of the code with the one before it
 int loadsFirst(int* p) { return *p; }
 
@@ -288,4 +310,10 @@ void main()
     }
     int one = 1;
     check(loadsFirst(&one), 1);
+
+    sameCall(9);
+    long[4] from = [17, 18, 19, 20], to;
+    double[8] doubles = 1;
+    pairsAcrossCalls(&from[0], &from[2], &to[0], &doubles[0]);
+    foreach (i, x; to) check(x, 17L + i);
 }

@@ -40,14 +40,14 @@ fuzz() {
 
 echo "seeds from $from, work $work" | tee "$log"
 fuzz abi "$from-$to" "$@"
-for mode in prog bounds wide yarpgen csmith; do
+for mode in prog bounds wide block yarpgen csmith; do
     case $mode in
         yarpgen) have "${FUZZ_YARPGEN:-yarpgen}" || continue ;;
         csmith) have "${FUZZ_CSMITH:-csmith}" || continue ;;
     esac
     fuzz $mode "$from-$to" --minimize "$@"
 done
-for mode in wide yarpgen csmith; do
+for mode in wide block yarpgen csmith; do
     case $mode in
         yarpgen) have "${FUZZ_YARPGEN:-yarpgen}" || continue ;;
         csmith) have "${FUZZ_CSMITH:-csmith}" || continue ;;

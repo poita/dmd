@@ -6134,6 +6134,10 @@ beg:
                     }
                     if (!rightgoal)
                         rightgoal = Goal.value;
+                    // not the type of what the branches no longer do, such as copying a struct;
+                    // equal branches become one, of this type
+                    e.Ety = e2.Ety = e21.Ety;
+                    e.ET = e2.ET = e21.ET;
                 }
                 goto Llog;
 
