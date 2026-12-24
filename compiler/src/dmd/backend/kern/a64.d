@@ -15,7 +15,8 @@ import dmd.backend.code;
 import dmd.backend.global;
 import dmd.backend.obj;
 import dmd.backend.symbol;
-import dmd.backend.ty : mTYvolatile, tyfunc;
+import dmd.backend.type : Mangle, type_mangle;
+import dmd.backend.ty : mTYvolatile, tyfunc, tyuns;
 import dmd.backend.x86.code_x86 : CF;
 import dmd.backend.arm.instr : encodeNImmrImms;
 import dmd.backend.dwarfdbginf : dwarf_CFA_set_loc, dwarf_CFA_set_reg_offset, dwarf_CFA_offset;
@@ -717,8 +718,9 @@ private uint tailCallOf(uint bi)
     if (off || maxOutArgs || bStart[bi] == bEnd[bi]) return none;
     auto blk = &B[bi];
     uint v = order[bEnd[bi] - 1];
-    /* The result widened from the type it is returned as: the function called has done
-     * that as well, as every function does for what it returns
+    /* The result widened to 32 bits from the type it is returned as: the function called has done
+     * that as well, as every function does for what it returns (Apple's ABI has it so, elsewhere
+     * it holds for our own functions). Bits 32 .. 63 of what is returned are not defined
      */
     uint ext = none;
     if ((ins[v].op == Op.sext || ins[v].op == Op.zext) && bEnd[bi] - bStart[bi] >= 2)
@@ -726,7 +728,13 @@ private uint tailCallOf(uint bi)
         const w = order[bEnd[bi] - 2];
         uint a = ins[v].a;
         while (ins[a].op == Op.copy) a = ins[a].a;
-        if (a != w || ins[w].ty > Ty.i32 || ins[v].c != (8u << ins[w].ty) || uses[w] != 1) return none;
+        if (a != w || ins[w].ty >= Ty.i32 || ins[v].ty > Ty.i32 || ins[v].c != (8u << ins[w].ty) || uses[w] != 1) return none;
+        if (ins[w].op != Op.call) return none;
+        // widened as its own type is
+        auto sf = cast(Symbol*) calls[ins[w].c].sym;
+        if (!sf || !tyfunc(sf.Stype.Tty) || !sf.Stype.Tnext) return none;
+        if (config.exe != EX_OSX64 && type_mangle(sf.Stype) != Mangle.d) return none;
+        if ((tyuns(sf.Stype.Tnext.Tty) != 0) != (ins[v].op == Op.zext)) return none;
         ext = v;
         v = w;
     }
@@ -1135,7 +1143,7 @@ void emitVec(uint v)
 private __gshared uint selOf = none, selAt, selCc;
 
 /// The code offset behind the last load or store, if that was a single instruction
-private __gshared uint memAt;
+private __gshared uint memAt = none;
 
 /// DMD_KERN_NOPAIRS=1: no pairs of loads and stores
 private __gshared bool noPairs;
@@ -1178,7 +1186,7 @@ void emitIns(uint v)
     const n0 = code.n, plain = !(ins[v].fl & Fvolatile);
     emitIns2(v);
     if (code.n != n0 + 4 || !plain) return;
-    if (n0 == memAt && !noPairs) { memAt = 0; pairMem(); } else memAt = code.n;
+    if (n0 == memAt && !noPairs) { memAt = none; pairMem(); } else memAt = code.n;
 }
 
 private void emitIns2(uint v)
@@ -1607,7 +1615,7 @@ void emit()
         const bi = emitOrder[ri];
         auto blk = &B[bi];
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
-        selOf = none; memAt = 0;
+        selOf = none; memAt = none;
         blockLabel[bi] = code.n;
         if (bi != entry && isTrampoline(bi)) continue;
         const tail = tailCallOf(bi);

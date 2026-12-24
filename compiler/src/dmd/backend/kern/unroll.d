@@ -477,7 +477,7 @@ private bool unroll(uint h)
             foreach (s; 0 .. nsuccs(*n2))
             {
                 const t = succ(*n2, s);
-                if (t != h && !inLoop[t] && !isCopyBlock(t, nb))
+                if (t != h && !isCopyBlock(t, nb) && !inLoop[t])
                 {
                     // the phis there get an operand for the new edge, first as it is listed first
                     uint n = 0, e = B[t].predHead;
