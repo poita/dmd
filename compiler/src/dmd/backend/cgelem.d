@@ -5464,7 +5464,11 @@ private elem* elu64_d(elem* e, Goal goal)
     }
 
     if (!pu || (*pu).Eoper == OPconst)
+    {
+        if (pu && pu != &e.E1)
+            e.E1 = evalu8(e.E1, goal);  // the inner conversion, or there is a call to convert a constant
         return evalu8(e, goal);
+    }
 
     if (config.target_cpu == TARGET_AArch64)
         return e;

@@ -150,6 +150,14 @@ ulong manyDoubles(int n, ulong c, float f)
     return c + bits;
 }
 
+// ---- a ulong that turns out to be constant, to float: called a function druntime does not have, x86-64
+float zeroToFloat(ulong x) { return cast(float)((0UL & x) & 1023); }
+real zeroToReal(ulong x) { return cast(real)((0UL & x) + 7); }
+
+// ---- a choice of two long constants 2^31 or more apart: the difference was sign-extended, x86-64 -O
+long farApart(int p) { return p ? 96L : 4294967227U; }
+long farApart2(uint p, uint q) { return p < q ? 0xFFFF_FFFFL : 0x10; }
+
 void main()
 {
     orAll(3);                                   check(g, 0);
@@ -195,4 +203,9 @@ void main()
 
     double eighth = 8;
     check(manyDoubles(1, 5, -3), -3 + ((*cast(ulong*) &eighth * 0x100000001B3UL) ^ 29));
+
+    check(zeroToFloat(3), 0.0f);                check(cast(double) zeroToReal(3), 7.0);
+
+    check(farApart(0), 4294967227L);            check(farApart(1), 96L);
+    check(farApart2(1, 2), 0xFFFF_FFFFL);       check(farApart2(2, 1), 16L);
 }

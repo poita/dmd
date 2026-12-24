@@ -2414,6 +2414,10 @@ void cdcond(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         {
             // only sign-extension from 32-bits is available for 'and'
         }
+        else if (rex && cast(targ_llong)(v1 - v2) != cast(targ_llong)cast(targ_long)(v1 - v2))
+        {
+            // the same for the difference, the operand of the 'and' below
+        }
         else
         {
             codelem(cg,cdb,e1,retregs,false);

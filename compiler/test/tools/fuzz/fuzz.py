@@ -222,6 +222,8 @@ def describe(ref, what, out):
         asserts = [line for line in out.splitlines() if 'Error@' in line]
         if asserts:
             return what + ': ' + asserts[0]
+    if what == 'rejected':
+        return what + ': ' + ' '.join(out.split('\n')[:3])[:300]
     return what + (': ' + out.strip()[-300:] if out.strip() else '')
 
 
