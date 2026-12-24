@@ -1143,7 +1143,7 @@ void emitVec(uint v)
 private __gshared uint selOf = none, selAt, selCc;
 
 /// The code offset behind the last load or store, if that was a single instruction
-private __gshared uint memAt;
+private __gshared uint memAt = none;
 
 /// DMD_KERN_NOPAIRS=1: no pairs of loads and stores
 private __gshared bool noPairs;
@@ -1186,7 +1186,7 @@ void emitIns(uint v)
     const n0 = code.n, plain = !(ins[v].fl & Fvolatile);
     emitIns2(v);
     if (code.n != n0 + 4 || !plain) return;
-    if (n0 == memAt && !noPairs) { memAt = 0; pairMem(); } else memAt = code.n;
+    if (n0 == memAt && !noPairs) { memAt = none; pairMem(); } else memAt = code.n;
 }
 
 private void emitIns2(uint v)
@@ -1615,7 +1615,7 @@ void emit()
         const bi = emitOrder[ri];
         auto blk = &B[bi];
         if (code.n + 4096 > code.cap) code.grow(code.n + 4096);
-        selOf = none; memAt = 0;
+        selOf = none; memAt = none;
         blockLabel[bi] = code.n;
         if (bi != entry && isTrampoline(bi)) continue;
         const tail = tailCallOf(bi);

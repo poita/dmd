@@ -1365,7 +1365,7 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
         ncd[v] = none;
         inLoopOnly[v] = 0;
         auto i = &ins[v];
-        if (!(i.fl & Flive) || !uses[v]) continue;
+        if (!(i.fl & Flive) || v >= uses.n || !uses[v]) continue;     // (made after the uses were counted: a register for the frame)
         if (i.op != Op.konst && i.op != Op.globaddr) continue;
         const cost = costOf(v);
         if (!cost) continue;
@@ -1393,7 +1393,7 @@ void keepConstants(bool loopsOnly, uint function(uint) nothrow costOf)
         if (!(i.fl & Flive)) return;
         switch (i.op)
         {
-            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.tlsaddr: case Op.trap: break;
+            case Op.nop: case Op.copy: case Op.konst: case Op.param: case Op.ehreg: case Op.frameaddr: case Op.globaddr: case Op.kreg: case Op.greg: case Op.tlsaddr: case Op.trap: break;
             case Op.phi:
             {
                 uint k = 0;

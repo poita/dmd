@@ -1336,6 +1336,15 @@ static if (NTEXCEPTIONS)
                 e = evalToAggregate(cg, cdb, e, 0);
                 if (OTcall(e.Eoper))
                     gencodelem(cdb,e,retregs,true);     // already in the return registers
+                else if (e.Eoper == OPvar && e.Vsym.Sfl == FL.reg && a.nregs == 1)
+                {
+                    // e.g. a ulong[1] in a register: it has no address, so move it as a scalar
+                    if (a.kind == AggregateABI.Kind.hfa)
+                        e.Ety = a.esz == 4 ? TYfloat : TYdouble;
+                    else
+                        e.Ety = a.size <= 4 ? TYuint : TYullong;
+                    gencodelem(cdb,e,retregs,true);
+                }
                 else
                 {
                     const Rbase = aggregateAddress(cg, cdb, e, retregs);

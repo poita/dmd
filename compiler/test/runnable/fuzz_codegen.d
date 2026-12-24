@@ -158,6 +158,76 @@ real zeroToReal(ulong x) { return cast(real)((0UL & x) + 7); }
 long farApart(int p) { return p ? 96L : 4294967227U; }
 long farApart2(uint p, uint q) { return p < q ? 0xFFFF_FFFFL : 0x10; }
 
+// Small static arrays and structs, AArch64: the result of a call as a branch of ?: crashed the compiler,
+// and so did returning a one element array from a register. Copies of 3, 5, 6 and 7 bytes overwrote
+// the bytes after them, for structs with a destructor also on x86-64.
+struct Dtor(T, size_t N) { T[N] v; ~this() { } }
+
+T[N] series(T, size_t N)(int k)
+{
+    T[N] r;
+    foreach (i, ref x; r) x = cast(T)(k + i * 3);
+    return r;
+}
+
+T[N] twos(T, size_t N)() { T[N] r = 2; return r; }
+
+void isSeries(T, size_t N)(ref const T[N] a, int k, int step, int line = __LINE__)
+{
+    foreach (i, x; a) check(cast(int) x, cast(int)(k + i * step), line);
+}
+
+void copyTo(S)(S* d, S* s) { *d = *s; }
+
+void smallAggregate(T, size_t N)(bool p, bool q, T[N]* other)
+{
+    const T[N] c = p ? series!(T, N)(4) : twos!(T, N)();
+    isSeries!(T, N)(c, p ? 4 : 2, p ? 3 : 0);
+    T[N] d = p ? (q ? series!(T, N)(7) : *other) : series!(T, N)(9);
+    isSeries!(T, N)(d, p ? (q ? 7 : 3) : 9, p && !q ? 0 : 3);
+
+    T[N][3] row = 9;
+    row[1] = q ? series!(T, N)(11) : d;
+    isSeries!(T, N)(row[0], 9, 0);              isSeries!(T, N)(row[2], 9, 0);
+    copyTo(&row[1], other);
+    isSeries!(T, N)(row[1], 3, 0);              isSeries!(T, N)(row[2], 9, 0);
+
+    static struct Pair { Dtor!(T, N) s; T[N] after; }
+    Pair pair;
+    pair.after = 9;
+    Dtor!(T, N) from;
+    from.v = 5;
+    copyTo(&pair.s, &from);
+    isSeries!(T, N)(pair.s.v, 5, 0);            isSeries!(T, N)(pair.after, 9, 0);
+}
+
+void smallAggregates(T)()
+{
+    static foreach (N; [1, 2, 3, 4, 5, 7])
+    {{
+        T[N] other = 3;
+        foreach (i; 0 .. 4) smallAggregate!(T, N)((i & 1) != 0, (i & 2) != 0, &other);
+    }}
+}
+
+version (D_BetterC) { } else
+{
+    // alloca leaves the function to the old code generator
+    import core.stdc.stdlib : alloca;
+    __gshared int early;
+    ulong[2] counters() { if (early) return [1UL, 2]; ulong[2] r; r[0] = 5; r[1] = 7; return r; }
+    ulong withAlloca(bool perf, int n)
+    {
+        auto p = cast(ubyte*) alloca(n);
+        p[0] = 1;
+        const c = perf ? counters() : [0UL, 0UL];
+        return c[0] * 10 + c[1] + p[0];
+    }
+}
+
+// The kernel for AArch64 paired a load at the very start of the code with the one before it
+int loadsFirst(int* p) { return *p; }
+
 void main()
 {
     orAll(3);                                   check(g, 0);
@@ -208,4 +278,14 @@ void main()
 
     check(farApart(0), 4294967227L);            check(farApart(1), 96L);
     check(farApart2(1, 2), 0xFFFF_FFFFL);       check(farApart2(2, 1), 16L);
+
+    smallAggregates!ubyte();                    smallAggregates!ushort();
+    smallAggregates!int();                      smallAggregates!ulong();
+    smallAggregates!float();                    smallAggregates!double();
+    version (D_BetterC) { } else
+    {
+        check(withAlloca(true, 9), 58UL);       check(withAlloca(false, 9), 1UL);
+    }
+    int one = 1;
+    check(loadsFirst(&one), 1);
 }

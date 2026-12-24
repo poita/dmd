@@ -3937,7 +3937,7 @@ elem* elstruct(elem* e, Goal goal)
         default:
         Ldefault:
         {
-            if (e.Eoper == OPstreq && tym < TYMAX &&
+            if (e.Eoper == OPstreq && tym < TYMAX && tysize(tym) == sz &&    // not 4 bytes for 3
                 (e.E1.Eoper == OPvar || e.E1.Eoper == OPind) &&
                 (e.E2.Eoper == OPvar || e.E2.Eoper == OPind) && e.ET)
             {
@@ -3971,6 +3971,9 @@ elem* elstruct(elem* e, Goal goal)
             {
                 tym_t ty2 = e2.Ety;
 
+                copyCallResults(e2.E2.E1, e.ET);
+                copyCallResults(e2.E2.E2, e.ET);
+
                 /* We should do the analysis to see if we can use
                    something simpler than TYfptr.
                  */
@@ -3986,6 +3989,33 @@ elem* elstruct(elem* e, Goal goal)
     //printf("elstruct return\n");
     //elem_print(e);
     return e;
+}
+
+/**************************
+ * The branches of a conditional of aggregate type are about to have their address
+ * taken. The result of a call has none when it is returned in registers, which
+ * happens on AArch64 for a static array that is not turned into a scalar, so
+ * copy it to a temporary.
+ * Params:
+ *      pe = a branch, rewritten in place
+ *      t = type of the aggregate
+ */
+@trusted
+private void copyCallResults(ref elem* pe, type* t)
+{
+    elem** p = el_scancommas(&pe);
+    elem* e = *p;
+    if (e.Eoper == OPcond)
+    {
+        copyCallResults(e.E2.E1, t);
+        copyCallResults(e.E2.E2, t);
+    }
+    else if (OTcall(e.Eoper))
+    {
+        e.ET = t;
+        *p = exp2_copytotemp(e);        // (tmp = e), tmp
+        (*p).E2.Vsym.Sfl = FL.auto_;
+    }
 }
 
 /**************************
