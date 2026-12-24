@@ -21611,12 +21611,12 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i, ref Barray!(code*) labelCo
             def(d);
             enum ubyte V = 29;
             if (i.sz == 8)
-                cdb.gen1(INSTR.fmov_float_gen(1, 1, 0, 7, cast(ubyte)a, V));
+                cdb.gen1(INSTR.fmov_float_gen(1, 1, 0, 7, cast(ubyte)a, V | 32));
             else
-                cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 7, cast(ubyte)a, V));
+                cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 7, cast(ubyte)a, V | 32));
             cdb.gen1(INSTR.cnt_advsimd(0, 0, V, V));
             cdb.gen1(INSTR.addv_advsimd(0, 0, V, V));
-            cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 6, V, cast(ubyte)d));
+            cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 6, V | 32, cast(ubyte)d));
             break;
         }
 
