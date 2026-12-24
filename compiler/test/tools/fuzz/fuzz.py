@@ -77,6 +77,7 @@ WIDE_CONFIGS = [
     ('Oir', LIR, RELEASE),
     ('Oir-kern', KERN, RELEASE),
     ('kern', KERN_ALL, []),
+    ('i-kern', KERN_ALL, ['-inline']),
 ]
 WIDE_MODES = ['wide', 'block', 'csmith', 'yarpgen']
 
@@ -94,6 +95,10 @@ HELPERS = """
 #define FILL(name, T) T* name(T* p, T v, unsigned long n) { for (unsigned long i = 0; i < n; i++) p[i] = v; return p; }
 FILL(_memsetFloat, float) FILL(_memsetDouble, double)
 FILL(_memset16, short) FILL(_memset32, int) FILL(_memset64, long)
+typedef struct { unsigned long a, b; } Slice;
+FILL(_memset128ii, Slice)
+void* _memsetn(void* p, char* v, int n, unsigned long size)
+{ for (unsigned long i = 0; i < n * size; i++) ((char*) p)[i] = v[i % size]; return p; }
 """
 
 RUN_TIMEOUT = 20

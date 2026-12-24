@@ -225,6 +225,61 @@ version (D_BetterC) { } else
     }
 }
 
+// -(x + c) was turned into -x - c, which is 0 instead of -0 if x is -c
+double negatedSum(double x) { return -(-1.5 + x); }
+float negatedSum(float x) { return -(x + 1.5f); }
+
+/* Kernel: the copy of a word from a variable to memory was done where the word is read, before
+ * another read of what it overwrites
+ */
+alias Types(T...) = T;
+alias SmallTypes = Types!(byte, short, int, long, float, double);
+struct Pair(T) { T a = 1, b = 2; }
+struct Holder(T) { T t; pragma(inline, true) T swap(T x) { auto y = t; t = x; return y; } }
+void fill(ref double[2] r, double a) { foreach (i, ref x; r) x = a * (i + 1) + i; }
+double[2] filled(double a) { double[2] r; fill(r, a); return r; }
+Pair!T pairOf(T)(int k) { return Pair!T(cast(T) k, cast(T)(k + 1)); }
+double weigh(ref const double[2] t) { return t[0] * 3 + t[1]; }
+T weigh(T)(ref const Pair!T t) { return cast(T)(t.a * 3 + t.b); }
+void swaps()
+{
+    double[2] a = filled(1);
+    Holder!(double[2]) h;
+    h.t = a;
+    const o = h.swap(filled(20));
+    check(weigh(o), 6.0);
+    check(weigh(h.t), 101.0);
+}
+void swaps(T)(Pair!T* p, Pair!T* q)
+{
+    Holder!(Pair!T) h;
+    h.t = *p;
+    const o = h.swap(pairOf!T(20));
+    check(weigh(o), cast(T) 5);
+    check(weigh(h.t), cast(T) 81);
+    auto t = *p; *p = *q; *q = t;
+    check(weigh(*p), cast(T) 13);
+    check(weigh(*q), cast(T) 5);
+    check(cast(T)(t.b - t.a), cast(T) 1);
+    auto u = *q; *q = h.swap(*p); *p = u;
+    check(weigh(*p), cast(T) 5);
+    check(weigh(*q), cast(T) 81);
+    check(weigh(h.t), cast(T) 13);
+}
+
+// AArch64: the value to fill an array with was passed as the struct it is, in other registers
+void filledWith(T)(Pair!T* p, int n)
+{
+    Pair!T c;
+    Pair!T[2] e;
+    auto t = c;
+    c = e[1];
+    e[n & 1] = t;
+    check(c.a, cast(T) 1);
+    check(weigh(e[n]), cast(T) 5);
+    *p = e[0];
+}
+
 // Both branches the same call, the result unused: the compiler crashed at -O
 void sameCall(int n) { int[5] a = n > 8 ? series!(int, 5)(15) : series!(int, 5)(15); }
 
@@ -312,6 +367,15 @@ void main()
     check(loadsFirst(&one), 1);
 
     sameCall(9);
+    check(1 / negatedSum(1.5), -double.infinity);
+    check(1 / negatedSum(-1.5f), -float.infinity);
+    swaps();
+    static foreach (T; SmallTypes)
+    {{
+        auto x = pairOf!T(1), y = pairOf!T(3);
+        swaps!T(&x, &y);
+        filledWith!T(&x, 0);
+    }}
     long[4] from = [17, 18, 19, 20], to;
     double[8] doubles = 1;
     pairsAcrossCalls(&from[0], &from[2], &to[0], &doubles[0]);

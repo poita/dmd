@@ -3629,8 +3629,9 @@ private elem* elneg(elem* e, Goal goal)
         e = el_selecte1(e);
     }
     /* Convert -(e1 + c) to (-e1 - c)
+     * For floating point that is 0 instead of -0 where e1 is -c
      */
-    else if (e.E1.Eoper == OPadd && e.E1.E2.Eoper == OPconst)
+    else if (e.E1.Eoper == OPadd && e.E1.E2.Eoper == OPconst && !tyfloating(e.Ety) && !tyvector(e.Ety))
     {
         e.Eoper = OPmin;
         e.E2 = e.E1.E2;

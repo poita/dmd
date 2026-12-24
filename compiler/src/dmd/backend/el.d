@@ -1868,6 +1868,32 @@ elem ** el_parent(elem* e, return ref elem* pe)
         return null;
 }
 
+/**************************
+ * AArch64: whether e1 and e2, alike but for ET, go in the same registers as arguments
+ * and results. That is not so for an integer and a struct of floating point
+ * numbers painted as that integer, which are told apart by ET.
+ */
+@trusted
+private bool passedAlike(const elem* e1, const elem* e2)
+{
+    import dmd.backend.arm.cod1 : aarch64Aggregate, AggregateABI, holdsAggregate;
+
+    if (e1.ET is e2.ET)
+        return true;
+    static AggregateABI abi(const elem* e)
+    {
+        auto t = cast(type*) e.ET;
+        AggregateABI a;
+        if (holdsAggregate(e.Ety, t))
+            a = aarch64Aggregate(t);
+        if (a.kind == AggregateABI.Kind.gpr)
+            a.kind = AggregateABI.Kind.none;    // in registers like an integer
+        return a;
+    }
+    const a1 = abi(e1), a2 = abi(e2);
+    return a1.kind == a2.kind && (a1.kind == AggregateABI.Kind.none || (a1.esz == a2.esz && a1.nregs == a2.nregs));
+}
+
 /*******************************
  * Returns: true if trees match.
  */
@@ -1904,6 +1930,8 @@ L1:
             return false;
         gmatch2 &= ~8;
     }
+    if (n1.ET !is n2.ET && config.target_cpu == TARGET_AArch64 && !passedAlike(n1, n2))
+        return false;
 
   if (OTunary(op))
   {
