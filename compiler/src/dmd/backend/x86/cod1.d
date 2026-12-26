@@ -1104,6 +1104,8 @@ void getlvalue(ref CGstate cg,ref CodeBuilder cdb,ref code pcs,elem* e,regm_t ke
 
                                     // IMUL r,BP,imm32
                                     cdb.genc2(0x69, modregxrmx(3, r, rbase), imm32[ss1]);
+                                    if (I64)
+                                        code_orrex(cdb.last(), REX_W);
                                     goto L7;
                                 }
                             }

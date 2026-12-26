@@ -569,6 +569,14 @@ void cdorth(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         return;
     }
 
+    /* Set N and Z from the 8 or 16 bits of the result in Rd: what the
+     * instruction left in the bits above them doesn't count
+     */
+    void narrowFlags(reg_t Rd)
+    {
+        cdb.gen1(INSTR.addsub_shift(0, 0, 1, 0, Rd, 32 - sz * 8, 31, 31));      // CMN WZR,Rd,LSL #(32 - bits)
+    }
+
     switch (e.Eoper)
     {
         // ADDS/SUBS (extended register)
@@ -578,7 +586,7 @@ void cdorth(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         {
             uint sf = sz == 8;
             uint op = e.Eoper == OPadd ? 0 : 1;
-            uint S = PSW != 0;
+            uint S = PSW && sz >= 4;
             uint opt = 0;
             uint imm3 = 0;
             /* Only the second operand is extended, by its own type,
@@ -609,6 +617,8 @@ void cdorth(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
             }
             uint option = _tysize[ty2] < sz ? tyToExtend(ty2) : tyToExtend(ty);
             cdb.gen1(INSTR.addsub_ext(sf, op, S, opt, Rm, option, imm3, Rn, Rd));
+            if (PSW && sz < 4)
+                narrowFlags(Rd);
             PSW = 0;
             pretregs &= ~mPSW;
             break;
@@ -623,15 +633,19 @@ void cdorth(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
             uint sf = sz == 8;
             uint opc = e.Eoper == OPand ? 0 :
                        e.Eoper == OPor  ? 1 : 2;
-            if (PSW && e.Eoper == OPand)
+            const andFlags = PSW && e.Eoper == OPand;
+            if (andFlags)
             {
-                opc = 3;        // ANDS
+                if (sz >= 4)
+                    opc = 3;    // ANDS
                 pretregs &= ~mPSW;
             }
             uint shift = 0;
             uint N = 0;
             uint imm6 = 0;
             cdb.gen1(INSTR.log_shift(sf, opc, shift, N, Rm, imm6, Rn, Rd));
+            if (andFlags && sz < 4)
+                narrowFlags(Rd);
             break;
         }
 

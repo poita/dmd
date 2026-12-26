@@ -42,7 +42,7 @@ import dmd.backend.el;
 import dmd.backend.global : REGSIZE, _align, mask;
 import dmd.backend.cg : localgot;
 import dmd.backend.debugprint : fl_str, oper_str, tym_str;
-import dmd.backend.dwarfdbginf : dwarf_CFA_offset, dwarf_CFA_set_loc, dwarf_emit_eh_frame;
+import dmd.backend.dwarfdbginf : dwarf_CFA_offset, dwarf_CFA_offset_aligned, dwarf_CFA_set_loc, dwarf_emit_eh_frame;
 import dmd.backend.evalu8 : boolres, iftrue;
 import dmd.backend.util2 : err_exit;
 import dmd.backend.obj;
@@ -1336,6 +1336,15 @@ static if (NTEXCEPTIONS)
                 e = evalToAggregate(cg, cdb, e, 0);
                 if (OTcall(e.Eoper))
                     gencodelem(cdb,e,retregs,true);     // already in the return registers
+                else if (e.Eoper == OPvar && e.Vsym.Sfl == FL.reg && a.nregs == 1)
+                {
+                    // e.g. a ulong[1] in a register: it has no address, so move it as a scalar
+                    if (a.kind == AggregateABI.Kind.hfa)
+                        e.Ety = a.esz == 4 ? TYfloat : TYdouble;
+                    else
+                        e.Ety = a.size <= 4 ? TYuint : TYullong;
+                    gencodelem(cdb,e,retregs,true);
+                }
                 else
                 {
                     const Rbase = aggregateAddress(cg, cdb, e, retregs);
@@ -1392,7 +1401,7 @@ static if (NTEXCEPTIONS)
                         {
                             docommas(cdb,e);
                             code cs;
-                            getlvalue(cg,cdb,cs,e,0,RM.load);
+                            getlvalue(cg,cdb,cs,e,0,RM.rw);     // in memory (RM.load may give a parameter's register)
                             assert(cs.reg == NOREG && cs.index == NOREG);
                             retregs = 0;
                             foreach (k; 0 .. a.nregs)
@@ -4287,7 +4296,10 @@ void prolog_saveregs(ref CGstate cg, ref CodeBuilder cdb, regm_t topush, int cfa
                     code* c = cdb.finish();
                     pinholeopt(c, null);
                     dwarf_CFA_set_loc(calcblksize(c));  // address after save
-                    dwarf_CFA_offset(reg, cast(int)(gpoffset - cfa_offset));
+                    if (cg.enforcealign)    // gpoffset is from ESP
+                        dwarf_CFA_offset_aligned(reg, cg.BP, STACKALIGN, cast(int)(gpoffset - cg.EBPtoESP));
+                    else
+                        dwarf_CFA_offset(reg, cast(int)(gpoffset - cfa_offset));
                     cdb.reset();
                     cdb.append(c);
                 }
@@ -4322,7 +4334,10 @@ void prolog_saveregs(ref CGstate cg, ref CodeBuilder cdb, regm_t topush, int cfa
                     code* c = cdb.finish();
                     pinholeopt(c, null);
                     dwarf_CFA_set_loc(calcblksize(c));  // address after PUSH reg
-                    dwarf_CFA_offset(reg, -cg.EBPtoESP - cfa_offset);
+                    if (cg.enforcealign)
+                        dwarf_CFA_offset_aligned(reg, cg.BP, STACKALIGN, -cg.EBPtoESP);
+                    else
+                        dwarf_CFA_offset(reg, -cg.EBPtoESP - cfa_offset);
                     cdb.reset();
                     cdb.append(c);
                 }

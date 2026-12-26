@@ -4660,7 +4660,13 @@ elem* Dsymbol_toElem(Dsymbol s, ref IRState irs)
         else
         {
             Symbol* sp = toSymbol(s);
-            symbol_add(sp);
+            // (inlining can leave a use before the declaration, or the number from another function)
+            const symtab = cstate.CSpsymtab;
+            if (sp.Ssymnum >= symtab.length || (*symtab)[sp.Ssymnum] !is sp)
+            {
+                sp.Ssymnum = SYMIDX.max;
+                symbol_add(sp);
+            }
             //printf("\tadding symbol '%s'\n", sp.Sident);
             if (vd._init)
             {

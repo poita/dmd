@@ -178,7 +178,10 @@ enum
 }
 
 enum REGMAX = 57;      // registers are numbered 0...63
-enum reg_t NOREG = REGMAX;  // no register
+/* No register. As the general code generator does not use V25 (57) and up but
+ * lir.d does, it is none of 0..63; its low bits are those of REGMAX, for mask().
+ */
+enum reg_t NOREG = 64 | REGMAX;
 
 alias tym_t = uint;    // data type big enough for type masks
 

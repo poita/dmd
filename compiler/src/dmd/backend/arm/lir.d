@@ -554,6 +554,19 @@ private void fail(const(char)* why)
     failed = true;
 }
 
+/* Whether a local needs a larger alignment than the stack has, which then is realigned
+ * below the frame record
+ */
+@trusted
+private bool hasOveralignedLocal()
+{
+    foreach (s; globsym[])
+        if ((s.Sclass == SC.auto_ || s.Sclass == SC.register || s.Sclass == SC.fastpar) &&
+            type_alignsize(s.Stype) > 16)
+            return true;
+    return false;
+}
+
 /* Whether every block and elem of the function is handled
  */
 @trusted
@@ -5907,7 +5920,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
         }
         if (alignsize > 16)
             alignsize = 16;
-        if (p.isVariadic)
+        if (p.isVariadic || config.exe != EX_OSX64 && alignsize < 8)
             alignsize = 8;
         if (isX86)
         {
@@ -15360,6 +15373,10 @@ private bool vectorizeLoops()
                 const wideRed = !lv.d64 && x.sz == 8;
                 if (F == P || x.kind != LvVal.Kind.lanes || x.uses || x.sz != lsz && !wideRed)
                     return fails("reduction");
+                // two that end as the same value are added to each other (b += a; a = b)
+                foreach (ref c2; lv.carry[])
+                    if (&c2 != &c && lv.valOf[c2.r - firstVreg] == F)
+                        return fails("reduction");
                 auto pu = lv.vals[P].uses;
                 /* a select of P op Y, made only for it, and P, from a comparison not of
                  * P: each lane does the operation in the iterations of it the condition
@@ -20857,7 +20874,7 @@ private void emit(ref CGstate cg)
         // the unwinder enters a landing pad with SP as at the call that threw, which may be
         // below its place for arguments on the stack: MOV SP,X29, the frame having no more
         if (b.bc == BC.jcatch || b.bc == BC.lpad)
-            cdb.gen1(0x9100_03BF);
+            resetSP(cdb);
         uint lastLoc;
         void emitLoc(ref const LIns i)
         {
@@ -20904,6 +20921,13 @@ private void emit(ref CGstate cg)
     cg.mfuncreg &= ~used;
 }
 
+/// MOV SP,X29 at a landing pad, or what it takes when the locals are below a realigned frame record
+@trusted
+private void resetSP(ref CodeBuilder cdb)
+{
+    cdb.gen1(hasOveralignedLocal() ? PSOP.fixesp : 0x9100_03BF);
+}
+
 private __gshared bool farBranches;     // the function's branches may reach further than TBZ can
 
 @trusted
@@ -20934,7 +20958,7 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i, ref Barray!(code*) labelCo
             cdb.append(c);
             // the unwinder enters a landing pad with SP as at the call that threw: MOV SP,X29
             if (i.cond == LabelMark.pad)
-                cdb.gen1(0x9100_03BF);
+                resetSP(cdb);
             break;
         }
 
@@ -21607,12 +21631,12 @@ private void emitOne(ref CodeBuilder cdb, ref LIns i, ref Barray!(code*) labelCo
             def(d);
             enum ubyte V = 29;
             if (i.sz == 8)
-                cdb.gen1(INSTR.fmov_float_gen(1, 1, 0, 7, cast(ubyte)a, V));
+                cdb.gen1(INSTR.fmov_float_gen(1, 1, 0, 7, cast(ubyte)a, V | 32));
             else
-                cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 7, cast(ubyte)a, V));
+                cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 7, cast(ubyte)a, V | 32));
             cdb.gen1(INSTR.cnt_advsimd(0, 0, V, V));
             cdb.gen1(INSTR.addv_advsimd(0, 0, V, V));
-            cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 6, V, cast(ubyte)d));
+            cdb.gen1(INSTR.fmov_float_gen(0, 0, 0, 6, V | 32, cast(ubyte)d));
             break;
         }
 

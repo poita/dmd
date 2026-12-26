@@ -43,6 +43,47 @@ pragma(inline, false) long nested(long p, long q)
     return inner(100);
 }
 
+// an exception that passes a frame with an overaligned local, whose saved registers the unwinder has to find
+pragma(inline, false) int id(int x) { return x; }
+pragma(inline, false) void thrower(int x) { if (x) throw new Exception("x"); }
+struct Count { int* p; ~this() { ++*p; } }
+
+pragma(inline, false) int through(int a, int b, int c, int d, int e, int* count)
+{
+    A64 w;
+    auto n = Count(count);
+    w.v[0] = a;
+    w.v[1] = b;
+    int* p = &w.v[a & 1];
+    int s;
+    foreach (i; 0 .. 3) s += id(a) + id(b) * c + id(d) * e + *p;
+    thrower(s);
+    return s + a + b + c + d + e + w.v[2];
+}
+
+pragma(inline, false) int caller(int a, int b, int c, int d, int e)
+{
+    int s, count;
+    foreach (i; 0 .. 4)
+    {
+        a += id(i); b ^= id(a); c -= id(b); d += id(c); e ^= id(d);
+        try s += through(a, b, c, d, e, &count);
+        catch (Exception) s ^= id(3);
+        s += a * 3 + b * 5 + c * 7 + d * 11 + e * 13;
+    }
+    return s * 10 + count;
+}
+
+// with the stack at each multiple of 16
+pragma(inline, false) void deep(int n)
+{
+    ubyte[24] z;
+    z[n] = 1;
+    if (n) deep(n - 1);
+    else assert(caller(1, 2, 3, 4, 5) == 794);
+    id(z[1]);
+}
+
 void main()
 {
     assert(nested(1000, 2000) == 5 + 11 + 1000 + 2000 + 100);
@@ -55,4 +96,5 @@ void main()
         throw new Exception("x");
     }
     catch (Exception) {}
+    foreach (n; 0 .. 5) deep(n);
 }

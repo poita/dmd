@@ -3272,8 +3272,7 @@ static if (0)
                         if (!isTLS && !(MAP_SEG2SEC(s.Sseg).sh_flags & SHF_MERGE))
                         {
                             refseg = MAP_SEG2SYMIDX(s.Sseg);    // use segment symbol table entry
-                            if (refSize == 8)
-                                val += s.Soffset;               // a pointer in data to the symbol
+                            val += s.Soffset;
                         }
 
                         relinfo = flags & CF.add ? R_AARCH64_ADD_ABS_LO12_NC : R_AARCH64_ADR_PREL_PG_HI21;

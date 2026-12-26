@@ -1660,6 +1660,7 @@ V callCore(ref CallDesc cd, uint pbase)
             uint al = ap.ep ? el_alignsize(ap.ep) : ap.alsize;
             if (holdsAggregate(ap.ety, ap.et)) aarch64StackAggregate(ap.et, sz, al);
             if (al > 16) al = 16;
+            if (config.exe != EX_OSX64 && al < 8) al = 8;       // only Apple packs them
             numpara = (numpara + (al - 1)) & ~(al - 1);
             // (an aggregate takes exactly its size: what follows it can be nearer than a register's width)
             argTmp[abase + i * 3] = NOREG;
@@ -3498,6 +3499,37 @@ private __gshared
 
 private uint slotSize(ubyte ty) { return isFloat(ty) ? (ty == Ty.f32 ? 4 : 8) : 1u << (ty & 3); }
 
+/** Between the load ld and the store st of a word copy, in one block: is any of the `size` bytes at
+ * base + off written, or, if `reads`, read? With `all` accesses of candidates count too, otherwise
+ * they are about to become variables.
+ */
+private bool pTouched(uint ld, uint st, uint base, int off, uint size, bool reads, bool all)
+{
+    foreach (v; ld + 1 .. st)
+    {
+        const i = &ins[v];
+        if (i.op == Op.memcpy || i.op == Op.call) return true;
+        if (i.op != Op.store && (i.op != Op.load || !reads)) continue;
+        const a = resolve(i.a);
+        int o;
+        if (!all && pCand(pObjOf(a, o))) continue;
+        if (mayAlias(base, off, size, a, cast(int)i.c, slotSize(i.ty))) return true;
+    }
+    return false;
+}
+
+/// Are the slots s and t the two halves of the 8 bytes at off?
+private bool pHalves(uint s, uint t, uint off)
+{
+    return pSlots[s].off == off && pSlots[t].off == off + 4 && slotSize(pSlots[s].ty) == 4 && slotSize(pSlots[t].ty) == 4;
+}
+
+/// Did store() leave room for a second instruction after the store v of the block that ends at last?
+private bool pHasRoom(uint v, uint last)
+{
+    return v + 1 < last && ins[v + 1].op == Op.nop && pPair[v + 1] == none;
+}
+
 /// The frame object v (resolved) is the address of, or none
 private uint pObjOf(uint v, ref int off)
 {
@@ -3581,7 +3613,9 @@ private bool pAccess(uint obj, long off, ubyte ty, bool store, bool soft = false
     }
     if (pCount[obj] >= 32) return false;
     pCount[obj]++; pEdits++;
-    *link = pSlots.push(PSlot(obj, cast(uint)off, ty, store, soft, *link));
+    const slot = pSlots.push(PSlot(obj, cast(uint)off, ty, store, soft, *link));     // (link may point to where pSlots was)
+    if (prev == none) pHead[obj] = slot;
+    else pSlots[prev].next = slot;
     return true;
 }
 private __gshared bool kernNoHalves;     // DMD_KERN_NOHALVES=1: words are not split
@@ -3706,7 +3740,10 @@ bool promoteFrameObjects()
             if (i.op != Op.store) continue;
             const l = resolve(i.b);
             if (ins[l].op == Op.load && (!isFloat(ins[l].ty) || (ins[l].ty == Ty.f64 && !a64)) && ins[l].ty == i.ty && pUses[l] == 1 &&
-                blockOf[l] == rpoList[ri] && l >= blk.first && l < v && (lastCall == none || lastCall < l))
+                blockOf[l] == rpoList[ri] && l >= blk.first && l < v && (lastCall == none || lastCall < l) &&
+                // (what is overwritten in between is loaded whole, and may have to be taken apart at the store)
+                (slotSize(i.ty) < 8 || pHasRoom(v, blk.last) ||
+                 !pTouched(l, v, resolve(ins[l].a), cast(int)ins[l].c, slotSize(i.ty), false, true)))
             {
                 int soff, doff;
                 const so = pObjOf(resolve(ins[l].a), soff), d = pObjOf(resolve(i.a), doff);
@@ -3891,6 +3928,10 @@ bool promoteFrameObjects()
                         changed = true; continue;
                     }
                 }
+                const mem = &ins[dc ? c.ld : c.st];
+                if (n == 2 && !pHalves(t0[0], t0[1], dc ? c.doff : c.soff) &&
+                    pTouched(c.ld, c.st, resolve(mem.a), cast(int)mem.c, c.size, sc, true))
+                { pKill(o, 3190); changed = true; continue; }       // (only halves can be put together or taken apart)
                 if (sc && n)
                 {   // stored where the load was: the address must be there already
                     const a = resolve(ins[c.st].a);
@@ -4023,6 +4064,11 @@ bool promoteFrameObjects()
                         pSlotsIn(c.dobj, c.doff, c.size, 2, n, t0[]);
                         uint[2] at = [c.ld, c.st];
                         const base = ins[c.ld].a, epoch = ins[c.ld].b, off0 = ins[c.ld].c;
+                        if (n >= 2 && pTouched(c.ld, c.st, resolve(base), cast(int)off0, c.size, false, false))
+                        {   // overwritten before the store: loaded whole here, taken apart there
+                            ins[v].ty = Ty.i64;
+                            continue;
+                        }
                         foreach (k; 0 .. 2)
                         {
                             auto i = &ins[at[k]];
@@ -4033,13 +4079,27 @@ bool promoteFrameObjects()
                         pPair[c.st] = pPair[v];     // (the slots are defined where the word was stored)
                     }
                     else if (sc && !dc)
-                    {   // slots to memory: stores of them, here and at the store
+                    {   /* slots to memory: stores of them at the store. Without room for two there,
+                         * one is here if nothing in between can tell, else the word is put together
+                         */
                         uint n;
                         pSlotsIn(c.sobj, c.soff, c.size, 2, n, t0[]);
                         uint[2] at = [c.ld, c.st];
                         const base = ins[c.st].a, off0 = ins[c.st].c;
                         uint[2] vals;
                         foreach (k; 0 .. n) vals[k] = readVar(pCount[t0[k]], b);
+                        if (n == 1) at = [c.st, c.ld];
+                        else if (n == 2 && pTouched(c.ld, c.st, resolve(base), cast(int)off0, c.size, true, false))
+                        {
+                            if (pHasRoom(c.st, B[b].last)) { kill(c.ld); at = [c.st, c.st + 1]; }
+                            else
+                            {
+                                assert(pHalves(t0[0], t0[1], c.soff));
+                                ins[v] = Ins(Op.ipair, Ty.i64, 0, vals[0], vals[1], 0);
+                                ins[c.st].ty = Ty.i64;
+                                continue;
+                            }
+                        }
                         foreach (k; 0 .. 2)
                         {
                             auto i = &ins[at[k]];
@@ -4093,6 +4153,17 @@ bool promoteFrameObjects()
                         foreach (k; 0 .. n) t1[k] = readVar(pCount[t0[k]], b);
                         foreach (k; 0 .. n) writeVar(var(c.dobj, pSlots[t0[k]].off - c.soff + c.doff), b, t1[k]);
                         kill(v);
+                    }
+                    else if (dc)
+                    {   // two slots of a word loaded whole
+                        uint n;
+                        pSlotsIn(c.dobj, c.doff, c.size, 2, n, t0[]);
+                        assert(n == 2 && pHalves(t0[0], t0[1], c.doff));
+                        const f1 = isFloat(pSlots[t0[0]].ty), f2 = isFloat(pSlots[t0[1]].ty);
+                        const c32 = konst(Ty.i64, 32);
+                        ins[v] = f1 ? Ins(Op.flow, Ty.f32, 0, val, 0, 0) : Ins(Op.zext, Ty.i64, 0, val, 0, 32);
+                        ins[v + 1] = f2 ? Ins(Op.fhigh, Ty.f32, 0, val, 0, 0) : Ins(Op.shr, Ty.i64, 0, val, c32, 0);
+                        writeVar(pCount[t0[0]], b, v); writeVar(pCount[t0[1]], b, v + 1);
                     }
                     continue;
                 }

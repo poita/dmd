@@ -277,7 +277,7 @@ void ecom(ref CGCS cgcs, ref elem* pe)
             /* Reverse order of evaluation for double op=. This is so that  */
             /* the pushing of the address of the second operand is easier.  */
             /* However, with the 8087 we don't need the kludge.             */
-            if (op != OPeq && tym == TYdouble && !config.inline8087)
+            if (op != OPeq && tym == TYdouble && !config.inline8087 && config.target_cpu != TARGET_AArch64)
             {
                 if (!OTleaf(e.E1.Eoper))
                     ecom(cgcs, e.E1.E1);

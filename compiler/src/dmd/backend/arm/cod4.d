@@ -102,7 +102,7 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         {
             regm_t vregs = aggregateRetRegs(a);
             codelem(cg,cdb,e2,vregs,false);
-            getlvalue(cg,cdb,cs,e1,vregs,RM.store);
+            getlvalue(cg,cdb,cs,e1,vregs,RM.rw);        // (RM.store may use an index)
             assert(cs.reg == NOREG && cs.index == NOREG);
             foreach (k; 0 .. a.nregs)
             {
@@ -180,7 +180,6 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 regm_t m = allregs;
                 const regm_t addrregs = mask(cs.base) | mask(cs.index);   // the EA's registers stay live
                 m &= ~addrregs;
-                assert(NOREG < 64);  // otherwise mask(NOREG) will not work
                 reg_t r = allocreg(cdb, m, tyml);
                 const p = cast(targ_size_t*) &(e2.EV);
                 if (r >= 32)
@@ -256,7 +255,8 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
     else
     {
         postinc = 0;
-        getlvalue(cg,cdb,cs,e1,retregs,RM.store);     // get lvalue (cl == null if regvar)
+        // get lvalue (cl == null if regvar); a pair needs one an offset can be added to
+        getlvalue(cg,cdb,cs,e1,retregs,isPair ? RM.rw : RM.store);
     }
 
     getregs(cdb,varregm);
@@ -272,7 +272,7 @@ void cdeq(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
         // do the MSW
         cs.Iop = IopSave;
         reg_t mswreg = findreg(retregs & INSTR.MSW);
-        assert(cs.index == NOREG);  // BUG AArch64 cannot add the '8' offset
+        assert(cs.index == NOREG);
         //assert(cs.base != NOREG);
         if (cs.reg != NOREG)
             cs.reg = e1.Vsym.Sregmsw;   // register pair variable
@@ -387,6 +387,10 @@ void cdaddass(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
     }
     regm_t forccs = pretregs & mPSW;            // return result in flags
     regm_t forregs = pretregs & ~mPSW;          // return result in regs
+    // the bits of a floating point variable cannot be operated on in its register
+    if (e1.Eoper == OPvar && (tyfloating(e1.Vsym.ty()) || tyvector(e1.Vsym.ty())))
+        e1.Vsym.Sflags &= ~GTregcand;
+
     // true if we want the result in a register
     uint wantres = forregs || (e1.Ecount && !OTleaf(e1.Eoper));
     wantres = true; // dunno why the above is conditional
@@ -1466,9 +1470,17 @@ void cdcmp(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                     const imms = sz == 1 ? 7 : 15;
                     if (!cleann)
                     {
-                        getregs(cdb, mask(rn));
-                        cdb.gen1(tyuns(tym) ? INSTR.ubfm(0,0,0,imms,rn,rn)     // UXTB/UXTH
-                                            : INSTR.sbfm(0,0,0,imms,rn,rn));   // SXTB/SXTH
+                        reg_t rx = rn;
+                        if (mask(rn) & cg.regcon.mvar)
+                        {   // a register variable, which is needed as it is
+                            regm_t scratch = cg.allregs & ~(retregs | rretregs | cg.regcon.mvar);
+                            rx = allocreg(cdb, scratch, TYint);
+                        }
+                        else
+                            getregs(cdb, mask(rn));
+                        cdb.gen1(tyuns(tym) ? INSTR.ubfm(0,0,0,imms,rn,rx)     // UXTB/UXTH
+                                            : INSTR.sbfm(0,0,0,imms,rn,rx));   // SXTB/SXTH
+                        rn = rx;
                     }
                     if (!cleanm)
                     {

@@ -120,7 +120,8 @@ Symbol* symboldata(targ_size_t offset, tym_t ty)
 /// Size of a register in bytes
 int REGSIZE() @trusted { return _tysize[TYnptr]; }
 
-regm_t mask(uint m) { return cast(regm_t)1 << m; }
+/// NOREG gives the bit of REGMAX, a register the general code generator does not use
+regm_t mask(uint m) { return cast(regm_t)1 << (m & 63); }
 
 void* util_malloc(uint n,uint size) { return mem_malloc(n * size); }
 void util_free(void* p) { mem_free(p); }

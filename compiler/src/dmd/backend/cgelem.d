@@ -1008,7 +1008,7 @@ L1:
         return e;
     }
     // Replace (-v + e) with (e + -v)
-    else if (e1.Eoper == OPneg && OTleaf(e1.E1.Eoper))
+    else if (e1.Eoper == OPneg && OTleaf(e1.E1.Eoper) && e1.canHappenAfter(e2))
     {
         e.E1 = e2;
         e.E2 = e1;                     /* swap leaves                  */
@@ -1095,7 +1095,8 @@ L1:
         tysize(e2.Ety) == sz &&
         tysize(e1.E1.Ety) == sz &&
         tysize(e1.E2.Ety) == sz &&
-        !tyfloating(e.Ety)
+        !tyfloating(e.Ety) &&
+        e1.E2.canHappenAfter(e2)        // e2 is then evaluated before e12
        )
     {
         e.Eoper = OPmin;
@@ -1253,8 +1254,9 @@ private elem* elmin(elem* e, Goal goal)
             return optelem(e, Goal.value);
         }
 
-        // Replace (0 - e2) with (-e2)
+        // Replace (0 - e2) with (-e2), but not for floating point: 0.0 - 0.0 is 0.0, not -0.0
         if (cnst(e1) && !boolres(e1) &&
+            !(tyfloating(tym) && !tycomplex(tym) && !tyimaginary(tym)) &&
             !(tycomplex(tym) && !tycomplex(e1.Ety) && !tycomplex(e2.Ety)) &&
             !tyvector(e1.Ety)
            )
@@ -1410,6 +1412,11 @@ private elem* elbitwise(elem* e, Goal goal)
                     {   case OPand:     /* (c & 0xFF) => (c)    */
                             return el_selecte1(e);
                         case OPor:      /* (c | 0xFF) => (0xFF) */
+                            if (el_sideeffect(e1))
+                            {
+                                e.Eoper = OPcomma;
+                                return e;
+                            }
                             return el_selecte2(e);
                         case OPxor:     /* (c ^ 0xFF) => (~c)   */
                             return el_una(OPcom,e.Ety,el_selecte1(e));
@@ -3622,8 +3629,9 @@ private elem* elneg(elem* e, Goal goal)
         e = el_selecte1(e);
     }
     /* Convert -(e1 + c) to (-e1 - c)
+     * For floating point that is 0 instead of -0 where e1 is -c
      */
-    else if (e.E1.Eoper == OPadd && e.E1.E2.Eoper == OPconst)
+    else if (e.E1.Eoper == OPadd && e.E1.E2.Eoper == OPconst && !tyfloating(e.Ety) && !tyvector(e.Ety))
     {
         e.Eoper = OPmin;
         e.E2 = e.E1.E2;
@@ -3930,7 +3938,7 @@ elem* elstruct(elem* e, Goal goal)
         default:
         Ldefault:
         {
-            if (e.Eoper == OPstreq && tym < TYMAX &&
+            if (e.Eoper == OPstreq && tym < TYMAX && tysize(tym) == sz &&    // not 4 bytes for 3
                 (e.E1.Eoper == OPvar || e.E1.Eoper == OPind) &&
                 (e.E2.Eoper == OPvar || e.E2.Eoper == OPind) && e.ET)
             {
@@ -3964,6 +3972,9 @@ elem* elstruct(elem* e, Goal goal)
             {
                 tym_t ty2 = e2.Ety;
 
+                copyCallResults(e2.E2.E1, e.ET);
+                copyCallResults(e2.E2.E2, e.ET);
+
                 /* We should do the analysis to see if we can use
                    something simpler than TYfptr.
                  */
@@ -3979,6 +3990,33 @@ elem* elstruct(elem* e, Goal goal)
     //printf("elstruct return\n");
     //elem_print(e);
     return e;
+}
+
+/**************************
+ * The branches of a conditional of aggregate type are about to have their address
+ * taken. The result of a call has none when it is returned in registers, which
+ * happens on AArch64 for a static array that is not turned into a scalar, so
+ * copy it to a temporary.
+ * Params:
+ *      pe = a branch, rewritten in place
+ *      t = type of the aggregate
+ */
+@trusted
+private void copyCallResults(ref elem* pe, type* t)
+{
+    elem** p = el_scancommas(&pe);
+    elem* e = *p;
+    if (e.Eoper == OPcond)
+    {
+        copyCallResults(e.E2.E1, t);
+        copyCallResults(e.E2.E2, t);
+    }
+    else if (OTcall(e.Eoper))
+    {
+        e.ET = t;
+        *p = exp2_copytotemp(e);        // (tmp = e), tmp
+        (*p).E2.Vsym.Sfl = FL.auto_;
+    }
 }
 
 /**************************
@@ -5457,7 +5495,11 @@ private elem* elu64_d(elem* e, Goal goal)
     }
 
     if (!pu || (*pu).Eoper == OPconst)
+    {
+        if (pu && pu != &e.E1)
+            e.E1 = evalu8(e.E1, goal);  // the inner conversion, or there is a call to convert a constant
         return evalu8(e, goal);
+    }
 
     if (config.target_cpu == TARGET_AArch64)
         return e;
@@ -6093,6 +6135,10 @@ beg:
                     }
                     if (!rightgoal)
                         rightgoal = Goal.value;
+                    // not the type of what the branches no longer do, such as copying a struct;
+                    // equal branches become one, of this type
+                    e.Ety = e2.Ety = e21.Ety;
+                    e.ET = e2.ET = e21.ET;
                 }
                 goto Llog;
 

@@ -782,7 +782,10 @@ private bool tryVec(uint h, uint maxCopies)
     addEdge(VX, S);
     const si = manualPhi(cty, S, i0, nv);
     foreach (ri, ref r; reds[0 .. nreds])
-        phiops[ins[r.phi].a + kP] = manualPhi(r.ty, S, r.init, total[ri]);
+    {
+        const start = manualPhi(r.ty, S, r.init, total[ri]);     // (first: it can move phiops)
+        phiops[ins[r.phi].a + kP] = start;
+    }
     // control flow
     B[C].term = Term.br; B[C].cond = okc; B[C].s0 = VP; B[C].s1 = S;
     addEdge(C, VP);
@@ -1035,7 +1038,8 @@ private bool tryCopies(uint h, uint maxCopies)
     for (uint kk = 0; kk < chainPhi.n; kk += 2)
     {
         const p = chainPhi[kk], q = chainPhi[kk + 1], at = ins[p].a + L.kP;
-        phiops[at] = manualPhi(ins[p].ty, S, resolve(phiops[at]), p == iv ? nv : resolve(phiops[ins[q].a]));
+        const start = manualPhi(ins[p].ty, S, resolve(phiops[at]), p == iv ? nv : resolve(phiops[ins[q].a]));     // (first: it can move phiops)
+        phiops[at] = start;
     }
     B[C].term = Term.br; B[C].cond = okc; B[C].s0 = D; B[C].s1 = S;
     addEdge(C, D);
