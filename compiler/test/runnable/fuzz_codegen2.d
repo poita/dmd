@@ -93,7 +93,7 @@ OneDouble oneDouble(int x) { return OneDouble(x); }
 pragma(inline) extern(C) ushort branchNowhere(short p0, long p1, long p3, OneDouble p6, long p7)
 {
     const double t = p0 <= 0 && seventyEight != zeros[cast(size_t) p7 % 8];
-    zeros[ints[p1 % 16] % 8] = t;
+    zeros[ints[cast(size_t)(p1 % 16)] % 8] = t;
     p7 = 0 > (0 == toInt(p6.a) ? secondOr!byte(1, cast(byte) p0) : 0) ? 0 : 0;
     return cast(ushort) toInt(p6.a);
 }

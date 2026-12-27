@@ -2029,6 +2029,9 @@ void cdnot(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
          */
         retregs = BYTEREGS | mPSW;
         cdnot(cg,cdb,e,retregs);
+        // not a tail call: older DMD versions turn that into a loop, where pretregs is retregs
+        // https://github.com/dlang/dmd/issues/22069
+        pretregs = mPSW;
         return;
     }
     if (pretregs == mPSW)
