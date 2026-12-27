@@ -5049,6 +5049,10 @@ void prolog_loadparams(ref CGstate cg, ref CodeBuilder cdb, tym_t tyf, bool push
         {
             continue;
         }
+        // a parameter whose incoming value is dead; its register may hold another one
+        if (s.Sflags & SFLdeadentry)
+            continue;
+
         // MOV reg,param[BP]
         //assert(refparam);
         if (cg.AArch64)

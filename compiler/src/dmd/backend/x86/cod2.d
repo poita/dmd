@@ -2022,8 +2022,20 @@ void cdnot(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
 
     if (pretregs == 0)
         goto L1;
+    if (pretregs == mPSW && (e.Eoper == OPnot || jmpopcode(e1) != JNE))
+    {
+        /* The flags of e1 say something else than what jmpopcode(e) returns, JNE.
+         * An arm of ?: gets here, logexp() looks through OPnot and OPbool itself.
+         */
+        retregs = BYTEREGS | mPSW;
+        cdnot(cg,cdb,e,retregs);
+        // not a tail call: older DMD versions turn that into a loop, where pretregs is retregs
+        // https://github.com/dlang/dmd/issues/22069
+        pretregs = mPSW;
+        return;
+    }
     if (pretregs == mPSW)
-    {   //assert(e.Eoper != OPnot && e.Eoper != OPbool);*/ /* should've been optimized
+    {
     L1:
         codelem(cg,cdb,e1,pretregs,false);      // evaluate e1 for cc
         return;

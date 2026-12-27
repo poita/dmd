@@ -344,6 +344,11 @@ void ecom(ref CGCS cgcs, ref elem* pe)
 
         case OPcall:
         case OPcallns:
+            if (config.target_cpu == TARGET_AArch64)
+            {
+                import dmd.backend.arm.cod1 : typeAggregateArgs;
+                typeAggregateArgs(e);
+            }
             ecom(cgcs, e.E2);                   /* eval right first             */
             goto case OPucall;
 
@@ -558,6 +563,11 @@ void ecom(ref CGCS cgcs, ref elem* pe)
                  * the children are eligible, which significantly speeds up
                  * common subexpression matching. Also, check for overflow.
                  */
+                /* The hash has the type in it, but can be the same for another. A uint must not
+                 * become an int: what it is used for goes by its type
+                 */
+                if (tybasic(e.Ety) != tybasic(ehash.Ety))
+                    continue;
                 if (!el_match(e, ehash) || ehash.Ecount == 0xFF)
                 {
                     continue;

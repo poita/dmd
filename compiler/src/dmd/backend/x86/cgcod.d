@@ -368,9 +368,19 @@ void codgenx(ref CGstate cg, Symbol* sfunc)
     cg.deadEntryPregs = 0;
     foreach (s; globsym[])
     {
-        if ((s.Sclass == SC.fastpar || s.Sclass == SC.shadowreg) && s.Sfl == FL.reg &&
-            s.Srange && !vec_testbit(bo.startblock.Bdfoidx, s.Srange))
-            cg.deadEntryPregs |= s.Spregm();
+        const deadEntry = s.Sfl == FL.reg && s.Srange && !vec_testbit(bo.startblock.Bdfoidx, s.Srange);
+        if (s.Sclass == SC.fastpar || s.Sclass == SC.shadowreg)
+        {
+            if (deadEntry)
+                cg.deadEntryPregs |= s.Spregm();
+        }
+        else if (s.Sclass == SC.regpar || s.Sclass == SC.parameter)
+        {
+            if (deadEntry)
+                s.Sflags |= SFLdeadentry;
+            else
+                s.Sflags &= ~SFLdeadentry;
+        }
     }
     cgreg_term();
 

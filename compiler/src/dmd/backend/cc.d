@@ -567,6 +567,8 @@ enum
     SFLread         = 0x40000,     // variable is actually read from
                                    // (to eliminate dead stores)
     SFLspill        = 0x80000,     // only in register part of the time
+    SFLdeadentry    = 0x10000,     // SCregpar, SCparameter: in a register only after being assigned,
+                                   // so not loaded by the prolog
 }
 
 public import dmd.backend.symbol : Symbol_Salignsize, Symbol_Sisdead, Symbol_isAffected;

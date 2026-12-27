@@ -5741,7 +5741,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             (*agg)[k] = newVreg(resAbi.kind == AggregateABI.Kind.hfa ? RC.fp : RC.gp, 8);
     }
     import dmd.backend.x86.cod1 : Parameter, fillParameters, FuncParamRegs_create, FuncParamRegs_alloc;
-    import dmd.backend.arm.cod1 : holdsAggregate;
+    import dmd.backend.arm.cod1 : holdsAggregate, typeAggregateArgs;
 
     const tyf = tybasic(e.E1.Ety);
     const np = e.Eoper == OPcall ? el_nparams(e.E2) : 0;
@@ -5754,6 +5754,7 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
     Parameter[] params = pbuf[0 .. np];
     if (np)
     {
+        typeAggregateArgs(e);
         int n = 0;
         fillParameters(e.E2, params, n);
     }
@@ -5779,26 +5780,6 @@ private Reg genCall(elem* e, Pair* pair = null, Reg[4]* agg = null, Reg* hidden 
             foreach (k, ref p; params)
                 es[np - 1 - k] = p.e;     // in the order of the arguments
             return genAtomic(op, size, es[0 .. np]);
-        }
-    }
-
-    /* An aggregate argument the optimizer replaced with a plain value gets its
-     * type back from the prototype, as cdfunc() does, as that decides how it is passed.
-     * The declared parameters come first among the arguments, in the order of the
-     * declaration for a function taking them left to right, else reversed.
-     */
-    if (e.E1.Eoper == OPvar && tyfunc(e.E1.Vsym.Stype.Tty) &&
-        e.E1.Vsym.Stype.Tparamtypes && !variadic(e.E1.Vsym.Stype))
-    {
-        auto ptypes = (*e.E1.Vsym.Stype.Tparamtypes)[];
-        const leftToRight = tyrevfunc(e.E1.Vsym.Stype.Tty) != 0;
-        foreach (i, ref pt; ptypes.length <= np ? ptypes : null)
-        {
-            elem* ep = params[leftToRight ? i : ptypes.length - 1 - i].e;
-            type* t = pt.Ptype;
-            if (!ep.ET && t && tyaggregate(t.Tty) && !tyaggregate(ep.Ety) &&
-                tysize(ep.Ety) >= type_size(t))
-                ep.ET = t;
         }
     }
 
@@ -9414,7 +9395,7 @@ private bool ifConvertBranches()
                         ok = false;
                 }
                 else if (i.op == LOp.ld ? !loadedBefore(n, s) :
-                         !pureOp(*i) || i.op == LOp.tlv || ndefs[i.d - firstVreg] != 1)
+                         !pureOp(*i) || mayTrap(*i) || i.op == LOp.tlv || ndefs[i.d - firstVreg] != 1)
                     ok = false;
             }
         }
@@ -10170,7 +10151,7 @@ private void hoistInvariantTests()
         else
             return false;
         foreach (k; first(si) .. n)
-            if (!pureOp(ins[k]) || !ins[k].d || isPhys(ins[k].d))
+            if (!pureOp(ins[k]) || mayTrap(ins[k]) || !ins[k].d || isPhys(ins[k].d))
                 return false;
         setter = n;
         branch = end - 1;
@@ -14440,7 +14421,7 @@ private struct LoopVec
 
         // an operation on values, maybe reading the flags
         const reads = i.op == LOp.csel || i.op == LOp.cset || i.op == LOp.fcsel;
-        if (!reads && !pureOp(i) || i.op == LOp.tlv)
+        if (!reads && !pureOp(i) || mayTrap(i) || i.op == LOp.tlv)
             return no("operation");
         if (reads && curFlags < 0)
             return no("flags");
@@ -17818,6 +17799,7 @@ private void foldDominatedTests(bool repeats)
                 // the only segment going to v, if one
                 uint pred = uint.max;
                 bool single = true;
+                const ways = ppredStart[v + 1] - ppredStart[v];
                 foreach (p; ppreds[ppredStart[v] .. ppredStart[v + 1]])
                 {
                     if (pred != uint.max && p != pred)
@@ -17840,7 +17822,8 @@ private void foldDominatedTests(bool repeats)
                 }
                 Test t;
                 uint cond, at, brAt;
-                if (single && endTest(pred, t, cond, at, brAt))
+                // a branch to where the code goes on without it tells nothing there
+                if (single && ways == 1 && endTest(pred, t, cond, at, brAt))
                 {
                     const LIns* br = &ins[brAt];
                     const taken = br.flags & F.toLabel ? labelSeg[br.target] : blockSeg[br.target];
@@ -18042,8 +18025,9 @@ private bool callsFiberSwitch()
     return found;
 }
 
-/* Whether the result of i depends only on its operands, and computing it
- * where it was not computed before can do no harm
+/* Whether the result of i depends only on its operands, so that it needs no computing
+ * where not used, or where already computed. Computing it where it was not computed
+ * before can do no harm unless mayTrap()
  */
 @trusted
 private bool pureOp(ref const LIns i)
@@ -18068,6 +18052,15 @@ private bool pureOp(ref const LIns i)
         default:
             return false;
     }
+}
+
+/* Whether i traps for some operands: an x86 division by 0, and of the least integer by -1.
+ * On AArch64 these have a result
+ */
+@trusted
+private bool mayTrap(ref const LIns i)
+{
+    return isX86 && (i.op == LOp.sdiv || i.op == LOp.udiv);
 }
 
 /* Make each tlv the call of the thunk it is: a definition of x0, copied to its
@@ -18782,6 +18775,9 @@ private bool hoistInvariants()
                     LIns* i = &ins[n];
                     if (!(pureOp(*i) || movableLoad(*i, n) || i.op == LOp.movi && !isPhys(i.d) && vecConst[i.d - firstVreg]) ||
                         !i.d || isPhys(i.d) || ndefs[i.d - firstVreg] != 1)
+                        continue;
+                    // only what is computed whenever the loop is entered
+                    if (mayTrap(*i) && !(segOf[n] == lp.header && n < enteredEnd))
                         continue;
                     bool inv = true;
                     void check(Reg r)

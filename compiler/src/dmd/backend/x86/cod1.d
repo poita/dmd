@@ -1247,7 +1247,7 @@ void getlvalue(ref CGstate cg,ref CodeBuilder cdb,ref code pcs,elem* e,regm_t ke
             if (!I16 &&
                 (sz == REGSIZE || (I64 && sz == 4)) &&
                 rm == RM.store)
-                idxregs |= cg.regcon.mvar;
+                idxregs |= cg.regcon.mvar & (ALLREGS | mBP); // not the XMM registers in it
 
             switch (e1ty)
             {

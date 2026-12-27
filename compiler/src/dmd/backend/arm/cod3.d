@@ -90,17 +90,15 @@ void REGSAVE_save(ref REGSAVE regsave, ref CodeBuilder cdb, reg_t reg, out uint 
     cs.base = INSTR.BP;
     cs.index = NOREG;
     cs.IFL1 = FL.regsave;
+    cs.IEV1.Vpointer = idx;     // in the operand, as it may not fit in the instruction
     if (mask(reg) & INSTR.FLOATREGS)
     {
-        uint imm12 = idx;
-        uint sz = 16;
         uint size, opc;
-        INSTR.szToSizeOpcStr(sz, size, opc);
-        imm12 /= sz;
-        cs.Iop = INSTR.str_imm_fpsimd(size,opc,imm12,cs.base,reg);
+        INSTR.szToSizeOpcStr(16, size, opc);
+        cs.Iop = INSTR.str_imm_fpsimd(size,opc,0,cs.base,reg);
     }
     else
-        cs.Iop = INSTR.str_imm_gen(1,reg,cs.base,idx);
+        cs.Iop = INSTR.str_imm_gen(1,reg,cs.base,0);
     cdb.gen(&cs);
 
     if (regsave.idx > regsave.top)
@@ -122,17 +120,15 @@ void REGSAVE_restore(const ref REGSAVE regsave, ref CodeBuilder cdb, reg_t reg, 
     cs.base = INSTR.BP;
     cs.index = NOREG;
     cs.IFL1 = FL.regsave;
+    cs.IEV1.Vpointer = idx;     // in the operand, as it may not fit in the instruction
     if (mask(reg) & INSTR.FLOATREGS)
     {
-        uint imm12 = idx;
-        uint sz = 16;
         uint size, opc;
-        INSTR.szToSizeOpcLdr(sz, size, opc);
-        imm12 /= sz;
-        cs.Iop = INSTR.ldr_imm_fpsimd(size,opc,imm12,cs.base,reg);
+        INSTR.szToSizeOpcLdr(16, size, opc);
+        cs.Iop = INSTR.ldr_imm_fpsimd(size,opc,0,cs.base,reg);
     }
     else
-        cs.Iop = INSTR.ldr_imm_gen(1,reg,cs.base,idx);
+        cs.Iop = INSTR.ldr_imm_gen(1,reg,cs.base,0);
     cdb.gen(&cs);
 }
 
@@ -2067,7 +2063,7 @@ if ((ins & 0x9F00_0000) == 0x9000_0000)
 
             case FL.regsave:
                 c.Iflags |= CF.distinct;
-                offset = cg.regsave.off + cg.BPoff;
+                offset = c.IEV1.Vpointer + cg.regsave.off + cg.BPoff;
 
             L2:
                 offset = cast(int)offset;       // sign extend
