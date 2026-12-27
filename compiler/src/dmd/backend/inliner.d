@@ -476,6 +476,17 @@ private elem* inlineCall(elem* e,Symbol* sfunc)
     }
     else
         ec = el_long(TYint,0);
+
+    /* A call can be painted as the other integer type of its size, by a cast. The value takes
+     * that type too, as a comparison of it, say, goes by it
+     */
+    if (tyintegral(e.Ety))
+        for (elem* ev = ec; tyintegral(ev.Ety) && tysize(ev.Ety) == tysize(e.Ety); ev = ev.E2)
+        {
+            ev.Ety = (ev.Ety & ~mTYbasic) | tybasic(e.Ety);
+            if (ev.Eoper != OPcomma)
+                break;
+        }
     el_free(e);                         // dump function call
     if (log2) { printf("after:\n"); elem_print(ec); }
     return ec;

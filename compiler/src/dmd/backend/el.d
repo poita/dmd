@@ -1886,12 +1886,13 @@ private bool passedAlike(const elem* e1, const elem* e2)
         AggregateABI a;
         if (holdsAggregate(e.Ety, t))
             a = aarch64Aggregate(t);
-        if (a.kind == AggregateABI.Kind.gpr)
-            a.kind = AggregateABI.Kind.none;    // in registers like an integer
+        // in registers like an integer, and on the stack too if of its size
+        if (a.kind == AggregateABI.Kind.gpr && (config.exe != EX_OSX64 || a.size == _tysize[tybasic(e.Ety)]))
+            a.kind = AggregateABI.Kind.none;
         return a;
     }
     const a1 = abi(e1), a2 = abi(e2);
-    return a1.kind == a2.kind && (a1.kind == AggregateABI.Kind.none || (a1.esz == a2.esz && a1.nregs == a2.nregs));
+    return a1.kind == a2.kind && (a1.kind == AggregateABI.Kind.none || (a1.esz == a2.esz && a1.nregs == a2.nregs && a1.size == a2.size));
 }
 
 /*******************************

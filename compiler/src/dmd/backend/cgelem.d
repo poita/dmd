@@ -2837,8 +2837,9 @@ private elem* eldiv(elem* e, Goal goal)
                     {
                         op = (sz == 2) ? OP32_16 : (sz == 4) ? OP64_32 : OP128_64;
                     }
+                    const ty = e.Ety;       // a cast can have painted it, so not that of the operands
                     e.Eoper = OPremquo;
-                    e = el_una(op, tym, e);
+                    e = el_una(op, ty, e);
                     e.E1.Ety = (sz == 2) ? TYlong : (sz == 4) ? TYllong : TYcent;
                     return e;
                 }
@@ -4916,10 +4917,18 @@ private elem* elcmp(elem* e, Goal goal)
              ) &&
              e1.Eoper == e2.Eoper)
     {
-        if (uns)
+        /* The narrow operands compare as they were extended, whatever their types, except
+         * that an unsigned comparison of sign extended values stays unsigned
+         */
+        if (uns || e1.Eoper == OPu8_16 || e1.Eoper == OPu16_32)
         {
             e1.E1.Ety = touns(e1.E1.Ety);
             e2.E1.Ety = touns(e2.E1.Ety);
+        }
+        else
+        {
+            e1.E1.Ety = e1.Eoper == OPs8_16 ? TYschar : TYshort;
+            e2.E1.Ety = e1.E1.Ety;
         }
         e1.Ety = e1.E1.Ety;
         e2.Ety = e2.E1.Ety;

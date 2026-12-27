@@ -2554,6 +2554,30 @@ void cdshass(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
 }
 
 
+/********************************
+ * Whether the flags set by evaluating e are, for the signed comparison op with 0, those
+ * of comparing its value: the sign flag for < and >=, and the overflow flag too for > and <=
+ */
+@trusted
+private bool flagsOrder(const(elem)* e, OPER op)
+{
+    if (op == OPeqeq || op == OPne)
+        return true;
+    // an assignment to a variable leaves the flags of what is assigned, see jmpopcode()
+    while (e.Eoper == OPcomma || e.Eoper == OPeq)
+        e = e.E2;
+    switch (e.Eoper)
+    {
+        case OPand, OPor, OPxor, OPandass, OPorass, OPxorass:
+        case OPvar, OPind, OPconst, OPcall, OPucall, OPcallns, OPucallns:
+            return true;                // no overflow, or tested once computed
+        case OPadd, OPmin, OPneg, OPaddass, OPminass:
+            return op != OPgt && op != OPle;
+        default:
+            return false;               // as a zero extension, with the flags of its operand
+    }
+}
+
 /**********************************
  * Generate code for compares.
  * Handles lt,gt,le,ge,eqeq,ne for all data types.
@@ -3016,7 +3040,9 @@ void cdcmp(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 if (m & (m - 1))    // if more than one free register
                     goto L2;
             }
-            if ((e1.Eoper == OPstrcmp || (OTassign(e1.Eoper) && sz <= REGSIZE)) &&
+            // Whether the comparison with 0 can use the flags of the operation
+            const useFlags = tyuns(tym) || tyuns(e2.Ety) || flagsOrder(e1, op);
+            if ((e1.Eoper == OPstrcmp || (OTassign(e1.Eoper) && sz <= REGSIZE && useFlags)) &&
                 !boolres(e2) && !evalinregister(e1))
             {
                 retregs = mPSW;
@@ -3024,7 +3050,7 @@ void cdcmp(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
                 freenode(e2);
                 break;
             }
-            if (sz <= REGSIZE && !boolres(e2) && e1.Eoper == OPadd && pretregs == mPSW)
+            if (sz <= REGSIZE && !boolres(e2) && e1.Eoper == OPadd && pretregs == mPSW && useFlags)
             {
                 retregs |= mPSW;
                 scodelem(cg,cdb,e1,retregs,0,false);

@@ -965,6 +965,15 @@ void cdnot(ref CGstate cg, ref CodeBuilder cdb,elem* e,ref regm_t pretregs)
     regm_t forflags;
     elem* e1 = e.E1;
 
+    if (pretregs == mPSW && (e.Eoper == OPnot || conditionCode(e1) != COND.ne))
+    {
+        /* The flags of e1 say something else than what conditionCode(e) returns, COND.ne.
+         * An arm of ?: gets here, logexp() looks through OPnot and OPbool itself.
+         */
+        regm_t retregs = cg.allregs | mPSW;
+        cdnot(cg,cdb,e,retregs);
+        return;
+    }
     if (pretregs == 0 ||
         pretregs == mPSW)
     {

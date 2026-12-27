@@ -256,6 +256,10 @@ def minimize_prog(args, src, cfg, what, outpath):
     with open(src) as f:
         text = f.read()
     if interesting(text):
+        # so that a store removed does not leave a value that is not defined
+        defined = text.replace(' = void;', ';')
+        if defined != text and interesting(defined):
+            text = defined
         text = reduce.reduce_program(text, interesting, args.minimize_time)
         with open(outpath, 'w') as f:
             f.write(text + '\n')

@@ -1988,6 +1988,50 @@ bool holdsAggregate(tym_t ty, type* t)
 }
 
 /***********************************
+ * Give the aggregate arguments of the call e the optimizer replaced with a plain value
+ * (a constant, a copy) their type back from the prototype, as that decides how they are
+ * passed. Done before common subexpressions are looked for, so that a value passed one
+ * way is not shared with an equal one passed another, and again for the code generated.
+ *
+ * The declared parameters come first among the arguments, in the order of the
+ * declaration for a function taking them left to right, else reversed.
+ */
+@trusted
+void typeAggregateArgs(elem* e)
+{
+    if (!OTbinary(e.Eoper) || e.E1.Eoper != OPvar)
+        return;
+    type* tf = e.E1.Vsym.Stype;
+    if (!tyfunc(tf.Tty) || !tf.Tparamtypes || variadic(tf))
+        return;
+    auto ptypes = (*tf.Tparamtypes)[];
+    const np = el_nparams(e.E2);
+    if (ptypes.length > np)
+        return;
+    const leftToRight = tyrevfunc(tf.Tty) != 0;
+    size_t n;                   // number of arguments seen
+
+    void visit(elem* ep)
+    {
+        if (ep.Eoper == OPparam)
+        {
+            visit(ep.E1);
+            visit(ep.E2);
+            return;
+        }
+        const i = leftToRight ? n : ptypes.length - 1 - n;
+        ++n;
+        if (i >= ptypes.length || ep.Ecount || ep.ET)
+            return;             // a shared one is not only this argument
+        type* t = ptypes[i].Ptype;
+        if (t && tyaggregate(t.Tty) && !tyaggregate(ep.Ety) &&
+            _tysize[tybasic(ep.Ety)] >= type_size(t))
+            ep.ET = t;
+    }
+    visit(e.E2);
+}
+
+/***********************************
  * How an aggregate is passed and returned under AAPCS64.
  */
 struct AggregateABI
@@ -2556,6 +2600,7 @@ void cdfunc(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
 
     if (np)
     {
+        typeAggregateArgs(e);
         int n = 0;
         fillParameters(e.E2, parameters[0 .. np], n);
         assert(n == np);
@@ -2589,26 +2634,6 @@ void cdfunc(ref CGstate cg, ref CodeBuilder cdb, elem* e, ref regm_t pretregs)
     const osx_aapcs64 = config.exe == EX_OSX64;
     const numExplicitParams = osx_aapcs64 ? e.numParams : 0; // nonzero value means called function is variadic
 //printf("numExplicitParams: %d\n", numExplicitParams);
-
-    /* An aggregate argument the optimizer replaced with a plain value (a constant,
-     * a copy) gets its type back from the prototype, as that decides how it is passed.
-     * The declared parameters come first among the arguments, in the order of the
-     * declaration for a function taking them left to right, else reversed.
-     */
-    if (e.E1.Eoper == OPvar && tyfunc(e.E1.Vsym.Stype.Tty) &&
-        e.E1.Vsym.Stype.Tparamtypes && !variadic(e.E1.Vsym.Stype))
-    {
-        auto ptypes = (*e.E1.Vsym.Stype.Tparamtypes)[];
-        const leftToRight = tyrevfunc(e.E1.Vsym.Stype.Tty) != 0;
-        foreach (i, ref pt; ptypes.length <= np ? ptypes : null)
-        {
-            elem* ep = parameters[leftToRight ? i : ptypes.length - 1 - i].e;
-            type* t = pt.Ptype;
-            if (!ep.ET && t && tyaggregate(t.Tty) && !tyaggregate(ep.Ety) &&
-                _tysize[tybasic(ep.Ety)] >= type_size(t))
-                ep.ET = t;
-        }
-    }
 
     /* Determine properties of arguments, from left to right
      */
