@@ -143,6 +143,19 @@ long sharedConstants2()
 int one(int x) { return x & 1; }
 int savesFarApart(int* p) { int t = 1; static foreach (i; 0 .. 4200) t += p[1] * t + one(t); return t; }
 
+// ---- a parameter on the stack, assigned before it is read, sharing a register with another parameter
+__gshared int[16] marked; __gshared ulong source = 11, seen;
+struct Counts { float f; ~this() { seen += cast(int) f; } }
+void see(ref ulong x) { seen += x; }
+long deadStackParam(ulong a, ulong b, ulong dead, ulong c, ref ulong d, ulong e, ulong f, ulong g, ubyte index, ulong h, ulong i, ulong j)
+{
+    marked[index % 16] = 5;
+    auto counts = Counts(3);
+    foreach (k; 0 .. 3) { see(source); dead = source; }
+    see(d);
+    return 7;
+}
+
 void main()
 {
     check(isPositive(), false);
@@ -168,4 +181,7 @@ void main()
     foreach (i; 0 .. 4200) t += three * t + one(t);
     int[2] ps = [0, 3];
     check(savesFarApart(&ps[0]), t);
+    ulong ten = 10;
+    foreach (ubyte i; 0 .. 16) { deadStackParam(1, 2, 3, 4, ten, 6, 7, 8, i, 1, 2, 3); check(marked[i], 5); }
+    check(seen, 16 * (3 * 11 + 10 + 3UL));
 }
